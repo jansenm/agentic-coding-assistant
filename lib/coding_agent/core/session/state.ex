@@ -8,6 +8,9 @@ defmodule CodingAgent.Core.Session.State do
   can be persisted and resumed at any loop boundary).
   """
 
+  alias CodingAgent.Core.{Binding, Workspace}
+  alias CodingAgent.Core.Workspace.Sandbox
+
   @enforce_keys [:id, :context, :model, :status]
   defstruct [
     :id,
@@ -15,8 +18,13 @@ defmodule CodingAgent.Core.Session.State do
     :model,
     :status,
     :last_error,
-    :scope_root,
+    :current_binding_id,
     :policy,
+    # Workspace/sandbox context (ADR 049/050): every new session gets a
+    # binding at init; old snapshots with `scope_root` are migrated lazily
+    # at the persistence boundary (`restore/1`). The list is the binding
+    # history, `current_binding_id` names the active entry.
+    bindings: [],
     provider_config: %{},
     # The resolved agent definition (ADR 017), or nil when the session
     # runs without one. The UI reads name/model for the two slots (ADR
@@ -221,7 +229,8 @@ defmodule CodingAgent.Core.Session.State do
           model: String.t() | nil,
           status: status(),
           last_error: term() | nil,
-          scope_root: String.t() | nil,
+          current_binding_id: String.t() | nil,
+          bindings: [CodingAgent.Core.Binding.t()],
           policy: CodingAgent.Core.Permissions.t() | nil,
           provider_config: %{String.t() => term()} | nil,
           mounts: CodingAgent.Core.Sandbox.Mounts.t(),
@@ -270,10 +279,231 @@ defmodule CodingAgent.Core.Session.State do
           idle_compaction_fp: term()
         }
 
-  @doc "Builds a new session state."
-  @spec new(keyword()) :: t()
+  @doc """
+  Builds a new session state.
+
+  The single-sandbox compatibility bridge accepts a legacy `:scope_root` (or
+  a `:workspace`/`:sandboxes` context) and builds the default binding. The
+  persisted shape carries `:bindings` + `:current_binding_id` only.
+  """
+  @spec new(keyword() | map()) :: t()
   def new(opts) do
-    struct!(__MODULE__, opts)
+    opts = Map.new(opts)
+    legacy_root = Map.get(opts, :scope_root)
+    workspace = Map.get(opts, :workspace)
+    sandboxes = Map.get(opts, :sandboxes)
+    binding = Map.get(opts, :binding)
+
+    state =
+      opts
+      |> Map.drop([:scope_root, :workspace, :sandboxes, :binding])
+      |> then(&struct!(__MODULE__, &1))
+
+    cond do
+      match?(%Binding{}, binding) ->
+        put_state_fields(state, %{bindings: [binding], current_binding_id: binding.id})
+        |> ensure_bindings()
+
+      is_list(Map.get(opts, :bindings)) and Map.get(opts, :bindings) != [] ->
+        ensure_bindings(state)
+
+      is_binary(legacy_root) or match?(%Workspace{}, workspace) or is_list(sandboxes) ->
+        binding = binding_from_context(workspace, sandboxes, legacy_root)
+
+        put_state_fields(state, %{bindings: [binding], current_binding_id: binding.id})
+        |> ensure_bindings()
+
+      true ->
+        ensure_bindings(state)
+    end
+  end
+
+  defp binding_from_context(workspace, sandboxes, legacy_root) do
+    workspace =
+      case workspace do
+        %Workspace{} = workspace -> workspace
+        root when is_binary(root) -> Workspace.from_root(root)
+        _ -> Workspace.from_root(legacy_root)
+      end
+
+    root = Workspace.root(workspace) || legacy_root || File.cwd!()
+
+    sandboxes =
+      case sandboxes do
+        list when is_list(list) and list != [] ->
+          Enum.map(list, &Sandbox.from_map/1)
+
+        _ ->
+          [Sandbox.from_root(root)]
+      end
+
+    Binding.new(workspace, sandboxes)
+  end
+
+  @doc "The active binding, else nil."
+  @spec active_binding(t()) :: Binding.t() | nil
+  def active_binding(%__MODULE__{} = state) do
+    bindings = Map.get(state, :bindings) || []
+    Binding.active(bindings, Map.get(state, :current_binding_id))
+  end
+
+  def active_binding(_), do: nil
+
+  @doc "The active workspace, else nil."
+  @spec workspace(t()) :: Workspace.t() | nil
+  def workspace(%__MODULE__{} = state) do
+    case active_binding(state) do
+      %Binding{workspace: workspace} -> workspace
+      _ -> nil
+    end
+  end
+
+  def workspace(_), do: nil
+
+  @doc "The active binding's sandboxes."
+  @spec sandboxes(t()) :: [Sandbox.t()]
+  def sandboxes(%__MODULE__{} = state) do
+    case active_binding(state) do
+      %Binding{sandboxes: sandboxes} when is_list(sandboxes) -> sandboxes
+      _ -> []
+    end
+  end
+
+  def sandboxes(_), do: []
+
+  @doc "The active (single-sandbox bridge) or named sandbox."
+  @spec sandbox(t(), String.t() | nil) :: Sandbox.t() | nil
+  def sandbox(state, id \\ nil)
+
+  def sandbox(%__MODULE__{} = state, id) do
+    Binding.sandbox(active_binding(state), id)
+  end
+
+  def sandbox(_, _), do: nil
+
+  @doc "The active sandbox root, falling back to the workspace root."
+  @spec root(t()) :: String.t() | nil
+  def root(%__MODULE__{} = state) do
+    case active_binding(state) do
+      %Binding{} = binding -> Binding.sandbox_root(binding)
+      _ -> nil
+    end
+  end
+
+  def root(_), do: nil
+
+  @doc "The active workspace root (the workspace directory, not a member)."
+  @spec workspace_root(t()) :: String.t() | nil
+  def workspace_root(%__MODULE__{} = state), do: Workspace.root(workspace(state))
+  def workspace_root(_), do: nil
+
+  @doc """
+  Updates the active sandbox with a function or a field map, preserving its
+  id and the binding's identity. A state without a binding is unchanged.
+  """
+  @spec update_active_sandbox(t(), (Sandbox.t() -> Sandbox.t()) | map()) :: t()
+  def update_active_sandbox(%__MODULE__{} = state, fun) when is_function(fun, 1) do
+    case active_binding(state) do
+      %Binding{sandboxes: [active | rest]} = binding ->
+        updated = fun.(active)
+        binding = %{binding | sandboxes: [updated | rest]}
+        bindings = Enum.map(state.bindings, &if(&1.id == binding.id, do: binding, else: &1))
+        %{state | bindings: bindings}
+
+      _ ->
+        state
+    end
+  end
+
+  def update_active_sandbox(%__MODULE__{} = state, attrs) when is_map(attrs) do
+    update_active_sandbox(state, fn sandbox -> struct(sandbox, attrs) end)
+  end
+
+  @doc """
+  Heals persisted bindings and fills the single-sandbox bridge from a legacy
+  `scope_root` when no binding exists. Called at the persistence boundary
+  (`restore/1`) and by `new/1`; safe to call on a current state.
+  """
+  @spec ensure_bindings(t()) :: t()
+  def ensure_bindings(%__MODULE__{} = state) do
+    put_context_defaults(state, legacy_scope_root(state))
+  end
+
+  def ensure_bindings(other), do: other
+
+  # Reads the v2 `scope_root` key from a State-tagged map: an old snapshot
+  # has that extra key, while the current struct type does not declare it
+  # (so Map.get/2 would be typed as always-nil).
+  defp legacy_scope_root(%__MODULE__{} = state) do
+    case List.keyfind(Map.to_list(state), :scope_root, 0) do
+      {:scope_root, root} -> root
+      nil -> nil
+    end
+  end
+
+  defp put_context_defaults(%__MODULE__{} = state, legacy_root) do
+    bindings =
+      case Map.get(state, :bindings) do
+        list when is_list(list) -> Enum.map(list, &Binding.from_map/1)
+        _ -> []
+      end
+
+    cond do
+      bindings != [] ->
+        current = active_binding_id(bindings, Map.get(state, :current_binding_id))
+
+        state
+        |> put_state_fields(%{bindings: bindings, current_binding_id: current})
+        |> sync_checkpoints_into_sandbox()
+
+      is_binary(legacy_root) and legacy_root != "" ->
+        binding = legacy_binding(legacy_root, state)
+
+        put_state_fields(state, %{bindings: [binding], current_binding_id: binding.id})
+
+      true ->
+        put_state_fields(state, %{bindings: [], current_binding_id: nil})
+    end
+  end
+
+  defp active_binding_id(bindings, preferred) do
+    cond do
+      is_binary(preferred) and Enum.any?(bindings, &(&1.id == preferred)) ->
+        preferred
+
+      true ->
+        case Enum.find(Enum.reverse(bindings), &is_nil(&1.closed_at)) || List.last(bindings) do
+          %{id: id} -> id
+          _ -> nil
+        end
+    end
+  end
+
+  defp legacy_binding(root, state) do
+    session_id = Map.get(state, :id)
+
+    Binding.for_root(root,
+      id: "binding-" <> to_string(session_id || "legacy"),
+      checkpoints: Map.get(state, :checkpoints, []),
+      scratch: if(is_binary(session_id), do: CodingAgent.Core.Session.Scratch.path(session_id)),
+      policy: Map.get(state, :policy)
+    )
+  end
+
+  defp sync_checkpoints_into_sandbox(%__MODULE__{} = state) do
+    checkpoints = Map.get(state, :checkpoints, [])
+
+    case active_binding(state) do
+      %Binding{} when checkpoints != [] ->
+        update_active_sandbox(state, %{checkpoints: checkpoints})
+
+      _ ->
+        state
+    end
+  end
+
+  defp put_state_fields(%__MODULE__{} = state, updates) do
+    struct(__MODULE__, Map.merge(Map.delete(state, :__struct__), updates))
   end
 
   # The model a turn actually uses: the agent definition's model when it
@@ -328,6 +558,9 @@ defmodule CodingAgent.Core.Session.State do
   """
   @spec restore(term()) :: {:ok, t()} | {:error, term()}
   def restore(%__MODULE__{} = state) do
+    # v2 snapshots carried `scope_root`; new snapshots carry bindings.
+    legacy_root = legacy_scope_root(state)
+
     overrides = %{
       # runtime-only fields must not resurrect
       subscribers: [],
@@ -397,11 +630,13 @@ defmodule CodingAgent.Core.Session.State do
       window_warned: false,
       # nested structs: heal the Elixir 1.20 missing-default trap one
       # level down (see above)
-      policy: heal(state.policy, CodingAgent.Core.Permissions),
+      policy: heal(Map.get(state, :policy), CodingAgent.Core.Permissions),
       base_policy: heal(Map.get(state, :base_policy), CodingAgent.Core.Permissions),
       agent: heal(Map.get(state, :agent), CodingAgent.Core.Agent),
       mounts: heal_mounts(Map.get(state, :mounts)),
-      provider_config: Map.get(state, :provider_config) || %{}
+      provider_config: Map.get(state, :provider_config) || %{},
+      bindings: Map.get(state, :bindings, []),
+      current_binding_id: Map.get(state, :current_binding_id)
     }
 
     known =
@@ -409,7 +644,9 @@ defmodule CodingAgent.Core.Session.State do
       |> Map.take(Map.keys(__struct__()))
       |> Map.drop([:__struct__])
 
-    {:ok, struct!(__MODULE__, Map.merge(known, overrides))}
+    restored = struct!(__MODULE__, Map.merge(known, overrides))
+
+    {:ok, put_context_defaults(restored, legacy_root)}
   rescue
     # A snapshot whose shape we cannot reconcile (e.g. a required key is
     # a foreign struct) is a load failure, not a crash: the caller shows

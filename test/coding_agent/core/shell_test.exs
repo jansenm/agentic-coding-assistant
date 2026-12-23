@@ -193,7 +193,7 @@ defmodule CodingAgent.Core.Tools.ShellTest do
       profile = Shell.profile(%{root: @tmp_root}, %{"change_vcs" => true})
       note = Shell.note(profile, "git: Read-only file system\n")
 
-      assert note =~ "Only the scope root and the configured cache mounts are writable"
+      assert note =~ "Only the sandbox root and the configured cache mounts are writable"
       refute note =~ "without change_vcs"
       refute note =~ "the git tool"
     end
@@ -219,7 +219,7 @@ defmodule CodingAgent.Core.Tools.ShellTest do
       assert note =~ "a policy, not a missing flag"
       refute note =~ "change_vcs"
       # and the root is NOT called writable, because it is not
-      refute note =~ "Only the scope root"
+      refute note =~ "Only the sandbox root"
     end
   end
 

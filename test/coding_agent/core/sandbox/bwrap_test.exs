@@ -250,7 +250,7 @@ defmodule CodingAgent.Core.Sandbox.BwrapTest do
     test "refuses a missing scope root" do
       missing = Path.join(@tmp_root, "does-not-exist")
 
-      assert {:error, {:no_scope_root, _}} = Bwrap.wrap("echo hi", %{root: missing})
+      assert {:error, {:no_sandbox_root, _}} = Bwrap.wrap("echo hi", %{root: missing})
     end
   end
 

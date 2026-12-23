@@ -62,7 +62,11 @@ defmodule CodingAgent.CLI do
       halt.(1)
     else
       tui_opts =
-        [initial_prompt: prompt, scope_root: File.cwd!(), mouse_capture: true]
+        [
+          initial_prompt: prompt,
+          workspace: CodingAgent.Core.Workspace.from_root(File.cwd!()),
+          mouse_capture: true
+        ]
         |> maybe_resume(parsed[:resume])
         |> maybe_agent(parsed[:agent])
 

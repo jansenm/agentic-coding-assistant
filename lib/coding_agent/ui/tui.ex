@@ -39,6 +39,7 @@ defmodule CodingAgent.UI.Tui do
   alias CodingAgent.Core.Session.ToolRunner
   alias CodingAgent.Core.Session.Usage
   alias CodingAgent.Core.Tools.ListFiles
+  alias CodingAgent.Core.Workspace
 
   alias CodingAgent.UI.{
     Bridge,
@@ -160,15 +161,37 @@ defmodule CodingAgent.UI.Tui do
     force_picker? = Keyword.get(opts, :picker, false)
 
     if Keyword.get(opts, :resume_id) == nil and (force_picker? or not test_mode?) do
-      case Store.list_in(Keyword.get(opts, :scope_root) || File.cwd!()) do
+      workspace = mount_workspace(opts)
+
+      case Store.list_in(workspace) do
         [_ | _] = sessions ->
-          mount_picker(opts, sessions, prompt, Keyword.get(opts, :scope_root) || File.cwd!())
+          mount_picker(opts, sessions, prompt, Workspace.root!(workspace))
 
         _ ->
           mount_session(nil, opts, prompt)
       end
     else
       mount_session(nil, opts, prompt)
+    end
+  end
+
+  # The workspace context handed to the TUI. New callers pass a structured
+  # `:workspace`; the legacy `:scope_root` (or `:workspace_root`) option
+  # stays as the single-sandbox compatibility bridge.
+  defp mount_workspace(opts) do
+    case Keyword.get(opts, :workspace) do
+      %Workspace{} = workspace ->
+        workspace
+
+      root when is_binary(root) ->
+        Workspace.from_root(root)
+
+      _ ->
+        Workspace.from_root(
+          Keyword.get(opts, :workspace_root) ||
+            Keyword.get(opts, :scope_root) ||
+            File.cwd!()
+        )
     end
   end
 
@@ -282,7 +305,7 @@ defmodule CodingAgent.UI.Tui do
       picker_opts: opts,
       picker_prompt: prompt,
       picker_op: nil,
-      picker_scope: Path.expand(root),
+      picker_workspace: Path.expand(root),
       # Session management (ADR 020, slice 1): the picker is a manager,
       # not just a chooser. `picker_all?` widens the source from this
       # directory's sessions to the whole store; `picker_filter` narrows
@@ -466,10 +489,10 @@ defmodule CodingAgent.UI.Tui do
       initial = %{
         session_id: effective_id,
         model: session_model,
-        # the scope root this session works in, mirrored for the sidebar
+        # the sandbox root this session works in, mirrored for the sidebar
         # heading (read once per mount, like the model and the effort — the
         # render path must not call into the session per frame)
-        scope_root: session_scope(effective_id),
+        workspace_root: session_root(effective_id),
         # ADR 018 two slots:
         #   running_agent  — what is executing the ACTIVE turn (the
         #                    session's resolved definition; a subagent
@@ -494,12 +517,11 @@ defmodule CodingAgent.UI.Tui do
         # session broadcasts its own turn_started) so the just-typed
         # "you" footer can show the target agent immediately.
         turn_agents: session_turn_agents(effective_id),
-        primary_agents: primary_agent_names(session_scope(effective_id)),
+        primary_agents: primary_agent_names(session_root(effective_id)),
         # models per slot, resolved once per mount (not per frame — the
         # sidebar runs at poll cadence and must not hit the disk)
-        running_agent_model:
-          agent_model(session_scope(effective_id), session_agent(effective_id)),
-        next_agent_model: agent_model(session_scope(effective_id), session_agent(effective_id)),
+        running_agent_model: agent_model(session_root(effective_id), session_agent(effective_id)),
+        next_agent_model: agent_model(session_root(effective_id), session_agent(effective_id)),
         session_usage:
           CodingAgent.Core.Session.Usage.from_map(restored && Map.get(restored, :usage)),
         # the round accounting, seeded from the snapshot and kept current
@@ -573,7 +595,7 @@ defmodule CodingAgent.UI.Tui do
         picker_opts: nil,
         picker_prompt: nil,
         picker_op: nil,
-        picker_scope: nil,
+        picker_workspace: nil,
         # menu mode: :menu_pending (a prefix chord was pressed, the
         # next letter within @menu_timeout fires the item directly) or
         # a popup map (navigate/enter). nil = normal input.
@@ -648,7 +670,7 @@ defmodule CodingAgent.UI.Tui do
       model ->
         case Supervisor.start_session(
                id: id,
-               scope_root: Keyword.get(opts, :scope_root) || File.cwd!(),
+               workspace: mount_workspace(opts),
                model: model,
                agent: Keyword.get(opts, :agent),
                # the TUI can answer a mid-turn question: at the round
@@ -964,7 +986,10 @@ defmodule CodingAgent.UI.Tui do
       needle = String.downcase(filter)
 
       Enum.filter(source, fn s ->
-        String.downcase("#{s.id} #{s.model || ""} #{s.status} #{s.scope_root || ""}")
+        String.downcase(
+          "#{s.id} #{s.model || ""} #{s.status} #{s.workspace_root || ""} " <>
+            "#{s.workspace_name || ""} #{s.project || ""}"
+        )
         |> String.contains?(needle)
       end)
     end
@@ -985,7 +1010,7 @@ defmodule CodingAgent.UI.Tui do
   end
 
   # Export the selected session's display view to a file (ADR 020 S3).
-  # Destination: the session's scope root when it still exists (the work
+  # Destination: the session's sandbox root when it still exists (the work
   # context, and where a human would look), else the state dir. The name
   # is derived from the session id, which is already a safe filename.
   defp export_selected(state, format) do
@@ -1020,7 +1045,7 @@ defmodule CodingAgent.UI.Tui do
   defp render_export(data, :json),
     do: {"json", CodingAgent.Core.Session.Export.to_json(data) <> "\n"}
 
-  defp export_dir(%{scope_root: root}) when is_binary(root) and root != "" do
+  defp export_dir(%{workspace_root: root}) when is_binary(root) and root != "" do
     if File.dir?(root), do: root, else: CodingAgent.Core.Config.state_dir()
   end
 
@@ -1034,7 +1059,7 @@ defmodule CodingAgent.UI.Tui do
   end
 
   # The picker's unfiltered source: the search results when a content
-  # query is committed, else the metadata listing for the scope.
+  # query is committed, else the metadata listing for the sandbox.
   defp picker_source(state) do
     case Map.get(state, :picker_search) do
       query when is_binary(query) and query != "" ->
@@ -1044,7 +1069,7 @@ defmodule CodingAgent.UI.Tui do
         if Map.get(state, :picker_all?, false) do
           Store.list()
         else
-          Store.list_in(state.picker_scope)
+          Store.list_in(state.picker_workspace)
         end
     end
   end
@@ -1059,7 +1084,7 @@ defmodule CodingAgent.UI.Tui do
       if Map.get(state, :picker_all?, false) do
         Store.list()
       else
-        Store.list_in(state.picker_scope)
+        Store.list_in(state.picker_workspace)
       end
 
     source
@@ -1076,7 +1101,7 @@ defmodule CodingAgent.UI.Tui do
       if Map.get(state, :picker_all?, false) do
         Store.list()
       else
-        Store.list_in(state.picker_scope)
+        Store.list_in(state.picker_workspace)
       end
 
     source
@@ -1156,7 +1181,7 @@ defmodule CodingAgent.UI.Tui do
 
   # `e` / `E`: export the SELECTED session as a readable transcript
   # (ADR 020 S3) — Markdown by default, JSON with shift. The file lands
-  # in the session's own scope root (where the work happened), named
+  # in the session's own sandbox root (where the work happened), named
   # after the session id, so it sits beside the repo it describes.
   defp handle_picker_key(%Event.Key{code: "e"}, %{picker_op: nil} = state) do
     export_selected(state, :markdown)
@@ -1861,7 +1886,7 @@ defmodule CodingAgent.UI.Tui do
     # outside picker mode)
     root =
       case Session.state(state.session_id) do
-        {:ok, st} -> st.scope_root
+        {:ok, st} -> CodingAgent.Core.Session.State.root(st) || File.cwd!()
         _ -> File.cwd!()
       end
 
@@ -2226,13 +2251,16 @@ defmodule CodingAgent.UI.Tui do
   defp file_scope_for(sid) do
     case Session.state(sid) do
       {:ok, st} ->
-        ToolRunner.scope(st.scope_root, st.mounts, st.id, st.policy.shell_mode)
+        context =
+          CodingAgent.Core.Session.State.sandbox(st) || CodingAgent.Core.Session.State.root(st)
+
+        ToolRunner.scope(context, st.mounts, st.id, st.policy.shell_mode)
 
       _ ->
-        %{root: session_scope(sid)}
+        %{root: session_root(sid)}
     end
   rescue
-    _ -> %{root: session_scope(sid)}
+    _ -> %{root: session_root(sid)}
   end
 
   # The async fetch result. Only a popup that is STILL loading the SAME
@@ -2509,7 +2537,7 @@ defmodule CodingAgent.UI.Tui do
   end
 
   # `/export`: export the CURRENT session (unlike the picker's `e`,
-  # which exports the SELECTED one). Writes into the scope root and
+  # which exports the SELECTED one). Writes into the sandbox root and
   # reports the path, matching `export_selected/2`'s output.
   defp export_current(state, format) do
     fmt = if format in ["json", "md"], do: String.to_atom(format), else: :markdown
@@ -2518,7 +2546,7 @@ defmodule CodingAgent.UI.Tui do
     case CodingAgent.Core.Session.Export.data(id) do
       {:ok, data} ->
         {ext, body} = render_export(data, fmt)
-        path = Path.join(export_dir(%{scope_root: session_scope(id)}), "#{id}.#{ext}")
+        path = Path.join(export_dir(%{workspace_root: session_root(id)}), "#{id}.#{ext}")
 
         case File.write(path, body) do
           :ok -> {:noreply, status_note(state, "exported #{id} → #{path}")}
@@ -4447,7 +4475,7 @@ defmodule CodingAgent.UI.Tui do
   # painter: it reads no session, no config and no clock.
   defp sidebar_panel(state) do
     Sidebar.new(
-      scope_root: Map.get(state, :scope_root),
+      workspace_root: Map.get(state, :workspace_root),
       session_id: state.session_id,
       running_agent: Map.get(state, :running_agent),
       next_agent: Map.get(state, :next_agent),
@@ -4510,11 +4538,12 @@ defmodule CodingAgent.UI.Tui do
     end
   end
 
-  # The session's scope root (agents can be project-scoped). Falls back to
-  # the process cwd for the picker, where no session exists yet.
-  defp session_scope(id) do
+  # The session's active workspace/sandbox root (agents can be
+  # project-scoped). Falls back to the process cwd for the picker, where no
+  # session exists yet.
+  defp session_root(id) do
     case Session.state(id) do
-      {:ok, %{scope_root: root}} when is_binary(root) -> root
+      {:ok, st} -> CodingAgent.Core.Session.State.root(st) || File.cwd!()
       _ -> File.cwd!()
     end
   end
@@ -4540,8 +4569,8 @@ defmodule CodingAgent.UI.Tui do
   # selectable here too (the old `mode == :primary` filter silently
   # dropped them, so an unpinned definition never appeared), and `hidden`
   # ones never are.
-  defp primary_agent_names(scope_root) do
-    case CodingAgent.Core.Agent.load(scope_root) do
+  defp primary_agent_names(workspace) do
+    case CodingAgent.Core.Agent.load(workspace) do
       {:ok, agents} ->
         agents |> Enum.filter(&CodingAgent.Core.Agent.selectable?/1) |> Enum.map(& &1.name)
 
@@ -4553,10 +4582,10 @@ defmodule CodingAgent.UI.Tui do
   end
 
   # The agent's own model, or nil (the definition left it unset).
-  defp agent_model(_scope_root, nil), do: nil
+  defp agent_model(_workspace, nil), do: nil
 
-  defp agent_model(scope_root, name) do
-    case CodingAgent.Core.Agent.load(scope_root) do
+  defp agent_model(workspace, name) do
+    case CodingAgent.Core.Agent.load(workspace) do
       {:ok, agents} ->
         case Enum.find(agents, &(&1.name == name)) do
           %{model: m} when is_binary(m) and m != "" -> m
@@ -4595,7 +4624,7 @@ defmodule CodingAgent.UI.Tui do
   # turn's agent and refresh the composer identity, keeping the running
   # slot's attribution while a turn streams (ADR 018).
   defp apply_agent_switch(state, name) do
-    scope = session_scope(state.session_id)
+    scope = session_root(state.session_id)
     next_model = agent_model(scope, name)
 
     case Session.set_agent(state.session_id, name) do
@@ -4681,7 +4710,7 @@ defmodule CodingAgent.UI.Tui do
 
         scope =
           if Map.get(state, :picker_all?, false),
-            do: "  " <> short_scope(s.scope_root),
+            do: "  " <> short_scope(s.workspace_root),
             else: ""
 
         base =

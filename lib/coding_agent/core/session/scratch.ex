@@ -33,7 +33,7 @@ defmodule CodingAgent.Core.Session.Scratch do
   def path(id) when is_binary(id), do: Path.join(base_dir(), id)
 
   @doc """
-  The scratch directory implied by a tool scope, or `nil` when the scope
+  The scratch directory implied by a tool scope, or `nil` when the sandbox
   carries no session id (the no-op default and bare test scopes) — in
   which case the sandbox keeps its ephemeral tmpfs `/tmp`.
 

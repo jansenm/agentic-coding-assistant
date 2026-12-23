@@ -14,10 +14,11 @@ defmodule CodingAgent.Core.Session.ResumeTest do
   @tmp_root System.tmp_dir!() |> Path.join("resume-#{System.unique_integer([:positive])}")
 
   setup do
-    File.rm_rf!(@tmp_root)
+    # Run-scoped, never deleted per test: a session started here outlives
+    # the test process (review N122), so removing its root under a live
+    # port would print "spawn: Could not cd to …" to the VM's stderr.
     File.mkdir_p!(@tmp_root)
     CodingAgent.TestScope.declare_window!(@tmp_root)
-    on_exit(fn -> File.rm_rf!(@tmp_root) end)
     :ok
   end
 
@@ -30,7 +31,7 @@ defmodule CodingAgent.Core.Session.ResumeTest do
       scope_root: @tmp_root
     }
 
-    struct!(State, Map.merge(base, Map.new(overrides)))
+    State.new(Map.merge(base, Map.new(overrides)))
   end
 
   describe "resume_opts/2" do
@@ -114,6 +115,7 @@ defmodule CodingAgent.Core.Session.ResumeTest do
       assert {:ok, live} = Session.state(s.id)
       assert live.id == s.id
       assert live.model == "ollama:test-model"
+      assert CodingAgent.Core.Session.State.root(live) == Path.expand(@tmp_root)
     end
   end
 

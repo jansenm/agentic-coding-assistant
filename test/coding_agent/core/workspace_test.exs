@@ -1,0 +1,257 @@
+# SPDX-FileCopyrightText: 2026 Michael Jansen <ferroclass@michael-jansen.biz>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+defmodule CodingAgent.Core.WorkspaceTest do
+  use ExUnit.Case, async: true
+
+  alias CodingAgent.Core.{Binding, Config, ProjectMemory, UserConfig, Workspace}
+  alias CodingAgent.Core.Session
+  alias CodingAgent.Core.Session.State
+  alias CodingAgent.Core.Workspace.Sandbox
+
+  setup do
+    root =
+      System.tmp_dir!()
+      |> Path.join("workspace-model-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    {:ok, root: root}
+  end
+
+  describe "workspace fallback" do
+    test "from_root/1 names the directory and is not a Gitspace marker parser", %{root: root} do
+      workspace = Workspace.from_root(root)
+
+      assert workspace.name == Path.basename(root)
+      assert workspace.root == Path.expand(root)
+      assert workspace.project == nil
+      assert workspace.topic == nil
+      assert workspace.marker_path == nil
+      assert workspace.labels == []
+      assert workspace.members == []
+
+      marker = Path.join(root, ".gitspace.json")
+      File.write!(marker, "{}")
+
+      assert Workspace.from_root(root).marker_path == marker
+    end
+
+    test "root/1 resolves workspace, sandbox, binding and legacy path contexts", %{root: root} do
+      workspace = Workspace.from_root(root)
+      sandbox = Sandbox.from_root(root)
+      binding = Binding.new(workspace, [sandbox])
+
+      assert Workspace.root(workspace) == Path.expand(root)
+      assert Workspace.root(sandbox) == Path.expand(root)
+      assert Workspace.root(binding) == Path.expand(root)
+      assert Workspace.root(root) == Path.expand(root)
+      assert Workspace.root(nil) == nil
+    end
+  end
+
+  describe "member sandbox" do
+    test "from_root/1 builds the single-sandbox fallback and resolves .git", %{root: root} do
+      git_dir = Path.join(root, ".git")
+      File.mkdir_p!(git_dir)
+
+      sandbox = Sandbox.from_root(root)
+
+      assert sandbox.id == "local"
+      assert sandbox.repo == Path.basename(root)
+      assert sandbox.member == Path.basename(root)
+      assert sandbox.name == Path.basename(root)
+      assert sandbox.root == Path.expand(root)
+      assert sandbox.ownership == "owned"
+      assert sandbox.git_dir == Path.expand(git_dir)
+      assert sandbox.git_common_dir == Path.expand(git_dir)
+      assert sandbox.profile == nil
+      assert sandbox.policy == nil
+      assert sandbox.scratch == nil
+      assert sandbox.checkpoints == []
+    end
+
+    test "a worktree gitfile and commondir resolve without invoking git", %{root: root} do
+      wt_git = Path.join(root, "worktrees" <> "demo")
+      common = Path.join(root, "common")
+      File.mkdir_p!(wt_git)
+      File.mkdir_p!(common)
+      File.write!(Path.join(wt_git, "commondir"), "../common\n")
+      File.write!(Path.join(root, ".git"), "gitdir: #{wt_git}\n")
+
+      sandbox = Sandbox.from_root(root)
+
+      assert sandbox.git_dir == Path.expand(wt_git)
+      assert sandbox.git_common_dir == Path.expand(common)
+    end
+
+    test "from_manifest_member/1 maps the Gitspace manifest shape" do
+      sandbox =
+        Sandbox.from_manifest_member(%{
+          "name" => "agent",
+          "repo" => "agentic-coding-assistant",
+          "ownership" => "owned",
+          "role" => "implementation",
+          "path" => "/work/agent",
+          "branch" => "feature/x",
+          "ref" => "devel",
+          "base" => "devel",
+          "head_sha" => "abc123",
+          "git_dir" => "/git/wt",
+          "git_common_dir" => "/git/common"
+        })
+
+      assert sandbox.id == "agent"
+      assert sandbox.member == "agent"
+      assert sandbox.repo == "agentic-coding-assistant"
+      assert sandbox.ownership == "owned"
+      assert sandbox.role == "implementation"
+      assert sandbox.root == "/work/agent"
+      assert sandbox.branch == "feature/x"
+      assert sandbox.ref == "devel"
+      assert sandbox.base == "devel"
+      assert sandbox.head_sha == "abc123"
+      assert sandbox.git_dir == "/git/wt"
+      assert sandbox.git_common_dir == "/git/common"
+    end
+  end
+
+  describe "binding" do
+    test "new/3 copies the workspace identity and keeps history", %{root: root} do
+      workspace =
+        Workspace.new(
+          name: "demo@topic",
+          project: "demo",
+          topic: "topic",
+          root: root,
+          labels: ["one"]
+        )
+
+      sandbox = Sandbox.from_root(root, id: "repo-a")
+      first = Binding.new(workspace, [sandbox], id: "b1")
+      second = Binding.new(workspace, [sandbox], id: "b2")
+
+      assert first.id == "b1"
+      assert first.workspace_name == "demo@topic"
+      assert first.project == "demo"
+      assert first.root == Path.expand(root)
+      assert first.workspace == workspace
+      assert [%Sandbox{id: "repo-a"}] = first.sandboxes
+      assert %DateTime{} = first.created_at
+      assert first.closed_at == nil
+
+      closed = %{first | closed_at: DateTime.utc_now(), reason: "moved"}
+      assert Binding.active([first, second], "b1").id == "b1"
+      assert Binding.active([closed, second], nil).id == "b2"
+      assert Binding.sandbox(first).id == "repo-a"
+      assert Binding.sandbox_root(first) == Path.expand(root)
+    end
+  end
+
+  describe "config and memory context" do
+    test "UserConfig/Config/ProjectMemory accept a Workspace struct", %{root: root} do
+      File.mkdir_p!(Path.join(root, ".coding-agent"))
+      File.write!(Path.join([root, ".coding-agent", "config.toml"]), "model = \"p:m\"\n")
+      File.write!(Path.join(root, "AGENTS.md"), "workspace conventions\n")
+
+      workspace = Workspace.from_root(root)
+
+      assert UserConfig.project_dir(workspace) == Path.join(root, ".coding-agent")
+      assert UserConfig.load(workspace).config["model"] == "p:m"
+      snapshot = Config.snapshot(workspace)
+      assert snapshot.root == Path.expand(root)
+      assert snapshot.config["model"] == "p:m"
+      assert ProjectMemory.load(workspace) =~ "workspace conventions"
+    end
+  end
+
+  describe "state bindings" do
+    test "State.new/1 bridges a legacy scope_root into one binding", %{root: root} do
+      state =
+        State.new(
+          id: "state-compat",
+          context: ReqLLM.Context.new(),
+          model: "m",
+          status: :idle,
+          scope_root: root
+        )
+
+      assert [%Binding{} = binding] = state.bindings
+      assert state.current_binding_id == binding.id
+      assert State.workspace(state).root == Path.expand(root)
+      assert [%Sandbox{} = sandbox] = State.sandboxes(state)
+      assert State.sandbox(state) == sandbox
+      assert State.root(state) == Path.expand(root)
+      assert State.workspace_root(state) == Path.expand(root)
+      refute Map.has_key?(state, :scope_root)
+    end
+
+    test "State.new/1 preserves an explicit workspace and sandbox list", %{root: root} do
+      other = Path.join(root, "other")
+      File.mkdir_p!(other)
+
+      workspace = Workspace.new(name: "demo", project: "demo", root: root)
+      a = Sandbox.from_root(root, id: "a")
+      b = Sandbox.from_root(other, id: "b")
+
+      state =
+        State.new(
+          id: "state-structured",
+          context: ReqLLM.Context.new(),
+          model: "m",
+          status: :idle,
+          workspace: workspace,
+          sandboxes: [a, b]
+        )
+
+      assert %Binding{workspace: ^workspace, sandboxes: [%Sandbox{id: "a"}, %Sandbox{id: "b"}]} =
+               State.active_binding(state)
+
+      assert State.root(state) == Path.expand(root)
+      assert State.sandbox(state, "b").root == Path.expand(other)
+    end
+
+    test "starting a session with a structured workspace fills the active sandbox" do
+      root = CodingAgent.TestScope.root!("workspace-start")
+      CodingAgent.TestScope.declare_window!(root)
+      id = "workspace-start-#{System.unique_integer([:positive])}"
+
+      workspace =
+        Workspace.new(
+          name: "demo@topic",
+          project: "demo",
+          topic: "topic",
+          root: root,
+          labels: ["one"]
+        )
+
+      sandbox = Sandbox.from_root(root, id: "repo-a", repo: "demo", member: "repo-a")
+
+      {:ok, _pid} =
+        CodingAgent.Core.Session.Supervisor.start_session(
+          id: id,
+          workspace: workspace,
+          sandboxes: [sandbox],
+          model: "ollama:test-model",
+          test_mode: true
+        )
+
+      on_exit(fn -> Session.stop(id) end)
+
+      assert {:ok, state} = Session.state(id)
+      assert [%Binding{} = binding] = state.bindings
+      assert state.current_binding_id == binding.id
+      assert State.workspace(state).name == "demo@topic"
+      assert State.workspace(state).labels == ["one"]
+
+      active = State.sandbox(state)
+      assert active.id == "repo-a"
+      assert active.root == Path.expand(root)
+      assert active.policy == state.policy
+      assert active.profile == state.mounts
+      assert active.scratch == Session.Scratch.path(id)
+      assert State.root(state) == Path.expand(root)
+    end
+  end
+end

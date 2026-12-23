@@ -38,7 +38,7 @@ defmodule CodingAgent.Core.Containment do
       (`ls .*`, `cat .gitignore`), not a new vocabulary.
     * `filter_hidden/2` applies the rule to an engine's result list.
 
-  Containment is untouched by this: it is about the scope root, and the
+  Containment is untouched by this: it is about the sandbox root, and the
   same hidden file is reachable by name through `read_file` either way
   (naming is the opt-in at every layer).
   """

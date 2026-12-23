@@ -222,7 +222,7 @@ defmodule CodingAgent.Core.Tools.Git do
   end
 
   @doc """
-  The sandbox profile for a git call: the scope's mounts, the repository's
+  The sandbox profile for a git call: the sandbox's mounts, the repository's
   version control state writable (ADR 015 decision 4) and the network if —
   and only if — this call states `network: true`.
 

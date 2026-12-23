@@ -48,6 +48,7 @@ defmodule CodingAgent.Core.Session do
   require Logger
 
   alias CodingAgent.Core.Agent
+  alias CodingAgent.Core.Binding
   alias CodingAgent.Core.Compaction
   alias CodingAgent.Core.Config
   alias CodingAgent.Core.Checkpoint
@@ -56,6 +57,8 @@ defmodule CodingAgent.Core.Session do
   alias CodingAgent.Core.Interrupt
   alias CodingAgent.Core.Permissions
   alias CodingAgent.Core.ToolCall
+  alias CodingAgent.Core.Workspace
+  alias CodingAgent.Core.Workspace.Sandbox, as: MemberSandbox
 
   alias CodingAgent.Core.Session.{
     Compactor,
@@ -239,11 +242,15 @@ defmodule CodingAgent.Core.Session do
   """
   @spec resume_opts(State.t(), keyword()) :: keyword()
   def resume_opts(%State{} = state, overrides \\ []) do
+    state = State.ensure_bindings(state)
+
     [
       id: state.id,
       context: state.context,
       model: state.model,
-      scope_root: state.scope_root,
+      bindings: state.bindings,
+      current_binding_id: state.current_binding_id,
+      checkpoints: state.checkpoints,
       policy: state.base_policy || state.policy,
       agent: resumable_agent_name(state),
       # carry the caller's prompt override so a model switch after resume
@@ -329,8 +336,8 @@ defmodule CodingAgent.Core.Session do
   # stopped being selectable since the session ran.
   defp resumable_agent_name(%State{agent: nil}), do: nil
 
-  defp resumable_agent_name(%State{agent: %{name: name}, scope_root: root}) do
-    case Config.agents(root) do
+  defp resumable_agent_name(%State{agent: %{name: name}} = state) do
+    case Config.agents(State.root(state)) do
       {:ok, agents} ->
         if Enum.any?(agents, &(&1.name == name and Agent.selectable?(&1))),
           do: name,
@@ -513,14 +520,14 @@ defmodule CodingAgent.Core.Session do
   @impl true
   def init(opts) do
     id = Keyword.fetch!(opts, :id)
-    scope_root = Keyword.get(opts, :scope_root)
+    {root, bindings, current_binding_id} = initial_context(opts)
 
     # ONE typed read of the layered file config (Core.Config): merged
     # config/ui, permissions, mounts, providers and agent definitions.
     # `load/1` already merged permissions and (with cached layers)
     # mounts; the old code read the same files three times through
     # three paths (init and load_policy).
-    snapshot = Config.snapshot(scope_root)
+    snapshot = Config.snapshot(root)
 
     # no model in code (user decision): a fresh session needs the
     # configured default; nil fails loudly here (the TUI guard usually
@@ -551,7 +558,7 @@ defmodule CodingAgent.Core.Session do
     # session start — for up to a minute with no UI feedback. This id is
     # passed explicitly, so this session is always in the keep-set even
     # though the pass now runs after registration.
-    schedule_checkpoint_reconcile(scope_root, id)
+    schedule_checkpoint_reconcile(root, id)
 
     # Resume support (4a): a resumed session must carry the persisted
     # usage forward. last_input_tokens is the ONLY sound compaction
@@ -614,7 +621,7 @@ defmodule CodingAgent.Core.Session do
     # apply_pending_switches). A caller-supplied override wins over the
     # model file and is kept for that recomposition.
     prompt_override = Keyword.get(opts, :system_prompt)
-    base_prompt = Prompt.base(prompt_override, scope_root, model, store_row())
+    base_prompt = Prompt.base(prompt_override, root, model, store_row())
 
     {agent, policy, system_prompt} =
       case resolve_agent(Keyword.get(opts, :agent), policy, base_prompt, snapshot.agents) do
@@ -678,7 +685,9 @@ defmodule CodingAgent.Core.Session do
         context: context,
         model: model,
         status: status,
-        scope_root: scope_root,
+        bindings: bindings,
+        current_binding_id: current_binding_id,
+        checkpoints: Keyword.get(opts, :checkpoints, []),
         policy: policy,
         pending_tool_calls: pending_tool_calls,
         pending_round_calls: pending_round_calls,
@@ -730,7 +739,7 @@ defmodule CodingAgent.Core.Session do
         # child is depth 1 (no further delegation). The names a `task` call
         # may delegate to are resolved here so the tool can advertise them.
         depth: Keyword.get(opts, :depth, 0),
-        subagents: delegatable_names(Config.agents(scope_root)),
+        subagents: delegatable_names(Config.agents(root)),
         persist?: Keyword.get(opts, :persist?, true),
         # a resumed budget pause re-offers its dialog (the held round and
         # the question are durable)
@@ -748,9 +757,74 @@ defmodule CodingAgent.Core.Session do
         idle_compaction_runner: idle_compaction_runner,
         cost_module: Keyword.get(opts, :cost_module)
       )
+      |> State.update_active_sandbox(%{
+        policy: policy,
+        profile: snapshot.mounts,
+        scratch: CodingAgent.Core.Session.Scratch.path(id),
+        checkpoints: Keyword.get(opts, :checkpoints, [])
+      })
 
     {:ok, note_dropped_todos(state, dropped_todos)}
   end
+
+  # Resolves the session's workspace context. A fresh session accepts either
+  # a structured workspace/sandbox context or the legacy `:scope_root`; a
+  # resumed session carries its persisted binding list unchanged.
+  defp initial_context(opts) do
+    cond do
+      Keyword.has_key?(opts, :bindings) ->
+        case Enum.map(Keyword.get(opts, :bindings) || [], &Binding.from_map/1) do
+          [] ->
+            {Keyword.get(opts, :scope_root), [], nil}
+
+          bindings ->
+            binding = Binding.active(bindings, Keyword.get(opts, :current_binding_id))
+            {context_root(binding), bindings, binding && binding.id}
+        end
+
+      match?(%Binding{}, Keyword.get(opts, :binding)) ->
+        binding = Binding.from_map(Keyword.get(opts, :binding))
+        {context_root(binding), [binding], binding.id}
+
+      true ->
+        {workspace, root} = opts_workspace(opts)
+        sandboxes = opts_sandboxes(opts, root)
+        binding = Binding.new(workspace, sandboxes)
+        {context_root(binding) || root, [binding], binding.id}
+    end
+  end
+
+  defp opts_workspace(opts) do
+    case Keyword.get(opts, :workspace) do
+      %Workspace{} = workspace ->
+        {workspace, Workspace.root(workspace) || Keyword.get(opts, :scope_root) || File.cwd!()}
+
+      root when is_binary(root) ->
+        {Workspace.from_root(root), root}
+
+      _ ->
+        root = Keyword.get(opts, :scope_root) || File.cwd!()
+        {Workspace.from_root(root), root}
+    end
+  end
+
+  defp opts_sandboxes(opts, root) do
+    case Keyword.get(opts, :sandboxes) do
+      list when is_list(list) and list != [] ->
+        Enum.map(list, &MemberSandbox.from_map/1)
+
+      _ ->
+        case Keyword.get(opts, :sandbox) do
+          %MemberSandbox{} = sandbox -> [MemberSandbox.from_map(sandbox)]
+          _ -> [MemberSandbox.from_root(root)]
+        end
+    end
+  end
+
+  defp context_root(nil), do: nil
+
+  defp context_root(%Binding{} = binding),
+    do: Binding.sandbox_root(binding) || Binding.root(binding)
 
   # The human sees what the fit took, once, in the transcript and the store.
   # The model sees the SHORTER list on its first request, so it never reads a
@@ -785,7 +859,7 @@ defmodule CodingAgent.Core.Session do
   # a cold/slow git never delays a session start. The keep-set (every
   # persisted id, every live id, plus THIS id, captured at schedule time)
   # is snapshotted in the task.
-  defp schedule_checkpoint_reconcile(scope_root, id) do
+  defp schedule_checkpoint_reconcile(root, id) do
     # `Task.start/1` is unlinked AND unsupervised: a raise or exit in the
     # body reaches nobody — the session is unaffected, and the only trace
     # is the `Task … terminating` report. So the body is made crash-proof
@@ -794,7 +868,7 @@ defmodule CodingAgent.Core.Session do
     # either way; the sweep is best effort and has no result to report.
     Task.start(fn ->
       try do
-        reconcile_checkpoints(scope_root, id)
+        reconcile_checkpoints(root, id)
       catch
         kind, reason ->
           Logger.debug("checkpoint reconcile task ended: #{inspect({kind, reason})}")
@@ -821,10 +895,10 @@ defmodule CodingAgent.Core.Session do
   # `<store>/<session>/<commit>` form are candidates, so a legacy or
   # unattributable ref is never deleted. A keep-set that cannot be built
   # skips the sweep instead of sweeping with less (review N124).
-  defp reconcile_checkpoints(scope_root, id) do
+  defp reconcile_checkpoints(root, id) when is_binary(root) do
     case checkpoint_keep_set(id) do
       {:ok, known} ->
-        _ = Checkpoint.reconcile(%{root: scope_root}, known)
+        _ = Checkpoint.reconcile(%{root: root}, known)
         :ok
 
       {:error, reason} ->
@@ -840,6 +914,8 @@ defmodule CodingAgent.Core.Session do
       Logger.debug("checkpoint reconcile skipped: #{Exception.message(e)}")
       :ok
   end
+
+  defp reconcile_checkpoints(_root, _id), do: :ok
 
   defp live_session_ids do
     # Registry entries are {key, pid, value}; match the session keys.
@@ -857,7 +933,7 @@ defmodule CodingAgent.Core.Session do
   # Agent switches (Tab) are rare, so a fresh load per switch is fine
   # and keeps definitions live for the current process. (Only the
   # definitions are needed — not the whole config snapshot.)
-  defp agents_of(state), do: Config.agents(state.scope_root)
+  defp agents_of(state), do: Config.agents(State.root(state))
 
   # The agent layer of the system prompt (ADR 017): the definition's
   # policy narrows the base, its prompt is appended. `agent` is the
@@ -928,7 +1004,12 @@ defmodule CodingAgent.Core.Session do
 
     case Checkpoint.restore(tool_scope(state), cp) do
       :ok ->
-        state = %{state | checkpoints: Enum.reverse(rest)}
+        kept = Enum.reverse(rest)
+
+        state =
+          %{state | checkpoints: kept}
+          |> State.update_active_sandbox(%{checkpoints: kept})
+
         persist(state)
         broadcast(state, {:info, "· undid the last checkpoint (files restored)"})
         {:reply, {:ok, length(state.checkpoints)}, state}
@@ -1371,7 +1452,8 @@ defmodule CodingAgent.Core.Session do
 
   # Apply a new model and, with it, the model-selected framework prompt.
   defp apply_model(state, model) do
-    base_prompt = Prompt.base(system_prompt_override(state), state.scope_root, model, store_row())
+    base_prompt =
+      Prompt.base(system_prompt_override(state), State.root(state), model, store_row())
 
     # A different model has a different window (ADR 037 OQ1, review N9):
     # re-resolve the compaction limits for the NEW effective model, so the
@@ -1509,7 +1591,7 @@ defmodule CodingAgent.Core.Session do
   # from the session on every `{:context_window, …}` and mirrors it beside
   # the numbers.
   defp recompute_window(state) do
-    snapshot = Config.snapshot(state.scope_root)
+    snapshot = Config.snapshot(State.root(state))
 
     {{window, soft, hard}, source} =
       Config.compaction_limits_resolved(snapshot, State.effective_model(state))
@@ -1690,7 +1772,7 @@ defmodule CodingAgent.Core.Session do
   # never block the turn (the human can always fall back to git); it is
   # logged, not raised.
   defp take_checkpoint(state) do
-    depth = Config.checkpoint_depth(state.scope_root)
+    depth = Config.checkpoint_depth(State.root(state))
 
     cond do
       depth == 0 or state.test_mode or state.depth > 0 ->
@@ -1702,7 +1784,9 @@ defmodule CodingAgent.Core.Session do
             kept = Enum.take(state.checkpoints ++ [cp], -depth)
             dropped = (state.checkpoints ++ [cp]) |> Enum.drop(-depth)
             Enum.each(dropped, &Checkpoint.drop(tool_scope(state), &1))
+
             %{state | checkpoints: kept}
+            |> State.update_active_sandbox(%{checkpoints: kept})
 
           :skip ->
             state
@@ -2213,7 +2297,7 @@ defmodule CodingAgent.Core.Session do
     # effect.
     {state, compact_results} = apply_compact(state, c_calls)
 
-    plan = Gate.classify(state.id, state.policy, state.scope_root, answerable)
+    plan = Gate.classify(state.id, state.policy, State.root(state), answerable)
 
     redirected_results =
       Enum.map(plan.redirected, fn call ->
@@ -2559,7 +2643,7 @@ defmodule CodingAgent.Core.Session do
       Events.publish(state.id, {:tool_started, CodingAgent.Core.Tools.Task.name()})
     end)
 
-    cap = CodingAgent.Core.Config.subagent_concurrency(state.scope_root)
+    cap = CodingAgent.Core.Config.subagent_concurrency(State.root(state))
 
     Task.Supervisor.async_stream_nolink(
       task_supervisor(),
@@ -2751,7 +2835,7 @@ defmodule CodingAgent.Core.Session do
 
   defp tool_scope(state) do
     ToolRunner.scope(
-      state.scope_root,
+      State.root(state),
       state.mounts,
       state.id,
       state.policy.shell_mode,
@@ -2840,7 +2924,7 @@ defmodule CodingAgent.Core.Session do
     tools = Keyword.get(overrides, :tools, current_tools(state))
 
     with {:ok, model_input, base_opts} <-
-           Request.build(model, state.provider_config, state.scope_root) do
+           Request.build(model, state.provider_config, State.root(state)) do
       opts =
         base_opts
         |> Keyword.put(:tools, tools)
@@ -2849,7 +2933,9 @@ defmodule CodingAgent.Core.Session do
         |> put_reasoning_effort(state.reasoning_effort)
         |> Keyword.put(:req_http_options, Request.affinity_http_options(state.id))
 
-      context = Prompt.with_environment(context, model, state.scope_root, environment_opts(state))
+      context =
+        Prompt.with_environment(context, model, State.root(state), environment_opts(state))
+
       context = Prompt.with_todos(context, state.todos)
       context = Prompt.with_budget(context, budget_info(state))
       context = Prompt.with_capabilities(context, capability_info(state))
@@ -2877,7 +2963,7 @@ defmodule CodingAgent.Core.Session do
   # infer from the tree (harness feedback P2): which AGENT it runs as. Read
   # straight from the state this request is built from, so the block and
   # the session cannot disagree. The git branch/worktree rows are derived
-  # in `Prompt` from the scope root alone; the store row moved to the
+  # in `Prompt` from the sandbox root alone; the store row moved to the
   # session header (`Prompt.base/4`), where a fact that cannot change
   # belongs.
   defp environment_opts(%State{} = state) do
@@ -2985,8 +3071,8 @@ defmodule CodingAgent.Core.Session do
   # between attempts; every other failure ends the turn immediately, as
   # before.
   defp call_llm(state, overrides \\ []) do
-    retries = Config.provider_retries(state.scope_root)
-    delay = Config.provider_retry_delay_ms(state.scope_root)
+    retries = Config.provider_retries(State.root(state))
+    delay = Config.provider_retry_delay_ms(State.root(state))
     retry_llm(state, retries, delay, fn -> stream_attempt(state, overrides) end)
   end
 

@@ -7,8 +7,8 @@ defmodule CodingAgent.Core.Session.Gate do
   The permission checkpoint's decision logic (ADR 010 + 015), extracted
   from `Session`.
 
-  Given a policy, a scope root and a round's tool calls, `classify/3`
-  sorts every call into one of five buckets:
+  Given a policy, a workspace context and a round's tool calls,
+  `classify/4` sorts every call into one of five buckets:
 
     * `:redirected` — a shell call whose leading program is a PLAIN grep
       search (the one shape `Shell.redirect/1` covers since 2026-10-28);
@@ -56,11 +56,12 @@ defmodule CodingAgent.Core.Session.Gate do
         }
 
   @doc """
-  Classifies a round's calls into `t:plan/0` under `policy` and
-  `scope_root`. `session_id` is used only for the debug decision log.
+  Classifies a round's calls into `t:plan/0` under `policy` and the
+  workspace context. `session_id` is used only for the debug decision log.
   """
-  @spec classify(String.t(), Permissions.t(), String.t() | nil, [term()]) :: plan()
-  def classify(session_id, policy, scope_root, calls) do
+  @spec classify(String.t(), Permissions.t(), CodingAgent.Core.Workspace.context(), [term()]) ::
+          plan()
+  def classify(session_id, policy, workspace, calls) do
     {redirected, rest} =
       Enum.split_with(calls, fn call ->
         {_id, name, args} = ToolCall.normalize(call)
@@ -71,7 +72,7 @@ defmodule CodingAgent.Core.Session.Gate do
       Enum.reduce(rest, {[], [], [], []}, fn call, {auto, pending, denied, no_reason} ->
         {id, name, args} = ToolCall.normalize(call)
 
-        decision = decision(policy, scope_root, name, args)
+        decision = decision(policy, workspace, name, args)
         log(session_id, id, decision)
 
         case {decision, unanswerable_escalation?(name, args)} do
@@ -96,11 +97,12 @@ defmodule CodingAgent.Core.Session.Gate do
   `Permissions.effective/4`, supplying the confinement fallback for the
   no-explicit-entry case (ADR 015/030).
   """
-  @spec decision(Permissions.t(), String.t() | nil, String.t(), term()) :: Permissions.decision()
-  def decision(policy, scope_root, name, args) do
+  @spec decision(Permissions.t(), CodingAgent.Core.Workspace.context(), String.t(), term()) ::
+          Permissions.decision()
+  def decision(policy, workspace, name, args) do
     tool = tool_name(name)
 
-    case call_rel_paths(scope_root, tool, args) do
+    case call_rel_paths(workspace, tool, args) do
       {:ok, rel_paths} ->
         fallback = fallback_for(tool, args)
 
@@ -178,7 +180,7 @@ defmodule CodingAgent.Core.Session.Gate do
   defp escalation_names(_name), do: []
 
   # The path argument(s) a call exposes to the policy, relative to the
-  # scope root. Each tool DECLARES them (`path_arguments/0` through
+  # active sandbox/workspace root. Each tool DECLARES them (`path_arguments/0` through
   # `Tools.path_arguments/1`): `read_file` names `path`, `move_file` names
   # `from`/`to`, `move_region` names `from_path`/`to_path`, and
   # `shell`/`git`/`webfetch` have none. A call with a tool that declares
@@ -194,17 +196,17 @@ defmodule CodingAgent.Core.Session.Gate do
   # to a symlink tmp -> /etc matches the CALL and then fails at
   # execution with "path escapes the session scope".
   @doc false
-  @spec call_rel_paths(String.t() | nil, String.t(), term()) ::
+  @spec call_rel_paths(CodingAgent.Core.Workspace.context(), String.t(), term()) ::
           {:ok, [String.t()]} | {:error, term()}
-  def call_rel_paths(scope_root, tool, args) when is_map(args) do
+  def call_rel_paths(workspace, tool, args) when is_map(args) do
     with {:ok, declarations} <- Tools.path_arguments(tool),
          {:ok, paths} <- path_values(args, declarations) do
-      paths = paths |> Enum.map(&rel_path(scope_root, &1)) |> Enum.uniq()
+      paths = paths |> Enum.map(&rel_path(workspace, &1)) |> Enum.uniq()
       {:ok, if(paths == [], do: [""], else: paths)}
     end
   end
 
-  def call_rel_paths(_scope_root, _tool, _args), do: {:error, :arguments_not_a_map}
+  def call_rel_paths(_workspace, _tool, _args), do: {:error, :arguments_not_a_map}
 
   defp path_values(args, declarations) do
     Enum.reduce_while(declarations, {:ok, []}, fn {key, default}, {:ok, acc} ->
@@ -231,8 +233,8 @@ defmodule CodingAgent.Core.Session.Gate do
 
   defp arg_path(args, key), do: Map.get(args, key)
 
-  defp rel_path(scope_root, path) do
-    root = Path.expand(scope_root || File.cwd!())
+  defp rel_path(workspace, path) do
+    root = CodingAgent.Core.Workspace.root!(workspace)
     expanded = Path.expand(path, root)
 
     if String.starts_with?(expanded <> "/", root <> "/") do

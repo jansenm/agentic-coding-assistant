@@ -8,7 +8,7 @@ defmodule CodingAgent.Core.Tools.FdSearch do
   (ADR 016/030/032).
 
   ADR 030 made `fd` the only filename enumerator: it runs as a child
-  process through `Core.Exec` under the scope's sandbox profile, so a
+  process through `Core.Exec` under the sandbox profile, so a
   `hide`/`ro` grant holds and there is no BEAM walk. This module owns the
   two halves both callers need — running `fd` and parsing its output into
   scope-relative, in-scope, sorted paths — so `glob` and the picker
@@ -84,7 +84,7 @@ defmodule CodingAgent.Core.Tools.FdSearch do
   def error_message(reason), do: "fd failed: #{inspect(reason)}"
 
   # The `fd` result filter: parse the printed paths, keep the ones
-  # physically inside the scope (a symlink out can never be listed), and
+  # physically inside the sandbox (a symlink out can never be listed), and
   # return them relative to the root, sorted. Hidden filtering is the
   # CALLER's rule (naming is the opt-in), so it is not applied here.
   @doc """

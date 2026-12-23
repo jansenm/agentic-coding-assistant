@@ -25,7 +25,7 @@ defmodule CodingAgent.Core.Tools.MoveRegion do
 
   A same-file move cannot be split across two writes at all, so it writes
   the whole new text to a temporary file BESIDE the target (same
-  filesystem — a rename across `/tmp` and the scope root would degrade to
+  filesystem — a rename across `/tmp` and the sandbox root would degrade to
   copy+unlink) and renames over the original. The original's bytes stay
   intact until the rename.
 
@@ -180,7 +180,7 @@ defmodule CodingAgent.Core.Tools.MoveRegion do
   # "Same file?" cannot be decided by comparing the two strings: `a.ex` and
   # `./a.ex` are one file, and a symlink is one file under two names. The
   # absolute form settles the spellings (it is the resolution the confined
-  # child does, from the scope root); the LINKS are settled after the fact by
+  # child does, from the sandbox root); the LINKS are settled after the fact by
   # `verify/4`, because resolving them would be a BEAM filesystem access and
   # the boundary is the sandbox (ADR 030).
   defp same_file?(scope, from_path, to_path) do

@@ -10,10 +10,11 @@ defmodule CodingAgent.Core.Session.StoreTest do
   # Persistence (4a): round-trip, fail-closed corruption handling, and
   # the resume semantics (running → idle, subscribers dropped).
 
-  alias CodingAgent.Core.Permissions
+  alias CodingAgent.Core.{Binding, Permissions, Workspace}
   alias CodingAgent.Core.Session
   alias CodingAgent.Core.Session.Store
   alias CodingAgent.Core.Session.State
+  alias CodingAgent.Core.Workspace.Sandbox
   alias ReqLLM.Context
 
   # @store_path is the DB FILE (the store is one SQLite db); @scope_dir is
@@ -71,7 +72,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
       assert {:ok, loaded} = Store.load(id)
       assert loaded.id == id
       assert loaded.model == "ollama:test-model"
-      assert loaded.scope_root == "/tmp"
+      assert State.root(loaded) == "/tmp"
       assert length(ReqLLM.Context.to_list(loaded.context)) == 2
       # runtime-only field reset
       assert loaded.subscribers == []
@@ -370,10 +371,20 @@ defmodule CodingAgent.Core.Session.StoreTest do
       summaries = Store.list()
       entry = Enum.find(summaries, &(&1.id == id))
       assert entry.model == "m-x"
-      assert Path.expand(entry.scope_root) == Path.expand(@scope_dir)
+      assert Path.expand(entry.workspace_root) == Path.expand(@scope_dir)
       # and only the explicitly requested metadata fields are present
       assert Map.keys(entry) |> Enum.sort() ==
-               [:id, :model, :saved_at, :scope_root, :size, :status]
+               [
+                 :binding_id,
+                 :id,
+                 :model,
+                 :project,
+                 :saved_at,
+                 :size,
+                 :status,
+                 :workspace_name,
+                 :workspace_root
+               ]
     end
 
     test "list_in/1 filters by scope_root with the same summary fields" do
@@ -406,11 +417,22 @@ defmodule CodingAgent.Core.Session.StoreTest do
       in_a = Store.list_in(root_a)
       assert Enum.map(in_a, & &1.id) == [a.id]
 
-      # same shape as list/0: the summary now also carries scope_root
-      # (the picker groups/filters by project — ADR 020) and size (R13)
-      assert %{id: _, saved_at: %DateTime{}, model: "m-a", status: :idle, size: size} = hd(in_a)
+      # same shape as list/0: the summary now carries the workspace/binding
+      # metadata (the picker groups/filters by workspace — ADR 020/049) and
+      # size (R13)
+      assert %{
+               id: _,
+               saved_at: %DateTime{},
+               model: "m-a",
+               status: :idle,
+               size: size,
+               workspace_root: workspace_root,
+               binding_id: binding_id
+             } = hd(in_a)
+
       assert is_integer(size) and size > 0
-      assert Path.expand(hd(in_a).scope_root) == Path.expand(root_a)
+      assert Path.expand(workspace_root) == Path.expand(root_a)
+      assert is_binary(binding_id)
 
       assert Enum.map(Store.list_in(root_b), & &1.id) == [b.id]
       assert Store.list_in(Path.join(System.tmp_dir!(), "nope-#{System.unique_integer()}")) == []
@@ -952,7 +974,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
       # touch the store (open runs the migrations)
       assert [] = Store.list()
 
-      assert {:ok, 2} = Store.debug_user_version()
+      assert {:ok, 3} = Store.debug_user_version()
     end
 
     test "an unversioned store is migrated up and stamped" do
@@ -964,7 +986,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
 
       # next open sees 0 < target and runs the (idempotent) migrations
       assert [%{id: ^id}] = Store.list()
-      assert {:ok, 2} = Store.debug_user_version()
+      assert {:ok, 3} = Store.debug_user_version()
       assert {:ok, _} = Store.load(id)
     end
 
@@ -974,7 +996,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
 
       :ok = Store.debug_set_user_version(999)
 
-      assert {:error, {:store_open_failed, {:store_schema_too_new, 999, 2}}} =
+      assert {:error, {:store_open_failed, {:store_schema_too_new, 999, 3}}} =
                Store.load(id)
     end
 
@@ -987,6 +1009,194 @@ defmodule CodingAgent.Core.Session.StoreTest do
   end
 
   # -- the persisted-struct evolution rule (see Store's moduledoc) -----------
+
+  describe "workspace binding persistence (ADR 049/050)" do
+    test "a v3 state round-trips its workspace, sandbox and binding" do
+      id = "binding-roundtrip-#{System.unique_integer([:positive])}"
+
+      root =
+        System.tmp_dir!()
+        |> Path.join("store-binding-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(root)
+      on_exit(fn -> File.rm_rf!(root) end)
+
+      workspace =
+        Workspace.new(
+          name: "demo@topic",
+          project: "demo",
+          topic: "topic",
+          root: root,
+          labels: ["one", "two"],
+          description: "demo",
+          manifest_hash: "manifest-hash"
+        )
+
+      sandbox =
+        Sandbox.new(
+          id: "repo-a",
+          repo: "demo",
+          member: "repo-a",
+          name: "demo",
+          root: root,
+          ownership: "owned",
+          role: "implementation"
+        )
+
+      binding = Binding.new(workspace, [sandbox], id: "binding-roundtrip")
+
+      state =
+        State.new(
+          id: id,
+          context: Context.new([Context.user("hi")]),
+          model: "ollama:test-model",
+          status: :idle,
+          bindings: [binding],
+          current_binding_id: binding.id
+        )
+
+      assert :ok = Store.save(state)
+      assert {:ok, loaded} = Store.load(id)
+
+      assert [%Binding{} = loaded_binding] = loaded.bindings
+      assert loaded.current_binding_id == "binding-roundtrip"
+      assert loaded_binding.id == "binding-roundtrip"
+      assert loaded_binding.workspace_name == "demo@topic"
+      assert loaded_binding.project == "demo"
+      assert loaded_binding.manifest_hash == "manifest-hash"
+      assert loaded_binding.workspace.labels == ["one", "two"]
+      assert [%Sandbox{} = loaded_sandbox] = loaded_binding.sandboxes
+      assert loaded_sandbox.id == "repo-a"
+      assert loaded_sandbox.repo == "demo"
+      assert loaded_sandbox.role == "implementation"
+      assert State.root(loaded) == Path.expand(root)
+      refute Map.has_key?(loaded, :scope_root)
+
+      assert [%{id: ^id, workspace_root: workspace_root, workspace_name: "demo@topic"}] =
+               Store.list_in(workspace)
+               |> Enum.filter(&(&1.id == id))
+
+      assert workspace_root == Path.expand(root)
+    end
+
+    test "a v2 scope_root snapshot is lazily migrated to one workspace/sandbox binding" do
+      id = "legacy-v2-#{System.unique_integer([:positive])}"
+
+      root =
+        System.tmp_dir!()
+        |> Path.join("store-v2-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(root)
+      on_exit(fn -> File.rm_rf!(root) end)
+
+      checkpoint = %{
+        ref: "refs/coding-agent/checkpoints/s/s/" <> String.duplicate("a", 40),
+        commit: String.duplicate("a", 40),
+        tree: String.duplicate("b", 40),
+        staged_tree: nil,
+        untracked: [],
+        at: 1
+      }
+
+      state =
+        State.new(
+          id: id,
+          context: Context.new([Context.user("old")]),
+          model: "ollama:test-model",
+          status: :idle,
+          scope_root: root,
+          checkpoints: [checkpoint]
+        )
+
+      # Simulate the v2 BLOB shape: no bindings/current_binding_id, the old
+      # scope_root field present.
+      old =
+        state
+        |> Map.from_struct()
+        |> Map.drop([:bindings, :current_binding_id])
+        |> Map.put(:scope_root, root)
+        |> Map.put(:__struct__, State)
+
+      :ok = Store.debug_put(id, {2, old}, scope_root: root)
+
+      assert {:ok, loaded} = Store.load(id)
+      refute Map.has_key?(loaded, :scope_root)
+      assert [%Binding{} = binding] = loaded.bindings
+      assert binding.id == "binding-" <> id
+      assert loaded.current_binding_id == binding.id
+      assert binding.workspace_name == Path.basename(root)
+      assert binding.root == Path.expand(root)
+      assert %Workspace{root: root} = binding.workspace
+      assert [%Sandbox{} = sandbox] = binding.sandboxes
+      assert sandbox.id == "local"
+      assert sandbox.root == Path.expand(root)
+      assert sandbox.checkpoints == [checkpoint]
+      assert loaded.checkpoints == [checkpoint]
+      assert State.root(loaded) == Path.expand(root)
+
+      # Legacy row is listed against the backfilled workspace root even
+      # before the lazy load rewrites the state.
+      assert [%{id: ^id, workspace_root: workspace_root}] =
+               Enum.filter(Store.list_in(root), &(&1.id == id))
+
+      assert workspace_root == Path.expand(root)
+
+      # The next save writes the new format shape; loading still works.
+      assert :ok = Store.save(loaded)
+      assert {:ok, raw} = Store.debug_raw_state(id)
+      assert [%Binding{id: "binding-" <> _}] = raw.bindings
+      assert raw.current_binding_id == loaded.current_binding_id
+    end
+
+    test "binding history survives round-trip and picks the current open binding" do
+      id = "binding-history-#{System.unique_integer([:positive])}"
+
+      root_a =
+        System.tmp_dir!()
+        |> Path.join("store-hist-a-#{System.unique_integer([:positive])}")
+
+      root_b =
+        System.tmp_dir!()
+        |> Path.join("store-hist-b-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(root_a)
+      File.mkdir_p!(root_b)
+
+      on_exit(fn ->
+        File.rm_rf!(root_a)
+        File.rm_rf!(root_b)
+      end)
+
+      ws_a = Workspace.new(name: "a", project: "p", root: root_a)
+      ws_b = Workspace.new(name: "b", project: "p", root: root_b)
+      first = Binding.new(ws_a, [Sandbox.from_root(root_a)], id: "first")
+      first = %{first | closed_at: DateTime.utc_now(), reason: "moved"}
+      second = Binding.new(ws_b, [Sandbox.from_root(root_b)], id: "second")
+
+      state =
+        State.new(
+          id: id,
+          context: Context.new(),
+          model: "m",
+          status: :idle,
+          bindings: [first, second],
+          current_binding_id: "first"
+        )
+
+      assert :ok = Store.save(state)
+      assert {:ok, loaded} = Store.load(id)
+
+      # A persisted current id that names an archived binding is still
+      # honoured (history is data; step 4 decides move validity).
+      assert State.active_binding(loaded).id == "first"
+      assert [%Binding{id: "first", reason: "moved"}, %Binding{id: "second"}] = loaded.bindings
+
+      # With no current id, the newest open binding wins.
+      restored = State.ensure_bindings(%{loaded | current_binding_id: nil})
+      assert State.active_binding(restored).id == "second"
+      assert State.root(restored) == Path.expand(root_b)
+    end
+  end
 
   describe "persisted struct shapes" do
     test "a field added to %Usage{} is pinned here, and only additive changes are free" do

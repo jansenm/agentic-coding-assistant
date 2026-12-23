@@ -134,7 +134,8 @@ defmodule CodingAgent.Core.Session.Subagent do
   defp start_child(parent, child_id, definition, model) do
     Session.Supervisor.start_session(
       id: child_id,
-      scope_root: parent.scope_root,
+      workspace: State.workspace(parent),
+      sandboxes: State.sandboxes(parent),
       # the parent's (already agent-narrowed) policy: the child can only
       # narrow further, never widen — a plan parent cannot grant build
       policy: parent.policy,
@@ -165,7 +166,7 @@ defmodule CodingAgent.Core.Session.Subagent do
   defp child_model(_parent, %Agent{model: model}) when is_binary(model) and model != "", do: model
 
   defp child_model(parent, _definition) do
-    Config.subagent_model(parent.scope_root) || State.effective_model(parent)
+    Config.subagent_model(State.root(parent)) || State.effective_model(parent)
   end
 
   # -- The result -------------------------------------------------------------
@@ -219,7 +220,7 @@ defmodule CodingAgent.Core.Session.Subagent do
   # -- Definitions ------------------------------------------------------------
 
   defp find_definition(parent, type) do
-    case Config.agents(parent.scope_root) do
+    case Config.agents(State.root(parent)) do
       {:ok, definitions} ->
         case Enum.find(definitions, &(&1.name == type)) do
           nil ->

@@ -38,7 +38,7 @@ defmodule CodingAgent.Core.Tools.ListDir do
           type: :string,
           required: false,
           default: ".",
-          doc: "Directory to list (relative paths resolve against the session scope root)"
+          doc: "Directory to list (relative paths resolve against the session sandbox root)"
         ]
       ],
       callback: fn args -> execute(scope, args) end

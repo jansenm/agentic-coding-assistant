@@ -50,8 +50,7 @@ defmodule CodingAgent.Core.CompactionTest do
   end
 
   defp state(opts \\ []) do
-    struct!(
-      State,
+    State.new(
       Keyword.merge(
         [
           id: "compaction-test",

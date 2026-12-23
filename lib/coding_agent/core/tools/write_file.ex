@@ -55,7 +55,7 @@ defmodule CodingAgent.Core.Tools.WriteFile do
         path: [
           type: :string,
           required: true,
-          doc: "Path to write (relative paths resolve against the session scope root)"
+          doc: "Path to write (relative paths resolve against the session sandbox root)"
         ],
         content: [type: :string, required: true, doc: "Full file content to write"],
         parents: [

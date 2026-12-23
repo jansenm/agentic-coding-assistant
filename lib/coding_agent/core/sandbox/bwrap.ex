@@ -11,14 +11,14 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
 
     * whole filesystem read-only (`--ro-bind / /`), so `/etc`, `/usr` and
       every `$HOME` path not explicitly opened cannot be written;
-    * the session scope root is a plain read-write bind (`--bind`), so a
+    * the active sandbox root is a plain read-write bind (`--bind`), so a
       formatter/build/codegen writes the real tree immediately — there is
       no overlay and no delta (ADR 015 decision 2);
     * `.git` is re-bound read-only *over* that bind unless the profile
       grants `change_vcs`, so plain shell cannot rewrite history — for a
       worktree that is the MAIN repository's `.git/worktrees/<name>` (and
       its commondir), which is why the sentence is about VCS state and
-      not about a path inside the scope;
+      not about a path inside the sandbox;
     * configured cache paths are read-write binds, shared with the host as
       today (ADR 015 decision 3);
     * `/tmp` is a tmpfs; the network is off (`--unshare-all`, no
@@ -180,7 +180,7 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
   def wrap(spec, %{root: root} = profile) when is_binary(root) do
     root = Path.expand(root)
 
-    with true <- File.dir?(root) || {:error, {:no_scope_root, root}},
+    with true <- File.dir?(root) || {:error, {:no_sandbox_root, root}},
          {:ok, _} <- ensure_scratch(profile) do
       {:ok, executable(), argv(root, spec, profile)}
     else
@@ -241,8 +241,8 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
     change_vcs = Map.get(profile, :change_vcs, false)
     root_ro = Map.get(profile, :root_ro, false)
 
-    # Order matters: scratch first, then the scope bind *over* it, so a
-    # scope root that happens to live under /tmp is still visible (the
+    # Order matters: scratch first, then the sandbox bind *over* it, so a
+    # sandbox root that happens to live under /tmp is still visible (the
     # scratch is the lower layer for the rest of /tmp). With `root_ro` the
     # scope is bound read-only: an agent that denies the write tools gets a
     # shell that cannot write the source either (`echo > f` bypass).
@@ -314,17 +314,17 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
     |> Enum.flat_map(fn dir -> ["--bind", dir, dir] end)
   end
 
-  # The git directories `.git` resolves to, re-bound OVER the scope bind:
+  # The git directories `.git` resolves to, re-bound OVER the sandbox bind:
   # read-only for plain shell, read-write when git write is granted (the
   # dedicated `git` tool). A plain checkout needs one bind; a WORKTREE
   # checkout needs two, because git splits its state.
   #
   # Found live (dogfooding in a worktree): `.git` was a gitfile pointing
-  # at a gitdir *outside* the scope root, so it was only covered by the
+  # at a gitdir *outside* the sandbox root, so it was only covered by the
   # read-only `/` bind and `git commit` died on `index.lock` (EROFS).
   # Binding just that worktree gitdir is not enough — a commit also writes
   # the object and ref under the COMMON dir (`<gitdir>/commondir`, e.g.
-  # `../..`), which is likewise outside the scope. Resolve both from the
+  # `../..`), which is likewise outside the sandbox. Resolve both from the
   # filesystem only (gitfile + commondir), no git invocation, so `argv/3`
   # stays pure and cheap.
   defp git_args(root, change_vcs) do
@@ -349,8 +349,8 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
   # index) died with EROFS on the read-only `/` bind — silently, because
   # `ensure_repo`'s `rev-parse` reports "inside work tree" even from a
   # subdirectory. A `git worktree` is the same shape and is handled by the
-  # same walk. Finding the real git dir fixes that without moving
-  # `scope_root`.
+  # same walk. Finding the real git dir fixes that without moving the
+  # sandbox root.
   defp git_dirs(root) do
     case CodingAgent.Core.Repo.root(root) do
       nil -> []

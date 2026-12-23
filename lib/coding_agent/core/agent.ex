@@ -17,7 +17,7 @@ defmodule CodingAgent.Core.Agent do
 
     1. shipped (`priv/coding-agent/agents/*.md`)
     2. user (`~/.config/coding-agent/agents/*.md`)
-    3. project (`<scope_root>/.coding-agent/agents/*.md`)
+    3. project (`<workspace>/.coding-agent/agents/*.md`)
 
   A higher layer with the same name **replaces** the lower one. Within
   one layer a duplicate name is an error.
@@ -155,14 +155,14 @@ defmodule CodingAgent.Core.Agent do
   # -- Loading -----------------------------------------------------------------
 
   @doc """
-  Loads all agent definitions for a scope root, layered.
+  Loads all agent definitions for a sandbox root, layered.
 
   Returns `{:ok, [t()]}` (sorted by name) or `{:error, [String.t()]}`
   with **every** problem found. Callers refuse to start on error.
   """
   @spec load(String.t() | nil) :: {:ok, [t()]} | {:error, [String.t()]}
-  def load(scope_root \\ nil) do
-    layers = [shipped_dir(), user_dir(), project_dir(scope_root)]
+  def load(workspace \\ nil) do
+    layers = [shipped_dir(), user_dir(), project_dir(workspace)]
 
     {defs, errors} =
       Enum.reduce(layers, {%{}, []}, fn dir, {acc, errs} ->
@@ -280,7 +280,7 @@ defmodule CodingAgent.Core.Agent do
   end
 
   # `shell = "read_only"` is the one non-decision value: allowed, but the
-  # scope root is bound read-only. It is shell-only (no other tool has a
+  # sandbox root is bound read-only. It is shell-only (no other tool has a
   # read-write/read-only root), so anywhere else it is an error.
   defp validate_entries("shell", "read_only"), do: :ok
 
@@ -340,10 +340,10 @@ defmodule CodingAgent.Core.Agent do
     Path.join(CodingAgent.Core.UserConfig.global_dir(), "agents")
   end
 
-  @doc "Project agent definitions directory (<scope_root>/.coding-agent/agents)."
+  @doc "Project agent definitions directory (<workspace>/.coding-agent/agents)."
   def project_dir(nil), do: nil
 
-  def project_dir(scope_root) do
-    Path.join(CodingAgent.Core.UserConfig.project_dir(scope_root), "agents")
+  def project_dir(workspace) do
+    Path.join(CodingAgent.Core.UserConfig.project_dir(workspace), "agents")
   end
 end

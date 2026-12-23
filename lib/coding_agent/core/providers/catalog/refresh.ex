@@ -411,7 +411,7 @@ defmodule CodingAgent.Core.Providers.Catalog.Refresh do
 
   # The configured providers, from the process-wide config layers. `Catalog`
   # is one process for the whole app, started before any session, so it has
-  # no scope root to read a project layer with: a `[providers.*]` table that
+  # no sandbox root to read a project layer with: a `[providers.*]` table that
   # exists only in a repository's `.coding-agent/config.toml` does not join
   # this list. `Providers.list/1` is the same reader the model menu uses, so
   # the artifact covers exactly the names the app can reach by name.

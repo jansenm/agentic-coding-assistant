@@ -106,7 +106,8 @@ defmodule CodingAgent.Core.Session.ExportTest do
       :ok = Store.save(state)
       {:ok, data} = Export.data(id)
 
-      assert %{"model" => nil, "scope_root" => nil} = data |> Export.to_json() |> Jason.decode!()
+      assert %{"model" => nil, "workspace_root" => nil} =
+               data |> Export.to_json() |> Jason.decode!()
     end
   end
 

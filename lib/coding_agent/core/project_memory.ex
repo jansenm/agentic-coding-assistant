@@ -16,18 +16,18 @@ defmodule CodingAgent.Core.ProjectMemory do
 
   ## Nested files (subdirectories)
 
-  A session reads ONLY ``<scope_root>/AGENTS.md``. The scope root is the
-  directory the session was started in — we do not walk up to a repo
+  A session reads ONLY ``<workspace_root>/AGENTS.md``. The workspace root
+  is the directory the session was started in — we do not walk up to a repo
   root; a session in a subdirectory reads that subdirectory's own file.
 
   The ``AGENTS.md`` convention also places files in subdirectories, and
   those apply when the agent works *there*. So the section TELLS the
-  model that subdirectories below the scope root may carry their own
+  model that subdirectories below the sandbox root may carry their own
   ``AGENTS.md`` and to read them with ``read_file`` when it works there.
   Walking down to collect them instead would be unbounded (a monorepo
   can have hundreds, most irrelevant to the work at hand) and would
   invert the granularity: a package's file applies in the package, not
-  at the scope root.
+  at the sandbox root.
 
   Policy, unchanged from when this lived in `Session`:
 
@@ -42,41 +42,44 @@ defmodule CodingAgent.Core.ProjectMemory do
   @max_bytes 64 * 1024
 
   @doc """
-  Appends the project-memory section to `prompt`. A nil scope root, no
-  readable file on the walk, or only unreadable files leave `prompt`
-  unchanged.
+  Appends the project-memory section to `prompt`. A nil/empty workspace
+  context, no readable file on the walk, or only unreadable files leave
+  `prompt` unchanged.
   """
-  @spec append(String.t(), String.t() | nil) :: String.t()
-  def append(prompt, scope_root) do
-    case load(scope_root) do
+  @spec append(String.t(), CodingAgent.Core.Workspace.context()) :: String.t()
+  def append(prompt, workspace) do
+    case load(workspace) do
       nil -> prompt
       section -> prompt <> "\n\n" <> section
     end
   end
 
   @doc """
-  The project-memory section for the scope root, or `nil` when there is no
-  readable memory to add.
+  The project-memory section for the workspace context, or `nil` when
+  there is no readable memory to add.
   """
-  @spec load(String.t() | nil) :: String.t() | nil
-  def load(scope_root) when is_binary(scope_root) do
-    scope_root
-    |> dirs()
-    |> Enum.flat_map(&read/1)
-    |> case do
-      [] -> nil
-      files -> section(files, Path.expand(scope_root))
+  @spec load(CodingAgent.Core.Workspace.context()) :: String.t() | nil
+  def load(workspace) do
+    case CodingAgent.Core.Workspace.root(workspace) do
+      nil ->
+        nil
+
+      root ->
+        root
+        |> dirs()
+        |> Enum.flat_map(&read/1)
+        |> case do
+          [] -> nil
+          files -> section(files, root)
+        end
     end
   end
 
-  def load(_), do: nil
-
-  # The directories to read: the scope root alone. The scope root is where
-  # the session was started; a file in a parent (outside the scope) is not
-  # ours to read.
+  # The directories to read: the active workspace/sandbox root alone. A file
+  # in a parent (outside the workspace) is not ours to read.
   @doc false
   @spec dirs(String.t()) :: [String.t()]
-  def dirs(scope_root), do: [Path.expand(scope_root)]
+  def dirs(root), do: [Path.expand(root)]
 
   # One readable AGENTS.md as `[{path, text}]`, or `[]` when absent /
   # unreadable / oversized beyond the cap.
@@ -102,12 +105,12 @@ defmodule CodingAgent.Core.ProjectMemory do
   end
 
   # The section: an intro, one labelled sub-section per file (labelled by
-  # its path relative to the git root, so the model sees the scope), and a
+  # its path relative to the git root, so the model sees the sandbox), and a
   # pointer to deeper files it must read itself.
-  defp section(files, scope_root) do
+  defp section(files, root) do
     body =
       Enum.map_join(files, "\n\n", fn {path, text} ->
-        "## #{label(path, scope_root)}\n\n#{String.trim_trailing(text)}"
+        "## #{label(path, root)}\n\n#{String.trim_trailing(text)}"
       end)
 
     """
@@ -125,8 +128,8 @@ defmodule CodingAgent.Core.ProjectMemory do
     """
   end
 
-  # A file's label: its path relative to the scope root — always `AGENTS.md`,
+  # A file's label: its path relative to the sandbox root — always `AGENTS.md`,
   # since only that one file is read. Relative so no absolute host path is
   # leaked into the prompt.
-  defp label(path, scope_root), do: Path.relative_to(path, scope_root)
+  defp label(path, root), do: Path.relative_to(path, root)
 end

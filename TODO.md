@@ -38,7 +38,7 @@ ADR vermerkt.
   „löscht was ich geschrieben habe“). Reproduzieren, dann entscheiden:
   Newline einfügen (mehrzeiliger Freitext) oder Tastenkombination
   ignorieren, ohne den Puffer anzufassen.
-* **Teil-Repo (`workdir`):** geplant, aber noch nicht gebaut — `scope_root`
+* **Teil-Repo (`workdir`):** geplant, aber noch nicht gebaut — der Sandbox-Root
   bleibt das aktuelle Verzeichnis (Kontext), ein **explizit konfiguriertes**
   Unterverzeichnis (`[scope] workdir` in `config.toml`) soll die Schreibgrenze
   sein (nur Schreiben scope-beschränkt, Lesen bleibt scope-weit), mit klarer

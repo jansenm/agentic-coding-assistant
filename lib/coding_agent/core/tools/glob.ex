@@ -95,7 +95,7 @@ defmodule CodingAgent.Core.Tools.Glob do
         pattern: [
           type: :string,
           required: true,
-          doc: "Glob relative to the scope root, e.g. \"lib/**/*.ex\" or \"**/*.toml\""
+          doc: "Glob relative to the sandbox root, e.g. \"lib/**/*.ex\" or \"**/*.toml\""
         ]
       ],
       callback: fn args -> execute(scope, args) end
@@ -141,7 +141,7 @@ defmodule CodingAgent.Core.Tools.Glob do
     if direct_pattern?(pattern) do
       # A pattern with a slash addresses a PATH; fd matches the entry NAME
       # unless --full-path is given, and then it matches the path fd
-      # PRINTS, which must be absolute for the scope root to be the
+      # PRINTS, which must be absolute for the sandbox root to be the
       # anchor. Both flags together, pattern anchored at the root, make
       # fd agree with the reference engine (the "engine agreement" test).
       {flags, target} =
@@ -223,7 +223,7 @@ defmodule CodingAgent.Core.Tools.Glob do
   Whether a FILE matches the caller's glob — THE rule both search tools
   apply, so a pattern means the same thing in `glob` and in `grep`'s
   `glob` argument. The pattern is matched against the path relative to
-  the scope root (`lib/**/*.ex`) and against the bare file name
+  the sandbox root (`lib/**/*.ex`) and against the bare file name
   (`*.ex`) — the two shapes the tool documents.
   """
   @spec file_match?(String.t(), String.t(), String.t()) :: boolean()

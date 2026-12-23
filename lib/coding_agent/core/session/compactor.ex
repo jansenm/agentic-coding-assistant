@@ -677,7 +677,7 @@ defmodule CodingAgent.Core.Session.Compactor do
     {model, _cap, _reason} = compaction_target(state)
 
     with {:ok, model_input, base_opts} <-
-           Request.build(model, state.provider_config, state.scope_root),
+           Request.build(model, state.provider_config, State.root(state)),
          {:ok, stream_response} <-
            ReqLLM.stream_text(
              model_input,
@@ -707,8 +707,8 @@ defmodule CodingAgent.Core.Session.Compactor do
   # template, exactly today's behavior.
   @doc false
   @spec compaction_agent(State.t()) :: Agent.t() | nil
-  def compaction_agent(%State{scope_root: root}) do
-    case Config.agents(root) do
+  def compaction_agent(%State{} = state) do
+    case Config.agents(State.root(state)) do
       {:ok, definitions} -> Enum.find(definitions, &(&1.name == "compaction"))
       _ -> nil
     end
@@ -782,7 +782,7 @@ defmodule CodingAgent.Core.Session.Compactor do
   # the compaction decision resolve it (configured → catalog → fallback),
   # so the budget cannot disagree with the line that triggers compaction.
   defp session_window(state) do
-    Config.context_window(state.scope_root, State.effective_model(state))
+    Config.context_window(State.root(state), State.effective_model(state))
   end
 
   @min_chars_per_token 2.0
@@ -937,7 +937,7 @@ defmodule CodingAgent.Core.Session.Compactor do
   # The one read of the window/limit policy for a state that did not
   # resolve it at init (a hand-built state in a test). The session
   # resolves and stores these, so production never re-reads config.
-  defp limits(%State{} = state), do: Config.compaction_limits(state.scope_root, state.model)
+  defp limits(%State{} = state), do: Config.compaction_limits(State.root(state), state.model)
 
   defp wall_clock, do: Config.compaction_wall_clock_ms()
   defp inactivity, do: Config.compaction_inactivity_ms()

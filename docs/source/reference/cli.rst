@@ -40,11 +40,11 @@ Options
        ``AGENT_STORE`` (see below). The store is pinned before the UI
        mounts, so the picker, the log path and every session read agree.
 
-The working directory the task is invoked in becomes the session's scope
-root (ADR 030): file tools and the sandbox are bounded to it, and project
-config / ``AGENTS.md`` are resolved relative to it. A scope inside a git
-checkout resolves repository-level config and ``.git`` up to the repo
-root; the scope root itself stays the working directory.
+The working directory the task is invoked in becomes the session's
+workspace/sandbox root (ADR 030/049): file tools and the sandbox are bounded
+to it, and project config / ``AGENTS.md`` are resolved relative to it. A
+sandbox inside a git checkout resolves repository-level config and ``.git``
+up to the repo root; the sandbox root itself stays the working directory.
 
 Environment variables
 ---------------------
@@ -90,13 +90,13 @@ Files
      - Global permission policy.
    * - ``~/.local/share/coding-agent/auth.toml``
      - Provider credentials (never read from a project).
-   * - ``<scope_root>/.coding-agent/*.toml``
-     - Project overrides, resolved at the scope root (the directory the
+   * - ``<workspace_root>/.coding-agent/*.toml``
+     - Project overrides, resolved at the active workspace root (the directory the
        session was started in; not searched for upward).
-   * - ``<scope_root>/.coding-agent/agents/*.md``
+   * - ``<workspace_root>/.coding-agent/agents/*.md``
      - Project agent definitions.
-   * - ``<scope_root>/AGENTS.md``
-     - Project memory (scope root only; subdirectory files are read on
+   * - ``<workspace_root>/AGENTS.md``
+     - Project memory (workspace root only; subdirectory files are read on
        demand).
    * - ``~/.local/state/coding_agent/``
      - Session store DB and ``tui.log``.

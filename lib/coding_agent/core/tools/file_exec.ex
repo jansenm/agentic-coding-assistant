@@ -11,7 +11,7 @@ defmodule CodingAgent.Core.Tools.FileExec do
   scope-relevant filesystem access itself.
 
   One boundary: the bwrap profile. `hide`ed paths read as their empty
-  image, `ro`-bound paths fail with `EROFS`, and the scope root's
+  image, `ro`-bound paths fail with `EROFS`, and the sandbox root's
   read-write bind is the only writable tree — all by construction, with
   no second predicate to keep in sync (`Tools.in_scope?/2` degrades to a
   discovery helper).
@@ -24,7 +24,7 @@ defmodule CodingAgent.Core.Tools.FileExec do
   `{:stdin, ...}` in `CodingAgent.Core.Sandbox`).
 
   A relative path is resolved against the sandbox's working directory
-  (the scope root, set by `{:cd, cwd}`), so the confined program sees the
+  (the sandbox root, set by `{:cd, cwd}`), so the confined program sees the
   same tree the profile describes. An absolute path is used as-is — the
   profile decides what is reachable.
   """
@@ -414,7 +414,7 @@ defmodule CodingAgent.Core.Tools.FileExec do
   The absolute path the confined program sees for `path`.
 
   A relative path is resolved against the sandbox's working directory (the
-  scope root, the `--chdir` in the profile), exactly as the child resolves
+  sandbox root, the `--chdir` in the profile), exactly as the child resolves
   it — so two spellings of one path (`a.ex`, `./a.ex`, absolute vs relative)
   come out equal here. That is what makes it usable for an IDENTITY
   question; it does not resolve symlinks, and the BEAM must not do that for

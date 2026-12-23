@@ -26,7 +26,10 @@ defmodule CodingAgent.Core.Session.Export do
           id: String.t(),
           model: String.t() | nil,
           status: atom(),
-          scope_root: String.t() | nil,
+          workspace_root: String.t() | nil,
+          workspace_name: String.t() | nil,
+          project: String.t() | nil,
+          binding_id: String.t() | nil,
           saved_at: DateTime.t(),
           size: non_neg_integer(),
           entries: [map()]
@@ -49,11 +52,14 @@ defmodule CodingAgent.Core.Session.Export do
            id: meta.id,
            model: meta.model,
            status: meta.status,
-           scope_root: meta.scope_root,
+           workspace_root: meta.workspace_root,
+           workspace_name: meta.workspace_name,
+           project: meta.project,
+           binding_id: meta.binding_id,
            saved_at: meta.saved_at,
            size: meta.size,
            # NOTE: no provider_config, no policy — nothing that could
-           # carry a secret or a machine-specific path beyond the scope.
+           # carry a secret or a machine-specific path beyond the workspace.
            entries: Store.display(id)
          }}
     end
@@ -103,7 +109,10 @@ defmodule CodingAgent.Core.Session.Export do
 
     - model: #{data.model}
     - status: #{data.status}
-    - scope: #{data.scope_root}
+    - workspace: #{data.workspace_name || data.workspace_root}
+    - workspace root: #{data.workspace_root}
+    - project: #{data.project}
+    - binding: #{data.binding_id}
     - saved: #{DateTime.to_iso8601(data.saved_at)}
     - exported: #{DateTime.to_iso8601(DateTime.utc_now())}
 

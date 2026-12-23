@@ -30,6 +30,7 @@ defmodule CodingAgent.Core.Config do
   alias CodingAgent.Core.Agent
   alias CodingAgent.Core.Sandbox.Mounts
   alias CodingAgent.Core.UserConfig
+  alias CodingAgent.Core.Workspace
 
   # -- Runtime knob defaults (the single source; config/config.exs no
   # longer repeats these). ------------------------------------------------
@@ -55,7 +56,7 @@ defmodule CodingAgent.Core.Config do
   @reasoning_efforts ~w(none minimal low medium high xhigh max default)
   @reasoning_effort_atoms Enum.map(@reasoning_efforts, &String.to_atom/1)
 
-  @typedoc "One typed read of the layered file configuration for a scope."
+  @typedoc "One typed read of the layered file configuration for a workspace context."
   @type t :: %__MODULE__{
           root: String.t() | nil,
           config: %{String.t() => term()},
@@ -70,18 +71,21 @@ defmodule CodingAgent.Core.Config do
   defstruct [:root, :config, :ui, :permissions, :layers, :providers, :mounts, :agents]
 
   @doc """
-  Reads the layered file configuration for `scope_root` (`nil`: globals
-  only) exactly once and returns it as a typed snapshot. Every file
+  Reads the layered file configuration for a workspace context (`nil`:
+  globals only) exactly once and returns it as a typed snapshot. Every file
   read — config.toml, ui.toml, permissions.toml, agent definitions —
   happens here; callers never re-read.
+
+  Accepts a `Core.Workspace`, a member sandbox, a binding, or the legacy
+  path string (single-sandbox compatibility bridge).
   """
-  @spec snapshot(String.t() | nil) :: t()
-  def snapshot(scope_root \\ nil) do
-    user = UserConfig.load(scope_root)
+  @spec snapshot(Workspace.context()) :: t()
+  def snapshot(workspace \\ nil) do
+    user = UserConfig.load(workspace)
     layers = user.layers
 
     %__MODULE__{
-      root: scope_root,
+      root: Workspace.root(workspace),
       config: user.config,
       ui: user.ui,
       permissions: user.permissions,
@@ -90,17 +94,17 @@ defmodule CodingAgent.Core.Config do
       # `rw` may only come from shipped + global, never the project layer
       # (ADR 015 non-elevation) — hence the per-layer view.
       mounts: Mounts.resolve(Map.get(layers, "config", [])),
-      agents: Agent.load(scope_root)
+      agents: Agent.load(workspace)
     }
   end
 
   @doc """
-  Loads the agent definitions for a scope (ADR 017) without reading the
-  rest of the layered config — for the rare Tab-switch path where only
-  the definitions are needed.
+  Loads the agent definitions for a workspace context (ADR 017) without
+  reading the rest of the layered config — for the rare Tab-switch path
+  where only the definitions are needed.
   """
-  @spec agents(String.t() | nil) :: {:ok, [Agent.t()]} | {:error, [String.t()]}
-  def agents(scope_root \\ nil), do: Agent.load(scope_root)
+  @spec agents(Workspace.context()) :: {:ok, [Agent.t()]} | {:error, [String.t()]}
+  def agents(workspace \\ nil), do: Agent.load(workspace)
 
   # -- Model -------------------------------------------------------------------
 
@@ -110,17 +114,17 @@ defmodule CodingAgent.Core.Config do
   has one — the caller decides (the TUI fails loudly with
   `no_model_message/0`).
 
-  Accepts either a scope root (reads a fresh snapshot) or an existing
+  Accepts either a sandbox root (reads a fresh snapshot) or an existing
   snapshot, so a caller that already read the config does not read it
   again.
   """
-  @spec model(String.t() | nil | t()) :: String.t() | nil
+  @spec model(Workspace.context() | t()) :: String.t() | nil
   def model, do: model(nil)
 
   def model(%__MODULE__{} = snapshot),
     do: System.get_env("AGENT_MODEL") || snapshot.config["model"]
 
-  def model(scope_root), do: model(snapshot(scope_root))
+  def model(workspace), do: model(snapshot(workspace))
 
   @doc "The human-readable message shown when no model is configured."
   @spec no_model_message() :: String.t()
@@ -140,16 +144,16 @@ defmodule CodingAgent.Core.Config do
   Resolution, strongest first: an agent definition's ``max_turns`` (applied
   in `State.tool_budget/1`), the layered ``max_tool_rounds`` in
   ``config.toml`` (project over global), the app-env override, then the
-  built-in default. Accepts a scope root or an already-read snapshot so a
+  built-in default. Accepts a sandbox root or an already-read snapshot so a
   caller that holds one does not re-read.
   """
-  @spec max_tool_rounds(String.t() | nil | t()) :: pos_integer()
+  @spec max_tool_rounds(Workspace.context() | t()) :: pos_integer()
   def max_tool_rounds, do: max_tool_rounds(nil)
 
   def max_tool_rounds(%__MODULE__{} = snapshot),
     do: configured_rounds(snapshot) || app(:max_tool_rounds, @default_max_tool_rounds)
 
-  def max_tool_rounds(scope_root), do: max_tool_rounds(snapshot(scope_root))
+  def max_tool_rounds(workspace), do: max_tool_rounds(snapshot(workspace))
 
   defp configured_rounds(%__MODULE__{config: config}) do
     case config["max_tool_rounds"] do
@@ -166,9 +170,9 @@ defmodule CodingAgent.Core.Config do
   raise it for a provider that allows more). Resolution, strongest first:
   the layered ``subagent_concurrency`` in ``config.toml`` (project over
   global), the app-env override, then the built-in default. Accepts a
-  scope root or an already-read snapshot.
+  sandbox root or an already-read snapshot.
   """
-  @spec subagent_concurrency(String.t() | nil | t()) :: pos_integer()
+  @spec subagent_concurrency(Workspace.context() | t()) :: pos_integer()
   def subagent_concurrency, do: subagent_concurrency(nil)
 
   def subagent_concurrency(%__MODULE__{} = snapshot),
@@ -176,7 +180,7 @@ defmodule CodingAgent.Core.Config do
       configured_concurrency(snapshot) ||
         app(:subagent_concurrency, @default_subagent_concurrency)
 
-  def subagent_concurrency(scope_root), do: subagent_concurrency(snapshot(scope_root))
+  def subagent_concurrency(workspace), do: subagent_concurrency(snapshot(workspace))
 
   defp configured_concurrency(%__MODULE__{config: config}) do
     case config["subagent_concurrency"] do
@@ -200,15 +204,15 @@ defmodule CodingAgent.Core.Config do
   ``config.toml`` (project over global), then the ``:subagent_model``
   app-env override. An agent definition's pinned ``model`` still wins
   over this (ADR 017 decision 5: definition > config > parent). Accepts a
-  scope root or an already-read snapshot.
+  sandbox root or an already-read snapshot.
   """
-  @spec subagent_model(String.t() | nil | t()) :: String.t() | nil
+  @spec subagent_model(Workspace.context() | t()) :: String.t() | nil
   def subagent_model, do: subagent_model(nil)
 
   def subagent_model(%__MODULE__{} = snapshot),
     do: configured_string(snapshot, "subagent_model") || app(:subagent_model, nil)
 
-  def subagent_model(scope_root), do: subagent_model(snapshot(scope_root))
+  def subagent_model(workspace), do: subagent_model(snapshot(workspace))
 
   defp configured_string(%__MODULE__{config: config}, key) do
     case config[key] do
@@ -224,7 +228,7 @@ defmodule CodingAgent.Core.Config do
   (project over global), the app-env override, then the built-in default
   (0.5).
   """
-  @spec compaction_soft_ratio(String.t() | nil | t()) :: float()
+  @spec compaction_soft_ratio(Workspace.context() | t()) :: float()
   def compaction_soft_ratio, do: compaction_soft_ratio(nil)
 
   def compaction_soft_ratio(%__MODULE__{} = snapshot),
@@ -232,7 +236,7 @@ defmodule CodingAgent.Core.Config do
       configured_ratio(snapshot, "compaction_soft_ratio") ||
         app(:compaction_soft_ratio, @default_compaction_soft_ratio)
 
-  def compaction_soft_ratio(scope_root), do: compaction_soft_ratio(snapshot(scope_root))
+  def compaction_soft_ratio(workspace), do: compaction_soft_ratio(snapshot(workspace))
 
   @doc """
   Absolute reserve held back under the model window for the HARD limit
@@ -241,7 +245,7 @@ defmodule CodingAgent.Core.Config do
   mirrors the other runtime knobs; default 64_000 (≈ one 256 KiB tool
   result plus response headroom).
   """
-  @spec compaction_hard_reserve_tokens(String.t() | nil | t()) :: pos_integer()
+  @spec compaction_hard_reserve_tokens(Workspace.context() | t()) :: pos_integer()
   def compaction_hard_reserve_tokens, do: compaction_hard_reserve_tokens(nil)
 
   def compaction_hard_reserve_tokens(%__MODULE__{} = snapshot),
@@ -249,8 +253,8 @@ defmodule CodingAgent.Core.Config do
       configured_count(snapshot, "compaction_hard_reserve_tokens") ||
         app(:compaction_hard_reserve_tokens, @default_compaction_hard_reserve_tokens)
 
-  def compaction_hard_reserve_tokens(scope_root),
-    do: compaction_hard_reserve_tokens(snapshot(scope_root))
+  def compaction_hard_reserve_tokens(workspace),
+    do: compaction_hard_reserve_tokens(snapshot(workspace))
 
   @doc """
   An ABSOLUTE soft limit in tokens (ADR 037, amendment 2026-10-22), or
@@ -266,13 +270,13 @@ defmodule CodingAgent.Core.Config do
   a configured ceiling LOWERS a limit, never raises it past what the
   window can hold.
   """
-  @spec compaction_soft_tokens(String.t() | nil | t()) :: pos_integer() | nil
+  @spec compaction_soft_tokens(Workspace.context() | t()) :: pos_integer() | nil
   def compaction_soft_tokens, do: compaction_soft_tokens(nil)
 
   def compaction_soft_tokens(%__MODULE__{} = snapshot),
     do: configured_positive_count(snapshot, "compaction_soft_tokens")
 
-  def compaction_soft_tokens(scope_root), do: compaction_soft_tokens(snapshot(scope_root))
+  def compaction_soft_tokens(workspace), do: compaction_soft_tokens(snapshot(workspace))
 
   @doc """
   An ABSOLUTE hard limit in tokens (ADR 037, amendment 2026-10-22), or
@@ -283,13 +287,13 @@ defmodule CodingAgent.Core.Config do
   IDLE session summarizes. See `compaction_soft_tokens/1` for why the
   ratio cannot express it, and for the `min` composition.
   """
-  @spec compaction_hard_tokens(String.t() | nil | t()) :: pos_integer() | nil
+  @spec compaction_hard_tokens(Workspace.context() | t()) :: pos_integer() | nil
   def compaction_hard_tokens, do: compaction_hard_tokens(nil)
 
   def compaction_hard_tokens(%__MODULE__{} = snapshot),
     do: configured_positive_count(snapshot, "compaction_hard_tokens")
 
-  def compaction_hard_tokens(scope_root), do: compaction_hard_tokens(snapshot(scope_root))
+  def compaction_hard_tokens(workspace), do: compaction_hard_tokens(snapshot(workspace))
 
   # A positive float (or integer) ratio in the layered config, else nil.
   defp configured_ratio(%__MODULE__{config: config}, key) do
@@ -342,15 +346,15 @@ defmodule CodingAgent.Core.Config do
   startup hang). A ``:loading``/unknown model takes the fallback; the
   session re-resolves when the catalog signals it is ready.
 
-  Accepts a scope root or an already-read snapshot, plus the model spec.
+  Accepts a sandbox root or an already-read snapshot, plus the model spec.
   """
-  @spec context_window(String.t() | nil | t(), String.t() | nil) :: pos_integer()
+  @spec context_window(Workspace.context() | t(), String.t() | nil) :: pos_integer()
   def context_window(scope_or_snapshot \\ nil, model \\ nil)
 
   def context_window(%__MODULE__{} = snapshot, model),
     do: context_window_resolved(snapshot, model) |> elem(0)
 
-  def context_window(scope_root, model), do: context_window(snapshot(scope_root), model)
+  def context_window(workspace, model), do: context_window(snapshot(workspace), model)
 
   @typedoc """
   Where the resolved window came from:
@@ -372,7 +376,7 @@ defmodule CodingAgent.Core.Config do
   `:fallback` window on an uncataloged model is a guess worth surfacing,
   `:loading` is provisional and self-heals.
   """
-  @spec context_window_resolved(String.t() | nil | t(), String.t() | nil) ::
+  @spec context_window_resolved(Workspace.context() | t(), String.t() | nil) ::
           {pos_integer(), window_source()}
   def context_window_resolved(scope_or_snapshot \\ nil, model \\ nil)
 
@@ -390,8 +394,8 @@ defmodule CodingAgent.Core.Config do
     end
   end
 
-  def context_window_resolved(scope_root, model),
-    do: context_window_resolved(snapshot(scope_root), model)
+  def context_window_resolved(workspace, model),
+    do: context_window_resolved(snapshot(workspace), model)
 
   @doc """
   Whether the window is pinned by ``config.toml``. When it is, the
@@ -439,7 +443,7 @@ defmodule CodingAgent.Core.Config do
   a quarter of the window for small windows and is continuous with the
   ``window - reserve`` branch at ``window = 4 * reserve``.
   """
-  @spec compaction_limits(String.t() | nil | t(), String.t() | nil) ::
+  @spec compaction_limits(Workspace.context() | t(), String.t() | nil) ::
           {pos_integer(), pos_integer(), pos_integer()}
   def compaction_limits(scope_or_snapshot \\ nil, model \\ nil)
 
@@ -448,14 +452,14 @@ defmodule CodingAgent.Core.Config do
     limits_for_window(snapshot, window)
   end
 
-  def compaction_limits(scope_root, model), do: compaction_limits(snapshot(scope_root), model)
+  def compaction_limits(workspace, model), do: compaction_limits(snapshot(workspace), model)
 
   @doc """
   `compaction_limits/2` together with the window's provenance, in one
   catalog read, so the session can resolve the limits AND decide whether
   to surface an unverified fallback window.
   """
-  @spec compaction_limits_resolved(String.t() | nil | t(), String.t() | nil) ::
+  @spec compaction_limits_resolved(Workspace.context() | t(), String.t() | nil) ::
           {{pos_integer(), pos_integer(), pos_integer()}, window_source()}
   def compaction_limits_resolved(scope_or_snapshot \\ nil, model \\ nil)
 
@@ -464,8 +468,8 @@ defmodule CodingAgent.Core.Config do
     {limits_for_window(snapshot, window), source}
   end
 
-  def compaction_limits_resolved(scope_root, model),
-    do: compaction_limits_resolved(snapshot(scope_root), model)
+  def compaction_limits_resolved(workspace, model),
+    do: compaction_limits_resolved(snapshot(workspace), model)
 
   defp limits_for_window(%__MODULE__{} = snapshot, window) do
     reserve = compaction_hard_reserve_tokens(snapshot)
@@ -504,7 +508,7 @@ defmodule CodingAgent.Core.Config do
   ``provider_retries`` in ``config.toml`` (project over global), the
   app-env override, then the built-in default (3).
   """
-  @spec provider_retries(String.t() | nil | t()) :: non_neg_integer()
+  @spec provider_retries(Workspace.context() | t()) :: non_neg_integer()
   def provider_retries, do: provider_retries(nil)
 
   def provider_retries(%__MODULE__{} = snapshot),
@@ -512,7 +516,7 @@ defmodule CodingAgent.Core.Config do
       configured_count(snapshot, "provider_retries") ||
         app(:provider_retries, @default_provider_retries)
 
-  def provider_retries(scope_root), do: provider_retries(snapshot(scope_root))
+  def provider_retries(workspace), do: provider_retries(snapshot(workspace))
 
   @doc """
   How long to wait between provider-timeout retries, in milliseconds.
@@ -521,7 +525,7 @@ defmodule CodingAgent.Core.Config do
   ``provider_retry_delay_ms`` in ``config.toml`` (project over global), the
   app-env override, then the built-in default (5000).
   """
-  @spec provider_retry_delay_ms(String.t() | nil | t()) :: non_neg_integer()
+  @spec provider_retry_delay_ms(Workspace.context() | t()) :: non_neg_integer()
   def provider_retry_delay_ms, do: provider_retry_delay_ms(nil)
 
   def provider_retry_delay_ms(%__MODULE__{} = snapshot),
@@ -529,7 +533,7 @@ defmodule CodingAgent.Core.Config do
       configured_count(snapshot, "provider_retry_delay_ms") ||
         app(:provider_retry_delay_ms, @default_provider_retry_delay_ms)
 
-  def provider_retry_delay_ms(scope_root), do: provider_retry_delay_ms(snapshot(scope_root))
+  def provider_retry_delay_ms(workspace), do: provider_retry_delay_ms(snapshot(workspace))
 
   @doc """
   The provider transport INACTIVITY timeout for a call, in milliseconds
@@ -545,7 +549,7 @@ defmodule CodingAgent.Core.Config do
   default (120_000 — ``req_llm``'s own image value, well under the 300s
   thinking path).
   """
-  @spec provider_receive_timeout_ms(String.t() | nil | t()) :: pos_integer()
+  @spec provider_receive_timeout_ms(Workspace.context() | t()) :: pos_integer()
   def provider_receive_timeout_ms, do: provider_receive_timeout_ms(nil)
 
   def provider_receive_timeout_ms(%__MODULE__{} = snapshot),
@@ -553,8 +557,8 @@ defmodule CodingAgent.Core.Config do
       configured_positive_count(snapshot, "provider_receive_timeout_ms") ||
         app(:provider_receive_timeout_ms, @default_provider_receive_timeout_ms)
 
-  def provider_receive_timeout_ms(scope_root),
-    do: provider_receive_timeout_ms(snapshot(scope_root))
+  def provider_receive_timeout_ms(workspace),
+    do: provider_receive_timeout_ms(snapshot(workspace))
 
   @doc """
   How many git checkpoints a session keeps for ``/undo`` (ADR 036).
@@ -566,7 +570,7 @@ defmodule CodingAgent.Core.Config do
   the app-env override, then the built-in default (1). ``0`` disables
   checkpoints entirely (``/undo`` then reports there is nothing to undo).
   """
-  @spec checkpoint_depth(String.t() | nil | t()) :: non_neg_integer()
+  @spec checkpoint_depth(Workspace.context() | t()) :: non_neg_integer()
   def checkpoint_depth, do: checkpoint_depth(nil)
 
   def checkpoint_depth(%__MODULE__{} = snapshot) do
@@ -574,7 +578,7 @@ defmodule CodingAgent.Core.Config do
       app(:checkpoint_depth, @default_checkpoint_depth)
   end
 
-  def checkpoint_depth(scope_root), do: checkpoint_depth(snapshot(scope_root))
+  def checkpoint_depth(workspace), do: checkpoint_depth(snapshot(workspace))
 
   # A non-negative integer in the layered config, else nil (absent/invalid
   # falls through to the next source, matching max_tool_rounds/1's shape).
@@ -606,16 +610,16 @@ defmodule CodingAgent.Core.Config do
 
   A configured value outside that set is a **loud error**, not a silent
   no-op: a typo that changes nothing is exactly the bug this accessor
-  exists to kill. Accepts a scope root or an already-read snapshot.
+  exists to kill. Accepts a sandbox root or an already-read snapshot.
   """
-  @spec reasoning_effort(String.t() | nil | t()) :: atom() | nil
+  @spec reasoning_effort(Workspace.context() | t()) :: atom() | nil
   def reasoning_effort, do: reasoning_effort(nil)
 
   def reasoning_effort(%__MODULE__{} = snapshot) do
     configured_effort(snapshot) || app_effort()
   end
 
-  def reasoning_effort(scope_root), do: reasoning_effort(snapshot(scope_root))
+  def reasoning_effort(workspace), do: reasoning_effort(snapshot(workspace))
 
   defp configured_effort(%__MODULE__{config: config}) do
     effort(config["reasoning_effort"], "config.toml `reasoning_effort`")
@@ -729,9 +733,9 @@ defmodule CodingAgent.Core.Config do
   sandbox mounts are: they would resolve against a varying CWD.
   """
   @spec resolve_store(String.t(), String.t() | nil) :: {:ok, String.t()} | {:error, term()}
-  def resolve_store(selector, scope_root \\ nil) when is_binary(selector) do
+  def resolve_store(selector, workspace \\ nil) when is_binary(selector) do
     selector = String.trim(selector)
-    stores = snapshot(scope_root).config["stores"] || %{}
+    stores = snapshot(workspace).config["stores"] || %{}
 
     case Map.get(stores, selector) do
       # a named store's *value* may still be a bad path (relative)
@@ -748,8 +752,8 @@ defmodule CodingAgent.Core.Config do
 
   @doc "The configured named stores (`config.toml [stores]`)."
   @spec stores(String.t() | nil) :: %{String.t() => String.t()}
-  def stores(scope_root \\ nil) do
-    case snapshot(scope_root).config["stores"] do
+  def stores(workspace \\ nil) do
+    case snapshot(workspace).config["stores"] do
       %{} = stores -> stores
       _ -> %{}
     end
@@ -771,26 +775,26 @@ defmodule CodingAgent.Core.Config do
   the per-frame `UserConfig.load` CPU-storm lesson).
   """
   @spec select_store!(String.t() | nil, String.t() | nil) :: String.t()
-  def select_store!(selector, scope_root \\ nil)
+  def select_store!(selector, workspace \\ nil)
 
   # An explicit selector always re-pins (the flag is the user's choice).
-  def select_store!(selector, scope_root) when is_binary(selector) do
-    pin_store!(selector, scope_root)
+  def select_store!(selector, workspace) when is_binary(selector) do
+    pin_store!(selector, workspace)
   end
 
   # No flag: keep an already-pinned store (the strongest layer), else
   # resolve the ambient selector / default and pin that.
-  def select_store!(nil, scope_root) do
+  def select_store!(nil, workspace) do
     case app(:store_path, nil) do
       path when is_binary(path) -> path
-      _ -> pin_store!(ambient_selector(), scope_root)
+      _ -> pin_store!(ambient_selector(), workspace)
     end
   end
 
-  defp pin_store!(nil, _scope_root), do: put_store_path(default_store_path())
+  defp pin_store!(nil, _workspace), do: put_store_path(default_store_path())
 
-  defp pin_store!(selector, scope_root) do
-    case resolve_store(selector, scope_root) do
+  defp pin_store!(selector, workspace) do
+    case resolve_store(selector, workspace) do
       {:ok, path} -> put_store_path(path)
       {:error, reason} -> raise store_error(selector, reason)
     end

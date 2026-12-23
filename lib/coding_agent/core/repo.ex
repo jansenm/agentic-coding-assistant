@@ -8,11 +8,11 @@ defmodule CodingAgent.Core.Repo do
 
   One place needs the answer — "where does the enclosing repo start?":
 
-    * `Sandbox.Bwrap.git_dirs/1`: a `scope_root` that is a SUBDIRECTORY of
-      the checkout finds no `.git` at the scope root, so `git add`/`commit`
+    * `Sandbox.Bwrap.git_dirs/1`: a `sandbox` root that is a SUBDIRECTORY of
+      the checkout finds no `.git` at the sandbox root, so `git add`/`commit`
       and the checkpoint index died with EROFS (the read-only `/` bind) —
       silently. A `git worktree` is the same shape: `.git` is a FILE at the
-      scope root, so we follow it the same way.
+      sandbox root, so we follow it the same way.
 
   One rule answers it: walk UP from the directory until a `.git` entry is
   found (a directory for a normal checkout, a FILE for a worktree/submodule
@@ -24,8 +24,8 @@ defmodule CodingAgent.Core.Repo do
   The walk stops at the git root, never above it: `.git` in a parent
   *outside* the repo is not ours.
 
-  Note that the SCOPE ROOT itself never moves: `.coding-agent/` and
-  `AGENTS.md` are read at the scope root alone (`Core.UserConfig`,
+  Note that the SANDBOX ROOT itself never moves: `.coding-agent/` and
+  `AGENTS.md` are read at the sandbox root alone (`Core.UserConfig`,
   `Core.ProjectMemory`), not here. Only the sandbox bind needs `.git`,
   wherever it lives.
   """

@@ -18,7 +18,7 @@ defmodule CodingAgent.Core.Permissions do
     * agent-definition entries (role `"default"` in slice 2b)
 
   Path patterns are globs matched against the path *relative to the
-  scope root*. Dialect: `*` matches within one path segment, `**`
+  sandbox root*. Dialect: `*` matches within one path segment, `**`
   spans segments, `?` matches one character, all else is literal.
   Among matching patterns, the most specific wins (by segment count);
   ties resolve to the more restrictive decision — which keeps the
@@ -44,7 +44,7 @@ defmodule CodingAgent.Core.Permissions do
   @type layer :: %{String.t() => entries()}
 
   @typedoc """
-  How read-write `shell` is: `:rw` (the scope root is writable, today's
+  How read-write `shell` is: `:rw` (the sandbox root is writable, today's
   behaviour) or `:ro` (allowed, but the sandbox binds the root read-only).
   Written in a policy/definition as `shell = "read_only"`.
   """
@@ -277,7 +277,7 @@ defmodule CodingAgent.Core.Permissions do
   end
 
   # `shell = "read_only"` is a bare value on the shell key, not a decision:
-  # it means "allowed, but the sandbox binds the scope root read-only".
+  # it means "allowed, but the sandbox binds the sandbox root read-only".
   # It is the ONLY key that accepts it (only shell has a rw/ro root).
   # Pulled out here so the rest of the table stays pattern => decision.
   defp split_shell_mode(perms, path) do
@@ -400,7 +400,7 @@ defmodule CodingAgent.Core.Permissions do
   # -- Lookup ----------------------------------------------------------------------
 
   @doc """
-  Effective decision for `tool` on `rel_path` (relative to the scope
+  Effective decision for `tool` on `rel_path` (relative to the sandbox
   root). This is THE production policy path: an explicit entry always
   wins, otherwise the fallback applies.
 
@@ -479,7 +479,7 @@ defmodule CodingAgent.Core.Permissions do
   def disabled(%__MODULE__{disabled: list}), do: list
 
   @doc """
-  How read-write `shell` is for this policy: `:rw` (the scope root is
+  How read-write `shell` is for this policy: `:rw` (the sandbox root is
   writable) or `:ro` (allowed, but the sandbox binds the root read-only).
   """
   @spec shell_mode(t()) :: shell_mode()

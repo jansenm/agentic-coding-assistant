@@ -23,7 +23,7 @@ defmodule CodingAgent.Core.Session.Prompt do
   `<system-reminder>` message, rebuilt per call (ADR 024):
 
     * the **environment block** (`environment/2`) — the model of THIS
-      call, the git branch, whether the scope root is a repository, the
+      call, the git branch, whether the sandbox root is a repository, the
       date. What is constant moved to the session header: the same fact
       re-sent uncached on every round is the one cost this channel
       creates, and it is bounded so that it stays a few hundred bytes;
@@ -145,20 +145,26 @@ defmodule CodingAgent.Core.Session.Prompt do
 
   @doc """
   The base prompt: the framework prompt for `model` (or `override`), the
-  project memory for `scope_root`, and the session header. This is the
-  value stored as `base_prompt`.
+  project memory for the workspace context, and the session header. This is
+  the value stored as `base_prompt`.
 
-  `opts` carries the one fact the header cannot derive from the scope
+  `opts` carries the one fact the header cannot derive from the workspace
   root: `:store`, the session database (checkpoint refs are
   store-namespaced, so a history question is answered against a named
   store). It is an option rather than a `Config` read so this module stays
   a string composer.
   """
-  @spec base(String.t() | nil, String.t() | nil, String.t() | nil, keyword()) :: String.t()
-  def base(override, scope_root, model \\ nil, opts \\ []) do
+  @spec base(
+          String.t() | nil,
+          CodingAgent.Core.Workspace.context(),
+          String.t() | nil,
+          keyword()
+        ) :: String.t()
+  def base(override, workspace, model \\ nil, opts \\ []) do
+    root = CodingAgent.Core.Workspace.root(workspace)
     override = override || framework(model)
-    base = CodingAgent.Core.ProjectMemory.append(override, scope_root)
-    base <> "\n\n" <> session_header(scope_root, opts)
+    base = CodingAgent.Core.ProjectMemory.append(override, root)
+    base <> "\n\n" <> session_header(root, opts)
   end
 
   # The session header: the facts that cannot change while this system
@@ -172,8 +178,8 @@ defmodule CodingAgent.Core.Session.Prompt do
   # Resume is the one hole: a base prompt is composed once and restored
   # from the store, so a session resumed on another PLATFORM keeps the old
   # row — the same trade project memory already makes (review I23).
-  defp session_header(scope_root, opts) do
-    dir = scope_root || File.cwd!()
+  defp session_header(workspace_root, opts) do
+    dir = workspace_root || File.cwd!()
 
     lines =
       [
@@ -197,8 +203,8 @@ defmodule CodingAgent.Core.Session.Prompt do
 
   @doc """
   The per-call environment block (ADR 024): the model of THIS call, whether
-  the scope root is a repository, the git branch/worktree, the agent mode,
-  and the date. Rides the trailing state message ON THE WIRE only — never
+  the workspace/sandbox root is a repository, the git branch/worktree, the
+  agent mode, and the date. Rides the trailing state message ON THE WIRE only — never
   persisted, because it changes every call.
 
   The constant half of the old block (harness, platform, working
@@ -207,7 +213,7 @@ defmodule CodingAgent.Core.Session.Prompt do
 
   The block also names the SESSION the model cannot infer from the tree:
 
-    * the git branch and whether the scope root is a linked WORKTREE
+    * the git branch and whether the workspace root is a linked WORKTREE
       (``git worktree list`` is otherwise a tool round just to learn
       "which checkout am I in");
     * the agent mode (``plan`` = read-only, ``build`` = read-write) — the
@@ -218,9 +224,10 @@ defmodule CodingAgent.Core.Session.Prompt do
   caller) emits the same block as before, so this stays a pure prompt
   function.
   """
-  @spec environment(String.t() | nil, String.t() | nil, keyword()) :: String.t()
-  def environment(model, scope_root, opts \\ []) do
-    dir = scope_root || File.cwd!()
+  @spec environment(String.t() | nil, CodingAgent.Core.Workspace.context(), keyword()) ::
+          String.t()
+  def environment(model, workspace, opts \\ []) do
+    dir = CodingAgent.Core.Workspace.root(workspace) || File.cwd!()
 
     lines =
       [
@@ -276,10 +283,14 @@ defmodule CodingAgent.Core.Session.Prompt do
   moduledoc). The stored context is untouched: the block is rebuilt per
   call so its date and model are current (ADR 024).
   """
-  @spec with_environment(ReqLLM.Context.t(), String.t() | nil, String.t() | nil, keyword()) ::
-          ReqLLM.Context.t()
-  def with_environment(context, model, scope_root, opts \\ []) do
-    append_state_block(context, environment(model, scope_root, opts))
+  @spec with_environment(
+          ReqLLM.Context.t(),
+          String.t() | nil,
+          CodingAgent.Core.Workspace.context(),
+          keyword()
+        ) :: ReqLLM.Context.t()
+  def with_environment(context, model, workspace, opts \\ []) do
+    append_state_block(context, environment(model, workspace, opts))
   end
 
   @doc """
@@ -582,7 +593,7 @@ defmodule CodingAgent.Core.Session.Prompt do
     shell_clause =
       case shell_mode do
         :ro ->
-          "the shell runs with the scope root READ-ONLY: builds, tests and any " <>
+          "the shell runs with the sandbox root READ-ONLY: builds, tests and any " <>
             "command that writes inside the tree fail with a read-only filesystem " <>
             "error — do not retry them"
 
@@ -810,7 +821,7 @@ defmodule CodingAgent.Core.Session.Prompt do
 
   defp git_repo?(dir) do
     # A cheap filesystem check: a `.git` entry (dir for a checkout, file
-    # for a worktree) at the scope root. We do not shell out to git.
+    # for a worktree) at the sandbox root. We do not shell out to git.
     File.exists?(Path.join(dir, ".git"))
   end
 

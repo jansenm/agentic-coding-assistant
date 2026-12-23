@@ -44,7 +44,7 @@ defmodule CodingAgent.Core.Tools.ReadFile do
         path: [
           type: :string,
           required: true,
-          doc: "Path to read (relative paths resolve against the session scope root)"
+          doc: "Path to read (relative paths resolve against the session sandbox root)"
         ],
         offset: [
           type: :integer,

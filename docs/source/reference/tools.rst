@@ -15,7 +15,7 @@ agents only, ADR 017/018).
 The scope
 ---------
 
-Every path tool is bounded to the session's **scope root** (the working
+Every path tool is bounded to the session's **sandbox root** (the working
 directory, ADR 030): reads outside it are rejected and the sandbox mounts
 the rest of the filesystem read-only. ``grep``/``glob`` are front ends to
 a **required** engine — ``rg`` for content, ``fd`` for filenames — so a
@@ -97,7 +97,7 @@ confined, so ``shell``/``git`` are allowed by default; a stated escalation
        numbers without writing. It does not format and does not move
        aliases with the region.
    * - ``shell``
-     - Run a command through ``/bin/sh`` in the scope root; captures
+     - Run a command through ``/bin/sh`` in the sandbox root; captures
        stdout+stderr and the exit code. Default timeout 300 s, hard cap
        1800 s. Git commands that change the repository fail with
        ``index.lock: Read-only file system`` unless the call requests

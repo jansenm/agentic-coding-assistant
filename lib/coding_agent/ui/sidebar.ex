@@ -16,7 +16,7 @@ defmodule CodingAgent.UI.Sidebar do
   The rows are ordered by the question a reader asks them, not by which
   number arrived first:
 
-    * **where am I** — the scope heading (the repo basename), a body line
+    * **where am I** — the workspace heading (the root basename), a body line
       in `:emphasis` rather than a `Block` title: a one-sided border paints
       a title one cell in from the edge, which reads as neither heading nor
       content;
@@ -64,7 +64,7 @@ defmodule CodingAgent.UI.Sidebar do
   @subagent_cap 8
 
   @type t :: %__MODULE__{
-          scope_root: String.t() | nil,
+          workspace_root: String.t() | nil,
           session_id: String.t(),
           running_agent: String.t() | nil,
           next_agent: String.t() | nil,
@@ -83,7 +83,7 @@ defmodule CodingAgent.UI.Sidebar do
           width: pos_integer()
         }
 
-  defstruct scope_root: nil,
+  defstruct workspace_root: nil,
             session_id: "",
             running_agent: nil,
             next_agent: nil,
@@ -104,6 +104,15 @@ defmodule CodingAgent.UI.Sidebar do
   @doc "Builds the panel from resolved values (see the moduledoc)."
   @spec new(keyword()) :: t()
   def new(opts) do
+    opts =
+      case {Keyword.has_key?(opts, :workspace_root), Keyword.fetch(opts, :scope_root)} do
+        {false, {:ok, root}} ->
+          opts |> Keyword.put(:workspace_root, root) |> Keyword.delete(:scope_root)
+
+        _ ->
+          opts
+      end
+
     opts
     |> Keyword.put_new(:usage, Usage.new())
     |> then(&struct!(__MODULE__, &1))
@@ -134,7 +143,7 @@ defmodule CodingAgent.UI.Sidebar do
   """
   @spec lines(t()) :: [ExRatatui.Text.Line.t()]
   def lines(%__MODULE__{} = panel) do
-    [Styles.heading(scope_name(panel.scope_root), :sidebar), Styles.gap()] ++
+    [Styles.heading(workspace_name(panel.workspace_root), :sidebar), Styles.gap()] ++
       Styles.definition_list(identity(panel), :sidebar) ++
       subagent_section(panel) ++
       todo_section(panel) ++
@@ -355,14 +364,14 @@ defmodule CodingAgent.UI.Sidebar do
   # path is far wider than the panel). A scope with no basename ("/") or no
   # scope at all (a half-built state) falls back to something printable
   # rather than a blank heading.
-  defp scope_name(root) when is_binary(root) and root != "" do
+  defp workspace_name(root) when is_binary(root) and root != "" do
     case Path.basename(root) do
       "" -> root
       name -> name
     end
   end
 
-  defp scope_name(_), do: "—"
+  defp workspace_name(_), do: "—"
 
   defp help do
     [

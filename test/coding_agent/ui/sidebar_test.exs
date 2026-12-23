@@ -28,7 +28,7 @@ defmodule CodingAgent.UI.SidebarTest do
     Sidebar.new(
       Keyword.merge(
         [
-          scope_root: "/work/my-repo",
+          workspace_root: "/work/my-repo",
           session_id: "tui-abc123",
           next_agent: "build",
           model: "ollama_cloud:glm-5.3-flash",

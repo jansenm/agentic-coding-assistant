@@ -424,16 +424,17 @@ defmodule CodingAgent.Core.SessionTest do
       id = "idle-held-#{System.unique_integer([:positive])}"
       call = %{id: "c1", name: "webfetch", arguments: %{"url" => "http://example.com/"}}
 
-      snapshot = %State{
-        id: id,
-        context: ReqLLM.Context.new(),
-        model: "openai:gpt-4o",
-        status: :idle,
-        scope_root: root,
-        pending_tool_calls: [call],
-        pending_round_calls: [call],
-        pending_round_results: []
-      }
+      snapshot =
+        State.new(
+          id: id,
+          context: ReqLLM.Context.new(),
+          model: "openai:gpt-4o",
+          status: :idle,
+          scope_root: root,
+          pending_tool_calls: [call],
+          pending_round_calls: [call],
+          pending_round_results: []
+        )
 
       {:ok, _pid} =
         CodingAgent.Core.Session.Supervisor.start_session(Session.resume_opts(snapshot))
@@ -450,16 +451,17 @@ defmodule CodingAgent.Core.SessionTest do
       id = "parked-#{System.unique_integer([:positive])}"
       call = %{id: "c1", name: "webfetch", arguments: %{"url" => "http://example.com/"}}
 
-      snapshot = %State{
-        id: id,
-        context: ReqLLM.Context.new(),
-        model: "openai:gpt-4o",
-        status: :interrupted,
-        scope_root: root,
-        pending_tool_calls: [call],
-        pending_round_calls: [call],
-        pending_round_results: []
-      }
+      snapshot =
+        State.new(
+          id: id,
+          context: ReqLLM.Context.new(),
+          model: "openai:gpt-4o",
+          status: :interrupted,
+          scope_root: root,
+          pending_tool_calls: [call],
+          pending_round_calls: [call],
+          pending_round_results: []
+        )
 
       {:ok, _pid} =
         CodingAgent.Core.Session.Supervisor.start_session(Session.resume_opts(snapshot))

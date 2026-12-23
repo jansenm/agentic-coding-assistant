@@ -7,7 +7,7 @@ defmodule CodingAgent.Core.Tools.Escalation do
   The coarse **escalations** of ADR 015: `network` and `change_vcs`.
 
   A tool call may state them as booleans; each widens the sandbox profile
-  beyond what the scope already grants, so each re-enables the permission
+  beyond what the sandbox already grants, so each re-enables the permission
   prompt even under confinement and each requires a `reason` the human
   reads before answering. They are never inferred from command text — the
   agent states its intent, the human decides.
@@ -27,7 +27,7 @@ defmodule CodingAgent.Core.Tools.Escalation do
   Named `change_vcs`, not `git_write` (2026-10-22): the grant is about the
   repository's VERSION CONTROL state — index, objects, refs — which is
   already phrased VCS-neutrally in the sandbox profile, and which for a
-  worktree or a subdirectory session is not "the `.git` in the scope" at
+  worktree or a subdirectory session is not "the `.git` in the sandbox" at
   all. A future second VCS then widens the same grant rather than adding a
   synonym.
   """

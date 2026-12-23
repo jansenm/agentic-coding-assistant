@@ -27,7 +27,7 @@ defmodule CodingAgent.Core.Tools.Shell do
   `reset`, `stash`, …) fails under the default profile with
   `index.lock: Read-only file system` — the git metadata the command
   writes is bound read-only, which for a linked worktree is the MAIN
-  repository's `.git` outside the scope root. The `git` tool runs with
+  repository's `.git` outside the sandbox root. The `git` tool runs with
   that grant already; `shell` needs it stated.
 
   The gate surfaces the requested timeout at the soft cap
@@ -70,11 +70,11 @@ defmodule CodingAgent.Core.Tools.Shell do
     ReqLLM.Tool.new!(
       name: "shell",
       description:
-        "Run a shell command in the session scope root (through /bin/sh). " <>
+        "Run a shell command in the session sandbox root (through /bin/sh). " <>
           "Captures stdout and stderr, and reports the exit code. Give long " <>
           "commands a suitable timeout_secs (seconds); the hard cap is " <>
           "#{@max_timeout}s — split longer work into several commands. " <>
-          "The command runs confined (filesystem limited to the scope and " <>
+          "The command runs confined (filesystem limited to the sandbox and " <>
           "configured caches, no network). Git commands that change the " <>
           "repository (add, commit, tag, reset) fail with `index.lock: " <>
           "Read-only file system` unless you request change_vcs; the git " <>
@@ -173,7 +173,7 @@ defmodule CodingAgent.Core.Tools.Shell do
   defdelegate escalation_verdict(args), to: Escalation, as: :verdict
 
   @doc """
-  Builds the sandbox profile for a call from the scope and the
+  Builds the sandbox profile for a call from the tool scope and the
   escalations the agent requested. Public so the gate and tests share one
   source of truth. `scope` may carry the mount schema (`:mounts`); absent
   or nil mounts add nothing.
@@ -261,7 +261,7 @@ defmodule CodingAgent.Core.Tools.Shell do
   # instead of 200, and the tools have no pipeline, so a hint there would steer
   # the caller away from the better call. That is the END of the list (owner
   # ruling 2026-10-28): enumerating every spelling an agent could use is an arms
-  # race the table cannot win, and does not need to — the scope root is read-only
+  # race the table cannot win, and does not need to — the sandbox root is read-only
   # unless write access is granted, so the hint exists to save a round, not to
   # bound anything.
   #
@@ -383,13 +383,13 @@ defmodule CodingAgent.Core.Tools.Shell do
 
   # One clause, because the facts nest: `root_ro` is a POLICY that no flag
   # lifts (the narrower grant wins, so `change_vcs` cannot re-open what a
-  # read-only agent closed), and it makes even the scope root unwritable —
+  # read-only agent closed), and it makes even the sandbox root unwritable —
   # a note telling such an agent to reach for a flag would send it after a
   # lever it does not have, and calling the root "writable" would be false.
   defp cause(profile) do
     cond do
       Map.get(profile, :root_ro, false) ->
-        "This agent's scope root is bound read-only (shell_mode: :ro) — a policy, not " <>
+        "This agent's sandbox root is bound read-only (shell_mode: :ro) — a policy, not " <>
           "a missing flag, so no tool can write here."
 
       Map.get(profile, :change_vcs, false) ->
@@ -405,11 +405,11 @@ defmodule CodingAgent.Core.Tools.Shell do
   end
 
   defp writable_roots,
-    do: "Only the scope root and the configured cache mounts are writable. "
+    do: "Only the sandbox root and the configured cache mounts are writable. "
 
   # Said unconditionally, because it is true of every profile: no grant in
   # the mount table widens the filesystem (review N115). Without it the note
-  # offers `change_vcs` for a path outside the scope root — measured by
+  # offers `change_vcs` for a path outside the sandbox root — measured by
   # deleting a file in the OTHER worktree, which no tool can write.
   defp outside,
     do:

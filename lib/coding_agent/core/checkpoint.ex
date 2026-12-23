@@ -7,7 +7,7 @@ defmodule CodingAgent.Core.Checkpoint do
   Git-backed file checkpoints (ADR 036): the "Git is the undo mechanism"
   principle made usable.
 
-  A checkpoint captures the scope worktree — tracked files, and untracked
+  A checkpoint captures the sandbox worktree — tracked files, and untracked
   but not ignored files — as a git tree object, **without touching** the
   human's ``HEAD``, index, stash or branches. It also records the human's
   **staged** tree (the real index as its own tree), so ``restore/2`` puts
@@ -70,35 +70,35 @@ defmodule CodingAgent.Core.Checkpoint do
   @doc """
   Captures the worktree as a checkpoint.
 
-  Returns ``{:ok, checkpoint}`` on success, ``:skip`` when the scope root
+  Returns ``{:ok, checkpoint}`` on success, ``:skip`` when the sandbox root
   is not a git work tree (nothing to undo) or there is no session scratch
   (a per-call tmpfs ``/tmp`` cannot carry the temp index), or
   ``{:error, reason}`` when git ran but failed.
   """
   @spec snapshot(map(), String.t()) :: {:ok, t()} | :skip | {:error, term()}
-  def snapshot(scope, session_id) do
-    root = Path.expand(scope.root)
+  def snapshot(sandbox, session_id) do
+    root = Path.expand(sandbox.root)
 
     # The bind and the temp index must name the SAME scratch: build the
     # profile from the session id this checkpoint belongs to (the one the
     # ref carries), never from a possibly-different `scope.session_id`.
-    profile = Git.profile(Map.put(scope, :session_id, session_id))
+    profile = Git.profile(Map.put(sandbox, :session_id, session_id))
 
     case scratch_paths(session_id, profile) do
       nil ->
         :skip
 
       {tmp_host, tmp_sandbox} ->
-        with :ok <- ensure_repo(scope, root) do
+        with :ok <- ensure_repo(sandbox, root) do
           File.mkdir_p!(Path.dirname(tmp_host))
           _ = File.rm(tmp_host)
 
-          untracked = ls_untracked(scope, root)
-          staged_tree = staged_tree(scope, root)
+          untracked = ls_untracked(sandbox, root)
+          staged_tree = staged_tree(sandbox, root)
 
-          with {:ok, tree} <- write_tree(scope, root, tmp_sandbox, profile),
-               {:ok, commit} <- commit_tree(scope, root, tree),
-               {:ok, ref} <- anchor(scope, root, session_id, commit) do
+          with {:ok, tree} <- write_tree(sandbox, root, tmp_sandbox, profile),
+               {:ok, commit} <- commit_tree(sandbox, root, tree),
+               {:ok, ref} <- anchor(sandbox, root, session_id, commit) do
             {:ok,
              %{
                ref: ref,
@@ -119,14 +119,14 @@ defmodule CodingAgent.Core.Checkpoint do
   staged content.
   """
   @spec restore(map(), t()) :: :ok | {:error, term()}
-  def restore(scope, checkpoint) do
-    root = Path.expand(scope.root)
+  def restore(sandbox, checkpoint) do
+    root = Path.expand(sandbox.root)
 
-    with :ok <- ensure_repo(scope, root),
-         :ok <- read_tree(scope, root, checkpoint.tree),
-         :ok <- restore_staged(scope, root, checkpoint.staged_tree),
-         :ok <- remove_created(scope, root, checkpoint.untracked) do
-      drop_ref(scope, root, checkpoint.ref)
+    with :ok <- ensure_repo(sandbox, root),
+         :ok <- read_tree(sandbox, root, checkpoint.tree),
+         :ok <- restore_staged(sandbox, root, checkpoint.staged_tree),
+         :ok <- remove_created(sandbox, root, checkpoint.untracked) do
+      drop_ref(sandbox, root, checkpoint.ref)
       :ok
     end
   end
@@ -136,8 +136,8 @@ defmodule CodingAgent.Core.Checkpoint do
   when a session is deleted). Best effort: a missing ref is not an error.
   """
   @spec drop(map(), t()) :: :ok
-  def drop(scope, checkpoint) do
-    drop_ref(scope, Path.expand(scope.root), checkpoint.ref)
+  def drop(sandbox, checkpoint) do
+    drop_ref(sandbox, Path.expand(sandbox.root), checkpoint.ref)
     :ok
   end
 
@@ -169,8 +169,8 @@ defmodule CodingAgent.Core.Checkpoint do
   Best effort: a non-git root, or a git failure, drops nothing.
   """
   @spec reconcile(map(), [String.t()]) :: [String.t()]
-  def reconcile(scope, known_sessions) do
-    root = Path.expand(scope.root)
+  def reconcile(sandbox, known_sessions) do
+    root = Path.expand(sandbox.root)
 
     # The sweep runs off the start path (`Session.schedule_checkpoint_reconcile/2`),
     # so it can race the root's owner: a live session's root may be removed
@@ -183,13 +183,13 @@ defmodule CodingAgent.Core.Checkpoint do
     if File.dir?(root) do
       known = known_sessions |> Enum.map(&ref_name/1) |> MapSet.new()
 
-      case git(scope, root, ["for-each-ref", "--format=%(refname)", ref_prefix()], []) do
+      case git(sandbox, root, ["for-each-ref", "--format=%(refname)", ref_prefix()], []) do
         {:ok, out, 0} ->
           out
           |> split_lines()
           |> Enum.filter(&String.starts_with?(&1, ref_prefix()))
           |> Enum.filter(&orphan?(&1, store_ns(), known))
-          |> tap(fn refs -> Enum.each(refs, &drop_ref(scope, root, &1)) end)
+          |> tap(fn refs -> Enum.each(refs, &drop_ref(sandbox, root, &1)) end)
 
         _ ->
           []
@@ -216,18 +216,18 @@ defmodule CodingAgent.Core.Checkpoint do
 
   # -- git plumbing -----------------------------------------------------------
 
-  defp ensure_repo(scope, root) do
-    case git(scope, root, ["rev-parse", "--is-inside-work-tree"], []) do
+  defp ensure_repo(sandbox, root) do
+    case git(sandbox, root, ["rev-parse", "--is-inside-work-tree"], []) do
       {:ok, "true\n", 0} -> :ok
       _ -> :skip
     end
   end
 
-  defp write_tree(scope, root, tmp_index, profile) do
+  defp write_tree(sandbox, root, tmp_index, profile) do
     env = [{"GIT_INDEX_FILE", tmp_index}]
 
-    with {:ok, _, 0} <- git(scope, root, ["add", "-A"], env, profile),
-         {:ok, out, 0} <- git(scope, root, ["write-tree"], env, profile) do
+    with {:ok, _, 0} <- git(sandbox, root, ["add", "-A"], env, profile),
+         {:ok, out, 0} <- git(sandbox, root, ["write-tree"], env, profile) do
       {:ok, String.trim(out)}
     else
       {:ok, out, code} -> {:error, {:write_tree_failed, code, String.trim(out)}}
@@ -236,8 +236,8 @@ defmodule CodingAgent.Core.Checkpoint do
 
   # The human's staged state as a tree, read from the REAL index without
   # writing it. Best effort: an unmerged index cannot be written (nil).
-  defp staged_tree(scope, root) do
-    case git(scope, root, ["write-tree"], []) do
+  defp staged_tree(sandbox, root) do
+    case git(sandbox, root, ["write-tree"], []) do
       {:ok, out, 0} -> String.trim(out)
       _ -> nil
     end
@@ -249,7 +249,7 @@ defmodule CodingAgent.Core.Checkpoint do
   # refs, not the objects. Nothing traverses the chain (Restore works off
   # `tree`/`staged_tree`), so dropping the parent costs nothing and lets a
   # dropped ref's objects be collected.
-  defp commit_tree(scope, root, tree) do
+  defp commit_tree(sandbox, root, tree) do
     args = [
       "-c",
       "user.name=coding-agent",
@@ -261,7 +261,7 @@ defmodule CodingAgent.Core.Checkpoint do
       "coding-agent checkpoint"
     ]
 
-    case git(scope, root, args, []) do
+    case git(sandbox, root, args, []) do
       {:ok, out, 0} -> {:ok, String.trim(out)}
       {:ok, out, code} -> {:error, {:commit_tree_failed, code, String.trim(out)}}
     end
@@ -271,10 +271,10 @@ defmodule CodingAgent.Core.Checkpoint do
   # so a ref can be attributed to its store and session without decoding
   # state — which is what the reconciliation pass needs. The commit half
   # still disambiguates two snapshots of one session.
-  defp anchor(scope, root, session_id, commit) do
+  defp anchor(sandbox, root, session_id, commit) do
     ref = ref_prefix() <> store_ns() <> "/" <> ref_name(session_id) <> "/" <> commit
 
-    case git(scope, root, ["update-ref", ref, commit], []) do
+    case git(sandbox, root, ["update-ref", ref, commit], []) do
       {:ok, _, 0} -> {:ok, ref}
       {:ok, out, code} -> {:error, {:anchor_failed, code, String.trim(out)}}
     end
@@ -301,8 +301,8 @@ defmodule CodingAgent.Core.Checkpoint do
     end
   end
 
-  defp read_tree(scope, root, tree) do
-    case git(scope, root, ["read-tree", "--reset", "-u", tree], []) do
+  defp read_tree(sandbox, root, tree) do
+    case git(sandbox, root, ["read-tree", "--reset", "-u", tree], []) do
       {:ok, _, 0} -> :ok
       {:ok, out, code} -> {:error, {:read_tree_failed, code, String.trim(out)}}
     end
@@ -310,22 +310,22 @@ defmodule CodingAgent.Core.Checkpoint do
 
   # Put the human's staged entries back (index only; the worktree was set
   # by `read_tree/3`). No `-u`, so files on disk are untouched.
-  defp restore_staged(_scope, _root, nil), do: :ok
+  defp restore_staged(_sandbox, _root, nil), do: :ok
 
-  defp restore_staged(scope, root, staged_tree) do
-    case git(scope, root, ["read-tree", staged_tree], []) do
+  defp restore_staged(sandbox, root, staged_tree) do
+    case git(sandbox, root, ["read-tree", staged_tree], []) do
       {:ok, _, 0} -> :ok
       {:ok, out, code} -> {:error, {:restore_staged_failed, code, String.trim(out)}}
     end
   end
 
-  defp drop_ref(scope, root, ref) do
-    _ = git(scope, root, ["update-ref", "-d", ref], [])
+  defp drop_ref(sandbox, root, ref) do
+    _ = git(sandbox, root, ["update-ref", "-d", ref], [])
     :ok
   end
 
-  defp ls_untracked(scope, root) do
-    case git(scope, root, ["ls-files", "--others", "--exclude-standard"], []) do
+  defp ls_untracked(sandbox, root) do
+    case git(sandbox, root, ["ls-files", "--others", "--exclude-standard"], []) do
       {:ok, out, 0} -> split_lines(out)
       _ -> []
     end
@@ -334,10 +334,10 @@ defmodule CodingAgent.Core.Checkpoint do
   # Delete the files that are untracked NOW but were not at snapshot time:
   # exactly what the turn created. Ignored files never appear (the
   # `--exclude-standard` list excludes them), so they are never removed.
-  defp remove_created(scope, root, before) do
+  defp remove_created(sandbox, root, before) do
     before = MapSet.new(before)
 
-    for path <- ls_untracked(scope, root), not MapSet.member?(before, path) do
+    for path <- ls_untracked(sandbox, root), not MapSet.member?(before, path) do
       _ = File.rm_rf(Path.join(root, path))
     end
 
@@ -345,9 +345,9 @@ defmodule CodingAgent.Core.Checkpoint do
   end
 
   # Run one git command through the sandbox under the git tool's profile
-  # (change_vcs), non-interactively. cwd is the scope root.
-  defp git(scope, root, args, env, profile \\ nil) do
-    profile = profile || Git.profile(scope)
+  # (change_vcs), non-interactively. cwd is the sandbox root.
+  defp git(sandbox, root, args, env, profile \\ nil) do
+    profile = profile || Git.profile(sandbox)
 
     case Exec.run({:exec, "git", args}, root, 60, profile, env: Exec.agent_env() ++ env) do
       {:ok, out, status} -> {:ok, out, status}

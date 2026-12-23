@@ -179,7 +179,7 @@ defmodule CodingAgent.Core.Tools do
 
   @doc """
   The sandbox profile for the native file tools and the read-only
-  delegations (`grep`/`glob`): the scope root plus its configured mounts,
+  delegations (`grep`/`glob`): the sandbox root plus its configured mounts,
   no network and no VCS write.
 
   ADR 030: this is the ONE profile for every non-git tool. A read-only
@@ -208,7 +208,7 @@ defmodule CodingAgent.Core.Tools do
   end
 
   @doc """
-  Whether a path lies inside the scope tree — a DISCOVERY predicate
+  Whether a path lies inside the sandbox tree — a DISCOVERY predicate
   (ADR 030), not a boundary.
 
   Used to filter enumerator output (a `grep`/`glob` result the search
@@ -217,7 +217,7 @@ defmodule CodingAgent.Core.Tools do
   path.
 
   `..` traversal must not leave `scope.root`, and **symlinks are
-  resolved physically** before the check — a link inside the scope
+  resolved physically** before the check — a link inside the sandbox
   pointing outside it is rejected (a symlinked root itself is fine: the
   root is resolved first). That is what makes the result filter honest:
   an out-of-scope symlink's target can never be REPORTED, even if the
@@ -246,7 +246,7 @@ defmodule CodingAgent.Core.Tools do
     # component is a symlink, restart resolution with the link target
     # followed by all remaining segments (handles chains, and links
     # whose targets contain further links). Dangling links continue
-    # textually; the scope check still applies and execution fails
+    # textually; the sandbox check still applies and execution fails
     # naturally on the missing file.
     if hops > 16 do
       raise ArgumentError, "too many symlink hops resolving #{inspect(path)}"

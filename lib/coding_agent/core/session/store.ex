@@ -23,7 +23,8 @@ defmodule CodingAgent.Core.Session.Store do
         id TEXT PRIMARY KEY,
         format_version INTEGER,
         saved_at INTEGER,       -- unix seconds (list ordering, prune by age)
-        model TEXT, status TEXT, scope_root TEXT,   -- the picker's columns
+        model TEXT, status TEXT,
+        workspace_root TEXT, workspace_name TEXT, project TEXT, binding_id TEXT,
         size_bytes INTEGER,     -- whole footprint incl. message rows (R13)
         state BLOB              -- the %State{} WITHOUT its context
       )
@@ -44,9 +45,12 @@ defmodule CodingAgent.Core.Session.Store do
   decodes a state** — the ADR 020 ``R9`` requirement. The picker's
   ``:size`` is ``size_bytes``, not a ``File.stat``.
 
-  ``@format_version`` 2 is this split: a v1 blob (context inside) fails
-  closed on load, so a pre-3b-ii session is deleted, not silently read
-  with an empty context (one user, unreleased).
+  ``@format_version`` 3 replaces the persisted ``scope_root`` with the
+  workspace binding model (ADR 049/050). A v2 blob is still accepted at the
+  load edge and migrated lazily by ``State.restore/1``: its old root becomes
+  a workspace with one sandbox and a binding. A v1 blob (context inside)
+  still fails closed, so a pre-3b-ii session is never read with an empty
+  context.
 
   ## Evolving a persisted struct
 
@@ -79,6 +83,7 @@ defmodule CodingAgent.Core.Session.Store do
   """
 
   alias CodingAgent.Core.Session.{Scratch, State}
+  alias CodingAgent.Core.Workspace
   alias Exqlite.Sqlite3
   alias ReqLLM.Context
 
@@ -95,18 +100,19 @@ defmodule CodingAgent.Core.Session.Store do
   # EVOLUTION RULE (see "Evolving a persisted struct" in the moduledoc):
   # a new field with a default inside a persisted struct is healed by
   # `from_map/1` and does NOT bump this; any other change to a persisted
-  # struct's shape (remove, rename, retype, reinterpret) DOES. A bump makes
-  # every older snapshot fail closed — which is the point.
-  @format_version 2
+  # struct's shape (remove, rename, retype, reinterpret) DOES. v3 is the one
+  # explicit migration exception required by phase 04: v2 `scope_root`
+  # snapshots are accepted at the boundary and healed lazily.
+  @format_version 3
 
   # Columns read for a listing; deliberately no `state`.
-  @summary_columns "id, saved_at, model, status, scope_root, size_bytes"
+  @summary_columns "id, saved_at, model, status, workspace_root, workspace_name, project, binding_id, size_bytes"
 
   # The SQLite SCHEMA version (ADR 020, "Schema versioning"). Independent
   # of @format_version, which versions the agent-view BLOB's shape. This
   # one is stored in the DB header via `PRAGMA user_version` — the
   # idiomatic SQLite slot, no extra table.
-  @schema_version 2
+  @schema_version 3
 
   # -- Store location ---------------------------------------------------------
 
@@ -127,7 +133,8 @@ defmodule CodingAgent.Core.Session.Store do
   defp migrations do
     [
       {1, &migrate_v1/1},
-      {2, &migrate_v2/1}
+      {2, &migrate_v2/1},
+      {3, &migrate_v3/1}
     ]
   end
 
@@ -223,17 +230,22 @@ defmodule CodingAgent.Core.Session.Store do
   # message rows it no longer contains (the picker's R13 figure).
   defp write(db, state, payload, encoded_messages) do
     message_bytes = Enum.reduce(encoded_messages, 0, fn b, acc -> acc + byte_size(b) end)
+    {workspace_root, workspace_name, project, binding_id} = context_columns(state)
 
     sql = """
     INSERT INTO sessions
-      (id, format_version, saved_at, model, status, scope_root, size_bytes, state)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      (id, format_version, saved_at, model, status,
+       workspace_root, workspace_name, project, binding_id, size_bytes, state)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       format_version = excluded.format_version,
       saved_at       = excluded.saved_at,
       model          = excluded.model,
       status         = excluded.status,
-      scope_root     = excluded.scope_root,
+      workspace_root = excluded.workspace_root,
+      workspace_name = excluded.workspace_name,
+      project        = excluded.project,
+      binding_id     = excluded.binding_id,
       size_bytes     = excluded.size_bytes,
       state          = excluded.state
     """
@@ -244,12 +256,28 @@ defmodule CodingAgent.Core.Session.Store do
       now_ms(),
       state.model,
       to_string(state.status),
-      state.scope_root,
+      workspace_root,
+      workspace_name,
+      project,
+      binding_id,
       byte_size(payload) + message_bytes,
       {:blob, payload}
     ]
 
     exec(db, sql, params)
+  end
+
+  defp context_columns(%State{} = state) do
+    case State.active_binding(state) do
+      nil ->
+        {nil, nil, nil, nil}
+
+      binding ->
+        workspace = binding.workspace
+
+        {binding.root || Workspace.root(workspace), workspace && workspace.name,
+         workspace && workspace.project, binding.id}
+    end
   end
 
   # Bring the stored message rows in line with the in-memory list. The
@@ -329,14 +357,29 @@ defmodule CodingAgent.Core.Session.Store do
 
     saved_at = Keyword.get(opts, :saved_at, now_ms())
 
+    workspace_root = Keyword.get(opts, :workspace_root) || Keyword.get(opts, :scope_root)
+    legacy_scope_root = Keyword.get(opts, :scope_root)
+
     with_db(fn db ->
       exec(
         db,
         """
         INSERT INTO sessions
-          (id, format_version, saved_at, model, status, scope_root, size_bytes, state)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET saved_at = excluded.saved_at, state = excluded.state
+          (id, format_version, saved_at, model, status, scope_root,
+           workspace_root, workspace_name, project, binding_id, size_bytes, state)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          format_version = excluded.format_version,
+          saved_at = excluded.saved_at,
+          model = excluded.model,
+          status = excluded.status,
+          scope_root = excluded.scope_root,
+          workspace_root = excluded.workspace_root,
+          workspace_name = excluded.workspace_name,
+          project = excluded.project,
+          binding_id = excluded.binding_id,
+          size_bytes = excluded.size_bytes,
+          state = excluded.state
         """,
         [
           id,
@@ -344,7 +387,11 @@ defmodule CodingAgent.Core.Session.Store do
           saved_at,
           Keyword.get(opts, :model),
           "idle",
-          Keyword.get(opts, :scope_root),
+          legacy_scope_root,
+          workspace_root,
+          Keyword.get(opts, :workspace_name),
+          Keyword.get(opts, :project),
+          Keyword.get(opts, :binding_id),
           byte_size(blob),
           {:blob, blob}
         ]
@@ -487,7 +534,8 @@ defmodule CodingAgent.Core.Session.Store do
   (SQLite ``LIKE``), newest session first, matches oldest-first within a
   session. Returns one entry per MATCHING session:
 
-      %{id, saved_at, model, status, scope_root, size, matches: [%{seq, kind, text, agent}]}
+      %{id, saved_at, model, status, workspace_root, workspace_name, project,
+        binding_id, size, matches: [%{seq, kind, text, agent}]}
 
   Only the display view is searched — the immutable, plain-text record
   the user actually saw. The agent view is not grepped by design
@@ -507,8 +555,9 @@ defmodule CodingAgent.Core.Session.Store do
                fetch_all(
                  db,
                  """
-                 SELECT s.id, s.saved_at, s.model, s.status, s.scope_root, s.size_bytes,
-                        d.seq, d.kind, d.text, d.agent
+                 SELECT s.id, s.saved_at, s.model, s.status,
+                        s.workspace_root, s.workspace_name, s.project, s.binding_id,
+                        s.size_bytes, d.seq, d.kind, d.text, d.agent
                  FROM display d
                  JOIN sessions s ON s.id = d.session_id
                  WHERE d.text LIKE ? ESCAPE '\\'
@@ -535,7 +584,21 @@ defmodule CodingAgent.Core.Session.Store do
 
   defp group_matches(rows) do
     rows
-    |> Enum.reduce([], fn [id, saved_at, model, status, scope_root, size, seq, kind, text, agent],
+    |> Enum.reduce([], fn [
+                            id,
+                            saved_at,
+                            model,
+                            status,
+                            workspace_root,
+                            workspace_name,
+                            project,
+                            binding_id,
+                            size,
+                            seq,
+                            kind,
+                            text,
+                            agent
+                          ],
                           acc ->
       match = %{seq: seq, kind: to_display_kind(kind), text: text, agent: agent}
 
@@ -544,19 +607,41 @@ defmodule CodingAgent.Core.Session.Store do
           [%{head | matches: head.matches ++ [match]} | rest]
 
         _ ->
-          [to_search_entry(id, saved_at, model, status, scope_root, size, match) | acc]
+          [
+            to_search_entry(
+              id,
+              saved_at,
+              model,
+              status,
+              {workspace_root, workspace_name, project, binding_id},
+              size,
+              match
+            )
+            | acc
+          ]
       end
     end)
     |> Enum.reverse()
   end
 
-  defp to_search_entry(id, saved_at, model, status, scope_root, size, match) do
+  defp to_search_entry(
+         id,
+         saved_at,
+         model,
+         status,
+         {workspace_root, workspace_name, project, binding_id},
+         size,
+         match
+       ) do
     %{
       id: id,
       saved_at: DateTime.from_unix!(saved_at, :millisecond),
       model: model,
       status: to_status(status),
-      scope_root: scope_root,
+      workspace_root: workspace_root,
+      workspace_name: workspace_name,
+      project: project,
+      binding_id: binding_id,
       size: size || 0,
       matches: [match]
     }
@@ -620,6 +705,11 @@ defmodule CodingAgent.Core.Session.Store do
   defp decode(blob) when is_binary(blob) do
     case :erlang.binary_to_term(blob) do
       {@format_version, %State{} = state} ->
+        State.restore(state)
+
+      # Lazy migration (ADR 050): v2 snapshots carried `scope_root`;
+      # State.restore/1 turns it into a workspace + sandbox + binding.
+      {2, %State{} = state} ->
         State.restore(state)
 
       {version, _} ->
@@ -726,8 +816,8 @@ defmodule CodingAgent.Core.Session.Store do
   @spec delete(String.t()) :: :ok
   def delete(id) do
     # Read the state BEFORE the row goes, so the checkpoint refs (which
-    # live in the scope repo, not the store) can be dropped with the
-    # right scope root. Best effort: an unreadable/missing session has no
+    # live in the sandbox repo, not the store) can be dropped with the
+    # right sandbox root. Best effort: an unreadable/missing session has no
     # refs to clean.
     checkpoints = checkpoints_for_cleanup(id)
 
@@ -743,16 +833,18 @@ defmodule CodingAgent.Core.Session.Store do
     :ok
   end
 
-  # The (scope, checkpoint) pairs a session's refs need to be dropped.
+  # The (sandbox root, checkpoint) pairs a session's refs need to be dropped.
   defp checkpoints_for_cleanup(id) do
     case load(id) do
-      {:ok, %State{scope_root: root, checkpoints: cps}} when is_binary(root) and cps != [] ->
-        %{root: root, checkpoints: cps}
+      {:ok, %State{} = state} ->
+        root = State.root(state)
+        cps = state.checkpoints
 
-      # Readable state, no refs to drop: the common, benign case (a fresh
-      # session, or one that never took a snapshot). Silent.
-      {:ok, %State{}} ->
-        nil
+        if is_binary(root) and cps != [] do
+          %{root: root, checkpoints: cps}
+        else
+          nil
+        end
 
       # Never persisted (a `persist?: false` session, e.g. a subagent):
       # there is no state, and therefore no refs. Benign, silent.
@@ -849,7 +941,9 @@ defmodule CodingAgent.Core.Session.Store do
   defp rename_row(db, id, new_id) do
     case decode_row_with_context(db, id) do
       {:ok, state} ->
-        new_state = struct!(state, id: new_id)
+        new_state =
+          struct!(state, id: new_id)
+          |> State.update_active_sandbox(%{scratch: Scratch.path(new_id)})
 
         encoded =
           new_state.context |> Context.to_list() |> Enum.map(&:erlang.term_to_binary/1)
@@ -896,24 +990,30 @@ defmodule CodingAgent.Core.Session.Store do
 
   @doc """
   Lists persisted sessions, newest first. Each entry carries the storage
-  footprint (`:size`, bytes — R13) and the persisted `:scope_root`.
-  Reads columns only — never decodes a state (``R9``).
+  footprint (`:size`, bytes — R13) and the current workspace/binding
+  metadata. Reads columns only — never decodes a state (``R9``).
   """
   @spec list() :: [map()]
   def list, do: list_summaries("SELECT #{@summary_columns} FROM sessions ORDER BY saved_at DESC")
 
   @doc """
-  Sessions for one working directory, newest first (the picker's
-  this-dir view). Filters on the persisted scope_root column.
+  Sessions for one workspace root, newest first (the picker's this-dir
+  view). Accepts a workspace context or legacy path string. Filters on the
+  persisted workspace_root column; legacy rows were backfilled in schema
+  migration v3.
   """
-  @spec list_in(String.t()) :: [map()]
-  def list_in(root) do
-    root = Path.expand(root)
+  @spec list_in(Workspace.context()) :: [map()]
+  def list_in(workspace) do
+    case Workspace.root(workspace) do
+      nil ->
+        []
 
-    list_summaries(
-      "SELECT #{@summary_columns} FROM sessions WHERE scope_root = ? ORDER BY saved_at DESC",
-      [root]
-    )
+      root ->
+        list_summaries(
+          "SELECT #{@summary_columns} FROM sessions WHERE workspace_root = ? ORDER BY saved_at DESC",
+          [root]
+        )
+    end
   end
 
   @spec list_summaries(String.t(), [term()]) :: [map()]
@@ -924,13 +1024,26 @@ defmodule CodingAgent.Core.Session.Store do
     end
   end
 
-  defp to_summary([id, saved_at_ms, model, status, scope_root, size]) do
+  defp to_summary([
+         id,
+         saved_at_ms,
+         model,
+         status,
+         workspace_root,
+         workspace_name,
+         project,
+         binding_id,
+         size
+       ]) do
     %{
       id: id,
       saved_at: DateTime.from_unix!(saved_at_ms, :millisecond),
       model: model,
       status: to_status(status),
-      scope_root: scope_root,
+      workspace_root: workspace_root,
+      workspace_name: workspace_name,
+      project: project,
+      binding_id: binding_id,
       size: size || 0
     }
   end
@@ -1154,6 +1267,40 @@ defmodule CodingAgent.Core.Session.Store do
   # v2 adds the per-message agent-view table. Purely additive DDL; no
   # data move (there is no v1 reader — see @format_version).
   defp migrate_v2(db), do: Sqlite3.execute(db, @messages_schema)
+
+  # v3 adds the workspace/binding listing columns (ADR 049/050). Existing
+  # rows get their legacy scope_root copied into workspace_root so the picker
+  # keeps finding them; the state BLOB is NOT rewritten here — State.restore/1
+  # migrates it lazily on load.
+  defp migrate_v3(db) do
+    with {:ok, rows} <- fetch_all(db, "PRAGMA table_info(sessions)", []),
+         existing = rows |> Enum.map(&Enum.at(&1, 1)) |> MapSet.new(),
+         :ok <-
+           Enum.reduce_while(
+             [
+               {"workspace_root", "TEXT"},
+               {"workspace_name", "TEXT"},
+               {"project", "TEXT"},
+               {"binding_id", "TEXT"}
+             ],
+             :ok,
+             fn {name, type}, _acc ->
+               if MapSet.member?(existing, name) do
+                 {:cont, :ok}
+               else
+                 case Sqlite3.execute(db, "ALTER TABLE sessions ADD COLUMN #{name} #{type}") do
+                   :ok -> {:cont, :ok}
+                   {:error, reason} -> {:halt, {:error, reason}}
+                 end
+               end
+             end
+           ) do
+      Sqlite3.execute(db, """
+      UPDATE sessions SET workspace_root = scope_root WHERE workspace_root IS NULL;
+      CREATE INDEX IF NOT EXISTS sessions_workspace ON sessions(workspace_root);
+      """)
+    end
+  end
 
   defp user_version(db) do
     case fetch_one(db, "PRAGMA user_version", []) do

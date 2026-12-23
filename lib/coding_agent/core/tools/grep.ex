@@ -18,7 +18,7 @@ defmodule CodingAgent.Core.Tools.Grep do
 
     * the requested `path` is reachable only through the sandbox profile
       (`rg` runs through `Exec` under it);
-    * every returned path is re-checked physically against the scope, so
+    * every returned path is re-checked physically against the sandbox, so
       no symlinked escape can be listed;
     * `--no-config` is mandatory — `RIPGREP_CONFIG_PATH` can carry a
       `--pre` command, i.e. arbitrary execution, so the environment must
@@ -114,8 +114,8 @@ defmodule CodingAgent.Core.Tools.Grep do
           required: false,
           default: ".",
           doc:
-            "File or directory to search (default: the scope root). " <>
-              "Files outside the scope are rejected."
+            "File or directory to search (default: the sandbox root). " <>
+              "Files outside the sandbox are rejected."
         ],
         glob: [
           type: :string,
@@ -206,7 +206,7 @@ defmodule CodingAgent.Core.Tools.Grep do
 
     # The command runs through Exec under the sandbox profile, exactly
     # like shell/git. Tools.profile/1 builds the profile; a confining
-    # sandbox bounds the process (no writes, no network), and the scope
+    # sandbox bounds the process (no writes, no network), and the sandbox
     # is already mountable, so delegation needs nothing else.
     #
     # `truncate: false` is REQUIRED here (review F1): rg's output is
@@ -276,7 +276,7 @@ defmodule CodingAgent.Core.Tools.Grep do
     # search quadratic in hits (measured: 20k matches over 500 files cost
     # 4.4s). Every match on a file shares that file's verdict, so resolve
     # it ONCE per distinct path. The check itself stays: an explicitly
-    # named symlink (`path: "src/leak.txt"`) can point outside the scope
+    # named symlink (`path: "src/leak.txt"`) can point outside the sandbox
     # and rg will happily read through it (verified), so the physical
     # re-check is what keeps an out-of-scope match out of the result.
     allowed =
@@ -433,7 +433,7 @@ defmodule CodingAgent.Core.Tools.Grep do
   # precisely because a match's text cannot contain one.
   defp split_rg_records(out), do: String.split(out, "\n", trim: true)
 
-  # `path\0lineno:text` -> `{abs, line, text}` (the scope verdict is added
+  # `path\0lineno:text` -> `{abs, line, text}` (the sandbox verdict is added
   # later, once per file). The NUL separates the path from the rest, so a
   # `:` in the PATH cannot be confused with the one before the line
   # number; the first `:` in the REST separates line from text (a `:` in

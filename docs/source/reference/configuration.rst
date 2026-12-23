@@ -34,7 +34,7 @@ File locations
    * - ``~/.config/coding-agent/config.toml``
      - user
      - Model, providers, runtime knobs, stores, sandbox.
-   * - ``<scope_root>/.coding-agent/config.toml``
+   * - ``<workspace_root>/.coding-agent/config.toml``
      - project
      - Same shape as the user file; overlays it. ``rw`` mounts are ignored
        here (non-elevation).
@@ -44,7 +44,7 @@ File locations
    * - ``~/.config/coding-agent/permissions.toml``
      - user
      - Tool enablement and per-path decisions.
-   * - ``<scope_root>/.coding-agent/permissions.toml``
+   * - ``<workspace_root>/.coding-agent/permissions.toml``
      - project
      - Same shape; may only tighten the user layer.
    * - ``~/.local/share/coding-agent/auth.toml``
@@ -52,7 +52,7 @@ File locations
      - API keys (``[<provider>] api_key``). Never read from a project.
 
 Layer order, weakest to strongest: shipped ``priv`` defaults, global
-``~/.config/coding-agent``, project ``<scope_root>/.coding-agent``,
+``~/.config/coding-agent``, project ``<workspace_root>/.coding-agent``,
 environment / CLI. Missing files are fine; malformed TOML is a hard error
 naming the file (ADR 014).
 
@@ -265,7 +265,7 @@ built-in default. They are listed here so the surface is complete.
        decision (ADR 010).
    * - ``shell``
      - string
-     - ``"read_only"`` (besides the three decisions) binds the scope root
+     - ``"read_only"`` (besides the three decisions) binds the sandbox root
        read-only for ``shell``.
 
 ``auth.toml`` keys

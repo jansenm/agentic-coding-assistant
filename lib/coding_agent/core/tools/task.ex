@@ -16,7 +16,7 @@ defmodule CodingAgent.Core.Tools.Task do
 
   Depth is 1: a subagent may not start another subagent, so the tool is
   not advertised inside a child session (`Tools.delegation/1` returns
-  nothing when the scope carries `depth > 0`).
+  nothing when the tool scope carries `depth > 0`).
   """
 
   alias CodingAgent.Core.Tools

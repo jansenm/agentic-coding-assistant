@@ -99,8 +99,8 @@ context is now **per-message rows** in a ``messages`` table (each that
 message's ``term_to_binary``), so appending a turn inserts rows rather
 than rewriting the whole conversation; the ``sessions`` row holds the
 rest of the state as a BLOB plus metadata columns (model, status,
-scope_root, saved_at, size) so listing reads columns, never decodes a
-state. Writes are an atomic transaction at every turn boundary (turn
+workspace_root, workspace_name, project, binding_id, saved_at, size) so
+listing reads columns, never decodes a state. Writes are an atomic transaction at every turn boundary (turn
 complete, turn error, gate interruption, decision applied). The TUI session picker lists them and
 ``mix tui --resume <id>`` continues one — the model retains the full
 previous context, verified live (a codeword given in one process was
@@ -211,9 +211,9 @@ editable with the same tools the agent uses — and the loader is a few
 dozen lines, because writing knowledge down as files is the whole
 point; no exotic memory system needed.
 
-**Nested files (subdirectories).** The scope root is the directory the
+**Nested files (subdirectories).** The workspace/sandbox root is the directory the
 session was started in, and the loader reads ONLY
-``<scope_root>/AGENTS.md`` — it does not walk up to a repo root, so a
+``<workspace_root>/AGENTS.md`` — it does not walk up to a repo root, so a
 session in a subdirectory reads that subdirectory's own file. The
 ``AGENTS.md`` convention also places files in subdirectories, where they
 apply when the agent works *there*; the section tells the model they
@@ -252,7 +252,7 @@ archaeology). Revisit any of these only with a new ADR.
    transcript, not a resumable session.)
 
 1. **Portability over project-binding.** A session belongs to itself;
-   the repo scope root is *data inside the session*, not the storage
+   the repo sandbox root is *data inside the session*, not the storage
    key. Moving/renaming a directory orphans nothing; resuming from
    elsewhere is possible (with the scope as recorded). A *store* is a
    database file the user selects (ADR 020, R16).

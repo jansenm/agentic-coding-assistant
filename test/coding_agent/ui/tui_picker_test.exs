@@ -154,10 +154,10 @@ defmodule CodingAgent.UI.TuiPickerTest do
       assert joined =~ "[this dir]"
     end
 
-    test "list entries carry size and scope_root", %{root: root} do
+    test "list entries carry size and workspace_root", %{root: root} do
       [entry | _] = CodingAgent.Core.Session.Store.list_in(root)
       assert is_integer(entry.size) and entry.size > 0
-      assert Path.expand(entry.scope_root) == Path.expand(root)
+      assert Path.expand(entry.workspace_root) == Path.expand(root)
     end
 
     test "the picker names the active store (ADR 020 R16)", %{root: root} do
@@ -467,7 +467,10 @@ defmodule CodingAgent.UI.TuiPickerTest do
       needle = String.downcase(filter)
 
       Enum.filter(state.picker, fn s ->
-        String.downcase("#{s.id} #{s.model || ""} #{s.status} #{s.scope_root || ""}")
+        String.downcase(
+          "#{s.id} #{s.model || ""} #{s.status} #{s.workspace_root || ""} " <>
+            "#{s.workspace_name || ""} #{s.project || ""}"
+        )
         |> String.contains?(needle)
       end)
     end

@@ -27,22 +27,23 @@ defmodule CodingAgent.Core.Sandbox do
   """
 
   @typedoc """
-  The access profile for one command. `root` is the session scope root.
-  The remaining keys are the coarse grants from ADR 015; an implementation
-  that cannot honour a grant must refuse, never silently widen.
+  The access profile for one command. `root` is the active sandbox root
+  (the member checkout a binding's sandbox points at). The remaining keys
+  are the coarse grants from ADR 015; an implementation that cannot honour a
+  grant must refuse, never silently widen.
 
     * `:network` — may the process use the network (default false).
     * `:change_vcs` — may the process change the repository's version
       control state: the git index, objects and refs (default false). The
       working tree is already writable — this grant is about the VCS
       metadata, which for a linked worktree or a subdirectory session
-      lives OUTSIDE the scope root and is bound read-only by default.
-    * `:root_ro` — bind the scope root READ-ONLY (default false). An agent
+      lives OUTSIDE the sandbox root and is bound read-only by default.
+    * `:root_ro` — bind the sandbox root READ-ONLY (default false). An agent
       with only read tools sets this so `shell` cannot bypass the file-tool
       deny (`echo > f`). An implementation that cannot make the root
       read-only must REFUSE it, never silently run read-write.
     * `:scratch` — a host directory to bind over `/tmp` for the session
-      (ADR 022); `nil` keeps the per-call tmpfs, so a scope without a
+      (ADR 022); `nil` keeps the per-call tmpfs, so a context without a
       session id is unchanged.
     * `:rw` / `:ro` / `:hide` — extra mount directives (user config).
   """

@@ -8,16 +8,21 @@ defmodule CodingAgent.Core.UserConfig do
 
   Global files live in `~/.config/coding-agent/` (safe to back up — no
   secrets there); credentials live in `~/.local/share/coding-agent/
-  auth.toml` (the XDG data dir, matching opencode's convention); a
-  project may override the non-secret files via `<scope_root>/
-  .coding-agent/`.
+  auth.toml` (the XDG data dir, matching opencode's convention); a project
+  may override the non-secret files via `<workspace_root>/.coding-agent/`.
 
   Layer order, weakest to strongest:
 
   1. built-in defaults
   2. global `~/.config/coding-agent/<file>.toml`
-  3. project `<scope_root>/.coding-agent/<file>.toml`
+  3. project `<workspace_root>/.coding-agent/<file>.toml`
   4. environment / CLI flags (call sites apply those after this)
+
+  Workspace/sandbox context accepts a `Core.Workspace`, a member sandbox, a
+  binding, or the legacy path string (single-sandbox compatibility bridge).
+  The separate User < Workspace < Sandbox layering arrives with the
+  multi-sandbox policy step; this module resolves the active root through
+  `Core.Workspace.root/1`.
 
   `auth.toml` is global only — never read from a project (secrets in a
   repo risk accidental commits; revisit if a real need appears).
@@ -34,7 +39,7 @@ defmodule CodingAgent.Core.UserConfig do
   # its schema is not a plain overlay).
   @files ~w(config ui)
 
-  @typedoc "Merged, layered config for one scope."
+  @typedoc "Merged, layered config for one workspace context."
   @type t :: %__MODULE__{
           config: %{String.t() => term()},
           ui: %{String.t() => term()},
@@ -59,19 +64,21 @@ defmodule CodingAgent.Core.UserConfig do
   end
 
   @doc """
-  The project config directory for a scope root: `<scope_root>/.coding-agent`.
+  The project config directory for a workspace context:
+  `<workspace_root>/.coding-agent`.
 
-  The scope root is the directory the session was started in — the ONE
-  directory we look at (`.coding-agent/`, `AGENTS.md`, `.git`). We do NOT
-  search upward: a config meant for the repo root belongs with the session
-  started at the repo root. A worktree's `.git` is a file at the scope root
+  The root is the workspace/sandbox directory the session was started in —
+  the ONE directory we look at (`.coding-agent/`, `AGENTS.md`, `.git`). We
+  do NOT search upward: a config meant for the repo root belongs with the
+  session started at the repo root. A worktree's `.git` is a file at the root
   pointing elsewhere, and still resolves here.
   """
-  @spec project_dir(String.t() | nil) :: String.t() | nil
-  def project_dir(nil), do: nil
-
-  def project_dir(scope_root) when is_binary(scope_root) do
-    Path.join(Path.expand(scope_root), @project_dir)
+  @spec project_dir(CodingAgent.Core.Workspace.context()) :: String.t() | nil
+  def project_dir(context) do
+    case CodingAgent.Core.Workspace.root(context) do
+      nil -> nil
+      root -> Path.join(root, @project_dir)
+    end
   end
 
   defp home do
@@ -81,21 +88,21 @@ defmodule CodingAgent.Core.UserConfig do
   # -- Loading -----------------------------------------------------------------
 
   @doc """
-  Loads and merges the layered config for a scope root (nil: globals
-  only). Returns the merged struct. A broken TOML raises — use
+  Loads and merges the layered config for a workspace context (nil:
+  globals only). Returns the merged struct. A broken TOML raises — use
   `load_safe/1` where a bad user file must only degrade (keymaps).
   """
-  @spec load(String.t() | nil) :: t()
-  def load(scope_root) do
+  @spec load(CodingAgent.Core.Workspace.context()) :: t()
+  def load(workspace) do
     # Read each file's three layers ONCE: the merged view and the
     # per-layer view (needed by the sandbox mount schema, which must
     # keep `rw` out of the project layer) come from the same read.
-    layers = Map.new(@files, &{&1, layers(scope_root, &1)})
+    layers = Map.new(@files, &{&1, layers(workspace, &1)})
 
     %__MODULE__{
       config: merged(layers["config"]),
       ui: merged(layers["ui"]),
-      permissions: load_permissions(scope_root),
+      permissions: load_permissions(workspace),
       layers: layers
     }
   end
@@ -104,9 +111,9 @@ defmodule CodingAgent.Core.UserConfig do
   Like `load/1` but a broken TOML returns `{:error, message}` instead
   of raising — for paths that must degrade (keymaps mid-session).
   """
-  @spec load_safe(String.t() | nil) :: {:ok, t()} | {:error, String.t()}
-  def load_safe(scope_root) do
-    {:ok, load(scope_root)}
+  @spec load_safe(CodingAgent.Core.Workspace.context()) :: {:ok, t()} | {:error, String.t()}
+  def load_safe(workspace) do
+    {:ok, load(workspace)}
   rescue
     e -> {:error, Exception.message(e)}
   end
@@ -121,12 +128,12 @@ defmodule CodingAgent.Core.UserConfig do
   from the shipped defaults and the user layer, never from a repo config
   (ADR 015 non-elevation). A missing file yields `%{}`.
   """
-  @spec layers(String.t() | nil, String.t()) :: [map()]
-  def layers(scope_root, name) do
+  @spec layers(CodingAgent.Core.Workspace.context(), String.t()) :: [map()]
+  def layers(workspace, name) do
     [
       read_toml(shipped_path(name)),
       read_toml(global_path(name)),
-      read_toml(project_path(scope_root, name))
+      read_toml(project_path(workspace, name))
     ]
   end
 
@@ -187,10 +194,10 @@ defmodule CodingAgent.Core.UserConfig do
     CodingAgent.Core.Permissions.load(global_path("permissions"), nil)
   end
 
-  defp load_permissions(scope_root) do
+  defp load_permissions(workspace) do
     CodingAgent.Core.Permissions.load(
       global_path("permissions"),
-      project_path(scope_root, "permissions")
+      project_path(workspace, "permissions")
     )
   end
 
