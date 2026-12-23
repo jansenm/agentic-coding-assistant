@@ -118,13 +118,13 @@ defmodule CodingAgent.Core.Session.Store do
   # Columns read for a listing; deliberately no `state`.
   @summary_columns "id, saved_at, model, status, workspace_root, workspace_name, project, binding_id, size_bytes"
 
-  @handoff_columns "id, source_session_id, source_workspace, source_project, target_project, title, content, status, created_at, updated_at, reviewed_at, delivered_session_id"
+  @handoff_columns "id, source_session_id, source_workspace, source_workspace_root, source_project, target_project, target_workspace_root, title, content, status, created_at, updated_at, reviewed_at, delivered_session_id"
 
   # The SQLite SCHEMA version (ADR 020, "Schema versioning"). Independent
   # of @format_version, which versions the agent-view BLOB's shape. This
   # one is stored in the DB header via `PRAGMA user_version` — the
   # idiomatic SQLite slot, no extra table.
-  @schema_version 4
+  @schema_version 5
 
   # -- Store location ---------------------------------------------------------
 
@@ -147,7 +147,8 @@ defmodule CodingAgent.Core.Session.Store do
       {1, &migrate_v1/1},
       {2, &migrate_v2/1},
       {3, &migrate_v3/1},
-      {4, &migrate_v4/1}
+      {4, &migrate_v4/1},
+      {5, &migrate_v5/1}
     ]
   end
 
@@ -512,14 +513,18 @@ defmodule CodingAgent.Core.Session.Store do
           db,
           """
           INSERT INTO handoffs
-            (id, source_session_id, source_workspace, source_project, target_project,
-             title, content, status, created_at, updated_at, reviewed_at, delivered_session_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (id, source_session_id, source_workspace, source_workspace_root,
+             source_project, target_project, target_workspace_root,
+             title, content, status, created_at, updated_at, reviewed_at,
+             delivered_session_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             source_session_id = excluded.source_session_id,
             source_workspace = excluded.source_workspace,
+            source_workspace_root = excluded.source_workspace_root,
             source_project = excluded.source_project,
             target_project = excluded.target_project,
+            target_workspace_root = excluded.target_workspace_root,
             title = excluded.title,
             content = excluded.content,
             status = excluded.status,
@@ -532,8 +537,10 @@ defmodule CodingAgent.Core.Session.Store do
             artifact.id,
             artifact.source_session_id,
             artifact.source_workspace,
+            artifact.source_workspace_root,
             artifact.source_project,
             artifact.target_project,
+            artifact.target_workspace_root,
             artifact.title,
             artifact.content,
             to_string(artifact.status),
@@ -609,12 +616,34 @@ defmodule CodingAgent.Core.Session.Store do
     with_db(fn db -> exec(db, "DELETE FROM handoffs WHERE id = ?", [id]) end)
   end
 
+  @doc "Deletes handoff artifacts associated with a workspace root (source or target)."
+  @spec delete_handoffs_for_workspace(String.t()) :: :ok | {:error, term()}
+  def delete_handoffs_for_workspace(root) when is_binary(root) do
+    root = Path.expand(root)
+
+    with_db(fn db ->
+      exec(
+        db,
+        """
+        DELETE FROM handoffs
+        WHERE source_workspace_root = ?
+           OR target_workspace_root = ?
+           OR source_session_id IN (SELECT id FROM sessions WHERE workspace_root = ?)
+           OR delivered_session_id IN (SELECT id FROM sessions WHERE workspace_root = ?)
+        """,
+        [root, root, root, root]
+      )
+    end)
+  end
+
   defp decode_handoff([
          id,
          source_session_id,
          source_workspace,
+         source_workspace_root,
          source_project,
          target_project,
+         target_workspace_root,
          title,
          content,
          status,
@@ -632,8 +661,10 @@ defmodule CodingAgent.Core.Session.Store do
          id: id,
          source_session_id: source_session_id,
          source_workspace: source_workspace,
+         source_workspace_root: source_workspace_root,
          source_project: source_project,
          target_project: target_project,
+         target_workspace_root: target_workspace_root,
          title: title,
          content: content,
          status: status,
@@ -1036,6 +1067,13 @@ defmodule CodingAgent.Core.Session.Store do
     with_db(fn db ->
       _ = exec(db, "DELETE FROM messages WHERE session_id = ?", [id])
       _ = exec(db, "DELETE FROM display WHERE session_id = ?", [id])
+
+      _ =
+        exec(db, "DELETE FROM handoffs WHERE source_session_id = ? OR delivered_session_id = ?", [
+          id,
+          id
+        ])
+
       _ = exec(db, "DELETE FROM sessions WHERE id = ?", [id])
       :ok
     end)
@@ -1188,6 +1226,18 @@ defmodule CodingAgent.Core.Session.Store do
                exec(db, "UPDATE messages SET session_id = ? WHERE session_id = ?", [new_id, id]),
              :ok <-
                exec(db, "UPDATE display SET session_id = ? WHERE session_id = ?", [new_id, id]),
+             :ok <-
+               exec(
+                 db,
+                 "UPDATE handoffs SET source_session_id = ? WHERE source_session_id = ?",
+                 [new_id, id]
+               ),
+             :ok <-
+               exec(
+                 db,
+                 "UPDATE handoffs SET delivered_session_id = ? WHERE delivered_session_id = ?",
+                 [new_id, id]
+               ),
              :ok <- exec(db, "DELETE FROM sessions WHERE id = ?", [id]) do
           Scratch.move_session(id, new_id)
           {:ok, new_id}
@@ -1525,6 +1575,35 @@ defmodule CodingAgent.Core.Session.Store do
 
   # v4 adds reviewed handoff artifacts (ADR 054). Purely additive DDL.
   defp migrate_v4(db), do: Sqlite3.execute(db, @handoffs_schema)
+
+  # v5 records the source/target workspace roots on handoffs so workspace
+  # deletion can cascade to the stored artifacts.
+  defp migrate_v5(db) do
+    with {:ok, rows} <- fetch_all(db, "PRAGMA table_info(handoffs)", []),
+         existing = rows |> Enum.map(&Enum.at(&1, 1)) |> MapSet.new(),
+         :ok <-
+           Enum.reduce_while(
+             [{"source_workspace_root", "TEXT"}, {"target_workspace_root", "TEXT"}],
+             :ok,
+             fn {name, type}, _acc ->
+               if MapSet.member?(existing, name) do
+                 {:cont, :ok}
+               else
+                 case Sqlite3.execute(db, "ALTER TABLE handoffs ADD COLUMN #{name} #{type}") do
+                   :ok -> {:cont, :ok}
+                   {:error, reason} -> {:halt, {:error, reason}}
+                 end
+               end
+             end
+           ) do
+      Sqlite3.execute(db, """
+      CREATE INDEX IF NOT EXISTS handoffs_source_workspace
+        ON handoffs(source_workspace_root);
+      CREATE INDEX IF NOT EXISTS handoffs_target_workspace
+        ON handoffs(target_workspace_root);
+      """)
+    end
+  end
 
   # v3 adds the workspace/binding listing columns (ADR 049/050). Existing
   # rows get their legacy scope_root copied into workspace_root so the picker

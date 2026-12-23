@@ -161,8 +161,10 @@ defmodule CodingAgent.Core.Handoff do
         id: id,
         source_session_id: state.id,
         source_workspace: source_workspace,
+        source_workspace_root: Workspace.root(workspace),
         source_project: source_project,
         target_project: target_project,
+        target_workspace_root: nil,
         title: title,
         content: content,
         status: :draft,
@@ -248,6 +250,19 @@ defmodule CodingAgent.Core.Handoff do
   @doc "Deletes an artifact."
   @spec delete(String.t()) :: :ok | {:error, term()}
   def delete(id) when is_binary(id), do: Store.delete_handoff(id)
+
+  @doc """
+  Deletes handoff artifacts associated with a workspace (source or delivered
+  target). Hosts/orchestrators call this when deleting a Gitspace workspace
+  so no reviewed document outlives the workspace it belongs to.
+  """
+  @spec delete_for_workspace(Workspace.t() | String.t() | nil) :: :ok | {:error, term()}
+  def delete_for_workspace(workspace) do
+    case Workspace.root(workspace) do
+      root when is_binary(root) and root != "" -> Store.delete_handoffs_for_workspace(root)
+      _ -> {:error, :invalid_workspace}
+    end
+  end
 
   @doc "The Markdown export body for an artifact."
   @spec export_markdown(Artifact.t()) :: String.t()
@@ -457,7 +472,7 @@ defmodule CodingAgent.Core.Handoff do
                target_project: meta.project
              }
            ),
-         {:ok, _updated} <- mark_delivered(artifact, session_id) do
+         {:ok, _updated} <- mark_delivered(artifact, session_id, meta) do
       {:ok, live}
     end
   rescue
@@ -466,10 +481,11 @@ defmodule CodingAgent.Core.Handoff do
     kind, reason -> {:error, {:handoff_failed, {kind, reason}}}
   end
 
-  defp mark_delivered(artifact, session_id) do
+  defp mark_delivered(artifact, session_id, meta) do
     updated = %{
       artifact
       | delivered_session_id: session_id,
+        target_workspace_root: meta.workspace_root,
         updated_at: DateTime.utc_now()
     }
 

@@ -182,6 +182,7 @@ defmodule CodingAgent.Core.HandoffTest do
     assert draft.source_session_id == id
     assert draft.source_project == "source"
     assert draft.source_workspace == source.workspace.name
+    assert draft.source_workspace_root == Path.expand(source.ws_root)
     assert draft.title == "Handoff from #{source.workspace.name}"
     assert draft.content =~ "## Current state"
 
@@ -408,6 +409,7 @@ defmodule CodingAgent.Core.HandoffTest do
 
     assert {:ok, delivered_artifact} = Handoff.get(reviewed.id)
     assert delivered_artifact.delivered_session_id == delivered.id
+    assert delivered_artifact.target_workspace_root == Path.expand(target.ws_root)
 
     assert {:error, :already_delivered} =
              Handoff.deliver(reviewed.id,
@@ -563,6 +565,104 @@ defmodule CodingAgent.Core.HandoffTest do
     assert delivered.parent_session_id == source_id
     assert delivered.lineage_kind == :handoff
     assert message_text(List.last(ReqLLM.Context.to_list(delivered.context))) =~ "MANIFEST-TARGET"
+  end
+
+  test "deleting a session or purging a workspace removes handoff artifacts" do
+    source = workspace_fixture("handoff-cleanup-source", "source")
+    target = workspace_fixture("handoff-cleanup-target", "target")
+    source_id = "handoff-cleanup-source-#{System.unique_integer([:positive])}"
+    start_session(source_id, source.workspace, source.sandboxes)
+
+    reviewed =
+      fixture_reviewed_artifact(source_id,
+        title: "Target cascade",
+        target_project: "target",
+        content: "# Handoff\n\n## Goal / Task\nCASCADE-TARGET\n"
+      )
+
+    assert {:ok, delivered} =
+             Handoff.deliver(reviewed.id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               model: "openai:gpt-4o",
+               test_mode: true
+             )
+
+    on_exit(fn -> Session.stop(delivered.id) end)
+    :ok = Session.stop(delivered.id)
+    :ok = Store.delete(delivered.id)
+    assert {:error, :enoent} = Handoff.get(reviewed.id)
+
+    # A draft is removed when its source workspace is purged.
+    {:ok, draft} = Handoff.draft(source_id, title: "Draft cleanup", content: "# D\n")
+    assert {:error, :invalid_workspace} = Handoff.delete_for_workspace(nil)
+    assert :ok = Handoff.delete_for_workspace(source.workspace)
+    assert {:error, :enoent} = Handoff.get(draft.id)
+    assert {:ok, _} = Session.state(source_id)
+
+    # A delivered artifact is removed when its target workspace is purged,
+    # even while the session row still exists.
+    reviewed2 =
+      fixture_reviewed_artifact(source_id,
+        title: "Workspace purge",
+        target_project: "target",
+        content: "# Handoff\n\n## Goal / Task\nCASCADE-WORKSPACE\n"
+      )
+
+    assert {:ok, delivered2} =
+             Handoff.deliver(reviewed2.id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               model: "openai:gpt-4o",
+               test_mode: true
+             )
+
+    on_exit(fn -> Session.stop(delivered2.id) end)
+    :ok = Session.stop(delivered2.id)
+    assert {:ok, _} = Handoff.get(reviewed2.id)
+    assert :ok = Handoff.delete_for_workspace(target.ws_root)
+    assert {:error, :enoent} = Handoff.get(reviewed2.id)
+    assert {:ok, _} = Store.load(delivered2.id)
+  end
+
+  test "renaming a session re-keys handoff source and delivery references" do
+    source = workspace_fixture("handoff-rename-source", "source")
+    target = workspace_fixture("handoff-rename-target", "target")
+    source_id = "handoff-rename-source-#{System.unique_integer([:positive])}"
+    start_session(source_id, source.workspace, source.sandboxes)
+
+    reviewed =
+      fixture_reviewed_artifact(source_id,
+        title: "Rename refs",
+        target_project: "target",
+        content: "# Handoff\n\n## Goal / Task\nRENAME-REFS\n"
+      )
+
+    assert {:ok, delivered} =
+             Handoff.deliver(reviewed.id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               model: "openai:gpt-4o",
+               test_mode: true
+             )
+
+    on_exit(fn -> Session.stop(delivered.id) end)
+    {:ok, source_state} = Session.state(source_id)
+    :ok = Store.save(source_state)
+    :ok = Session.stop(source_id)
+    :ok = Session.stop(delivered.id)
+
+    renamed_source = source_id <> "-renamed"
+    renamed_target = delivered.id <> "-renamed"
+    assert {:ok, ^renamed_source} = Store.rename(source_id, renamed_source)
+    assert {:ok, ^renamed_target} = Store.rename(delivered.id, renamed_target)
+
+    assert {:ok, artifact} = Handoff.get(reviewed.id)
+    assert artifact.source_session_id == renamed_source
+    assert artifact.delivered_session_id == renamed_target
+
+    :ok = Store.delete(renamed_target)
+    assert {:error, :enoent} = Handoff.get(reviewed.id)
   end
 
   test "the agent's handoff tool drafts and revises a store artifact without parking" do

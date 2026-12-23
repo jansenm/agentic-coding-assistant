@@ -90,7 +90,13 @@ Consequences
 
 - Handoff is an explicit, reviewed artifact rather than a transcript copy;
   the target session starts with target permissions and fresh runtime state.
-- The artifact table is independent of session retention, so lineage and
-  the delivered document remain inspectable.
+- Artifacts carry the source and delivered target workspace roots (schema
+  v5). ``Store.delete/1`` deletes artifacts referencing that session as
+  source or delivery target, ``Store.rename/2`` re-keys those references,
+  and ``Core.Handoff.delete_for_workspace/1`` purges artifacts whose source
+  or target workspace root matches (including legacy artifacts resolved
+  through session workspace roots). A host that deletes a Gitspace
+  workspace calls the purge (or deletes the workspace's sessions) so
+  reviewed documents do not outlive their workspace.
 - Move/Fork remain same-project/shape operations; only reviewed handoffs may
   cross project boundaries.
