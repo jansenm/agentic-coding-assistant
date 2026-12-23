@@ -36,6 +36,10 @@ import Config
 # unverified-model warning.
 config :req_llm, warn_unverified_models: false
 
+# Breeze/BackBreeze (ADR 056): bound the render cache so the pure-BEAM
+# renderer does not depend on :os_mon/automatic memory probes.
+config :back_breeze, render_cache_max_memory_bytes: 256 * 1_024 * 1_024
+
 # ex_ratatui's precompiled v0.13.1 NIF crashes (SIGSEGV through a null
 # pointer inside the render NIF; four coredumps, ADR 035). Build the NIF
 # from source instead. This needs `:rustler` declared as an explicit dep

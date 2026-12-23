@@ -250,6 +250,59 @@ defmodule CodingAgent.UI.Keymap do
     end
   end
 
+  @doc """
+  Parses a key-spec string into patterns (the same grammar as `ui.toml`
+  `[keys]`), for alternate UI adapters (Breeze).
+  """
+  @spec parse_patterns(String.t()) :: [pattern()]
+  def parse_patterns(spec) when is_binary(spec), do: parse_spec(spec)
+
+  @doc """
+  Serializes the configured patterns for one action back into the `ui.toml`
+  key-spec grammar (used when a Breeze view hands the effective binding to
+  its composer implicit).
+  """
+  @spec spec(t(), action()) :: String.t()
+  def spec(keymap, action) do
+    keymap
+    |> Map.get(action, [])
+    |> Enum.map(&pattern_to_spec/1)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(",")
+  end
+
+  defp pattern_to_spec(%{key: :enter, mod: mod}) when mod in [:ctrl, :shift, :alt],
+    do: "#{mod}-enter"
+
+  defp pattern_to_spec(%{key: :enter, mod: mod}) when mod in [nil, :none, :any], do: "enter"
+
+  defp pattern_to_spec(%{key: key, mod: mod}) do
+    name = key_spec_name(key)
+
+    cond do
+      is_nil(name) -> nil
+      mod in [nil, :none, :any] -> name
+      true -> "#{mod}-#{name}"
+    end
+  end
+
+  defp key_spec_name(key) when is_atom(key) do
+    name = Atom.to_string(key)
+
+    cond do
+      String.starts_with?(name, "ctrl_") ->
+        "ctrl-" <> String.replace_prefix(name, "ctrl_", "")
+
+      key in [:enter, :esc, :tab, :backspace, :delete, :insert, :home, :end_key] ->
+        name
+
+      true ->
+        name
+    end
+  end
+
+  defp key_spec_name(_), do: nil
+
   defp to_pattern("alt-" <> k), do: known_pattern(k, :alt)
 
   # shift is a real event modifier now (kitty/meta protocol reports it);

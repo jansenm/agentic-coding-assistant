@@ -79,6 +79,12 @@ defmodule CodingAgent.MixProject do
     [
       {:req_llm, "~> 1.30"},
       {:dotenvy, "~> 1.2"},
+      # Breeze TUI stack (ADR 056, phase 01 migration): pure BEAM, no NIFs.
+      # ex_ratatui/rustler stay only until the Breeze-native TUI reaches
+      # feature parity and is cut over.
+      {:breeze, "~> 0.6.0"},
+      {:termite, "~> 0.4.5"},
+      {:back_breeze, "~> 0.4.5"},
       {:ex_ratatui, "~> 0.20"},
       # ex_ratatui's NIF is built from source, not the precompiled
       # artifact: the shipped v0.13.1 binary crashes (SIGSEGV through a

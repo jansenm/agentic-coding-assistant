@@ -18,6 +18,12 @@ defmodule CodingAgent.UI.KeymapTest do
     assert Keymap.resolve(@defaults, %{key: :enter, mod: :shift}) == :send_input
   end
 
+  test "send bindings serialize/parse for alternate UI adapters (Breeze)" do
+    spec = Keymap.spec(@defaults, :send_input)
+    assert spec == "ctrl-enter,shift-enter,alt-enter"
+    assert Keymap.parse_patterns(spec) == Map.get(@defaults, :send_input)
+  end
+
   test "alt-enter remains the legacy ESC-CR send alias" do
     assert Keymap.resolve(@defaults, %{key: :enter, mod: :alt}) == :send_input
   end

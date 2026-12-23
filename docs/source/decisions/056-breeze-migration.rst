@@ -58,3 +58,11 @@ Consequences
   `Breeze.Test` interaction/snapshot tests.
 - Enter-send muscle memory from other tools is deliberately not adopted;
   multi-line composition is the default.
+- First migration slice landed: Breeze/Termite/BackBreeze are pinned in the
+  main app, the custom composer implicit implements Enter-newline /
+  Ctrl+Shift+Enter-send from the `ui.toml` keymap spec, and the opt-in
+  `mix tui --breeze` view provides the inline-scrollback command deck,
+  streaming status, transcript events, tool output and approval/budget/doom/
+  question prompts. The default `mix tui` remains ExRatatui until parity
+  (session picker, slash commands, subagent tabs, stats, file picker,
+  export) and real-terminal cutover gates are complete.

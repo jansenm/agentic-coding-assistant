@@ -11,6 +11,7 @@ defmodule Mix.Tasks.Tui do
       mix tui "run the test suite"     # fresh session + initial prompt
       mix tui --resume <id>            # continue a persisted session
       mix tui --store <name|path>      # use a specific session store
+      mix tui --breeze                 # opt-in Breeze-native TUI (inline + deck)
 
   The session store (ADR 020 R16) is a directory; `--store` names one
   from config.toml `[stores]` or gives a path (`AGENT_STORE` and

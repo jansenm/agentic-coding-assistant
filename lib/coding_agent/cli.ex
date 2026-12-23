@@ -43,7 +43,13 @@ defmodule CodingAgent.CLI do
 
     {parsed, args} =
       OptionParser.parse!(argv,
-        strict: [resume: :string, agent: :string, store: :string, workspace_manifest: :string],
+        strict: [
+          resume: :string,
+          agent: :string,
+          store: :string,
+          workspace_manifest: :string,
+          breeze: :boolean
+        ],
         aliases: [r: :resume]
       )
 
@@ -73,18 +79,34 @@ defmodule CodingAgent.CLI do
           IO.puts(:stderr, CodingAgent.Core.Config.no_model_message())
           halt.(1)
         else
-          tui_opts =
-            [
-              initial_prompt: prompt,
-              workspace: context.workspace,
-              sandboxes: context.sandboxes,
-              mouse_capture: true
-            ]
-            |> maybe_resume(parsed[:resume])
-            |> maybe_agent(parsed[:agent])
+          breeze? = parsed[:breeze] || System.get_env("CODING_AGENT_UI") == "breeze"
 
-          {:ok, tui} = CodingAgent.UI.Tui.start_link(tui_opts)
-          await_tui(tui, halt)
+          if breeze? do
+            run_breeze(
+              [
+                initial_prompt: prompt,
+                workspace: context.workspace,
+                sandboxes: context.sandboxes,
+                model: CodingAgent.Core.Config.model(snapshot),
+                agent: parsed[:agent] || "build"
+              ]
+              |> maybe_breeze_resume(parsed[:resume]),
+              halt
+            )
+          else
+            tui_opts =
+              [
+                initial_prompt: prompt,
+                workspace: context.workspace,
+                sandboxes: context.sandboxes,
+                mouse_capture: true
+              ]
+              |> maybe_resume(parsed[:resume])
+              |> maybe_agent(parsed[:agent])
+
+            {:ok, tui} = CodingAgent.UI.Tui.start_link(tui_opts)
+            await_tui(tui, halt)
+          end
         end
     end
   end
@@ -213,6 +235,33 @@ defmodule CodingAgent.CLI do
 
   defp maybe_resume(tui_opts, nil), do: tui_opts
   defp maybe_resume(tui_opts, id), do: Keyword.put(tui_opts, :resume_id, id)
+
+  defp maybe_breeze_resume(opts, nil), do: opts
+  defp maybe_breeze_resume(opts, id), do: Keyword.put(opts, :resume_id, id)
+
+  defp run_breeze(opts, halt) do
+    quit = fn _event, term -> {:stop, term} end
+
+    result =
+      Breeze.Server.run(
+        view: CodingAgent.UI.BreezeTui,
+        screen: :inline,
+        inline_height: :auto,
+        start_opts: opts,
+        global_keybindings: [{"F10", "Quit", quit}],
+        mouse: false,
+        hide_cursor: false
+      )
+
+    case result do
+      :ok ->
+        halt.(0)
+
+      {:error, reason} ->
+        IO.puts(:stderr, "breeze TUI failed: #{inspect(reason)}")
+        halt.(1)
+    end
+  end
 
   defp maybe_agent(tui_opts, nil), do: Keyword.put(tui_opts, :agent, "build")
   defp maybe_agent(tui_opts, name), do: Keyword.put(tui_opts, :agent, name)
