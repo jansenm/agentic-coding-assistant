@@ -100,6 +100,12 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
     %{key: :enter, mod: mod}
   end
 
+  # Legacy terminals encode Shift+Enter/Alt+Enter as ESC CR (or ESC LF);
+  # Breeze's key decoder keeps that as one raw key string rather than
+  # reporting altKey/shiftKey. Map it onto the alt-enter pattern.
+  defp keymap_event(%{"key" => key}) when key in ["\e\r", "\e\n"],
+    do: %{key: :enter, mod: :alt}
+
   defp keymap_event(_event), do: nil
 
   defp truthy?(value), do: value in [true, "true"]

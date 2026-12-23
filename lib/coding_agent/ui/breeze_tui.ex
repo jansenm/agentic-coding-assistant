@@ -807,15 +807,23 @@ defmodule CodingAgent.UI.BreezeTui do
     snapshot = Config.snapshot(workspace, List.first(sandboxes))
     model = opts[:model] || Config.model(snapshot) || raise(Config.no_model_message())
 
-    case Session.Supervisor.start_session(
-           id: id,
-           workspace: workspace,
-           sandboxes: sandboxes,
-           model: model,
-           agent: opts[:agent],
-           interactive: true,
-           test_mode: test_mode?
-         ) do
+    session_opts =
+      [
+        id: id,
+        workspace: workspace,
+        sandboxes: sandboxes,
+        model: model,
+        agent: opts[:agent],
+        interactive: Keyword.get(opts, :interactive, true),
+        test_mode: test_mode?,
+        turn_runner: opts[:turn_runner],
+        subagent_runner: opts[:subagent_runner],
+        idle_compaction_runner: opts[:idle_compaction_runner],
+        cost_module: opts[:cost_module]
+      ]
+      |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+
+    case Session.Supervisor.start_session(session_opts) do
       {:ok, _pid} ->
         {:ok, state} = Session.state(id)
         {id, state}

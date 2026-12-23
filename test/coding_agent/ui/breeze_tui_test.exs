@@ -83,6 +83,53 @@ defmodule CodingAgent.UI.BreezeTuiTest do
              Breeze.Test.input(session, %{"key" => "Enter", "shiftKey" => true})
 
     assert Enum.any?(entries(session), &(&1[:role] == :user and &1[:text] == "second"))
+
+    _ = Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "legacy")
+    # legacy terminals send ESC CR for Shift+Enter/Alt+Enter
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, %{"key" => "\e\r"})
+
+    assert Enum.any?(entries(session), &(&1[:role] == :user and &1[:text] == "legacy"))
+  end
+
+  test "submitting a prompt runs the real session and renders its events" do
+    turn_runner = fn state ->
+      state = Session.debug_complete_turn(state, "agent reply", [{:assistant, "agent reply"}])
+      {state, {:ok, state}}
+    end
+
+    {session, _sid} = start_breeze(test_mode: false, turn_runner: turn_runner)
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "hello agent")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             Enum.any?(
+               entries(session),
+               &(&1[:role] == :assistant and &1[:text] =~ "agent reply")
+             )
+           end)
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "hello agent"
+    assert text =~ "agent reply"
+    assert text =~ "○ idle"
+  end
+
+  defp wait_until(fun, attempts \\ 100)
+
+  defp wait_until(_fun, 0), do: false
+
+  defp wait_until(fun, attempts) do
+    if fun.() do
+      true
+    else
+      Process.sleep(20)
+      wait_until(fun, attempts - 1)
+    end
   end
 
   test "session events stream into the deck and completed entries into the transcript" do
@@ -144,6 +191,86 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert meta.pending == []
     assert meta.status == :running
     refute Breeze.Test.render_text!(session) =~ "Approval required"
+  end
+
+  test "real Breeze.Server raw input submits (legacy ESC CR and ctrl-enter) and renders agent replies" do
+    root = CodingAgent.TestScope.root!("breeze-raw")
+    root = CodingAgent.TestScope.declare_window!(root)
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+
+    turn_runner = fn state ->
+      state = Session.debug_complete_turn(state, "raw reply", [{:assistant, "raw reply"}])
+      {state, {:ok, state}}
+    end
+
+    sink = self()
+    reader = make_ref()
+    size = %{width: 100, height: 24}
+    adapter = %{sink: sink, reader: reader, size: size}
+
+    terminal = %Termite.Terminal{
+      adapter: {CodingAgent.UI.BreezeTui.FakeTerminal, adapter},
+      reader: reader,
+      size: size
+    }
+
+    {:ok, pid} =
+      Breeze.Server.start_link(
+        view: BreezeTui,
+        screen: :inline,
+        inline_height: :auto,
+        start_opts: [
+          mode: :inline,
+          workspace: workspace,
+          sandboxes: [sandbox],
+          model: "openai:gpt-4o",
+          agent: "build",
+          test_mode: false,
+          turn_runner: turn_runner
+        ],
+        terminal: terminal,
+        hide_cursor: false,
+        enhanced_keyboard: true,
+        mouse: false
+      )
+
+    on_exit(fn -> Breeze.Server.stop(pid) end)
+
+    output = collect_until("", "Message the agent", 2_000)
+    send(pid, {reader, {:data, "hello"}})
+    output = collect_until(output, "hello", 2_000)
+
+    # legacy Shift+Enter/Alt+Enter wire form (ESC CR)
+    send(pid, {reader, {:data, "\e\r"}})
+    output = collect_until(output, "raw reply", 3_000)
+    plain = BackBreeze.Utils.strip_escape_chars(output)
+    assert plain =~ "you  hello"
+    assert plain =~ "agent  raw reply"
+
+    # kitty/CSI-u Ctrl+Enter form
+    send(pid, {reader, {:data, "again"}})
+    output = collect_until_plain(output, "again", 2_000)
+    send(pid, {reader, {:data, "\e[13;5u"}})
+    output = collect_until_plain(output, "you  again", 3_000)
+    plain = BackBreeze.Utils.strip_escape_chars(output)
+    assert plain =~ "you  again"
+  end
+
+  defp collect_until_plain(acc, needle, timeout) do
+    if acc |> BackBreeze.Utils.strip_escape_chars() |> String.contains?(needle) do
+      acc
+    else
+      receive do
+        {:terminal_write, data} -> collect_until_plain(acc <> data, needle, timeout)
+      after
+        timeout ->
+          flunk(
+            "plain terminal output did not contain #{inspect(needle)}:\n" <>
+              BackBreeze.Utils.strip_escape_chars(acc)
+          )
+      end
+    end
   end
 
   test "inline mode runs under a real Breeze.Server with the compact deck" do
