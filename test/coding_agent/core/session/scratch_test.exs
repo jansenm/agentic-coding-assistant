@@ -46,6 +46,24 @@ defmodule CodingAgent.Core.Session.ScratchTest do
     assert Scratch.from_scope(single) == Scratch.path(@id)
   end
 
+  test "binding scratch is outside the legacy/session scratch trees" do
+    legacy = Scratch.path(@id)
+    multi = Scratch.path(@id, "alpha")
+    binding = Scratch.binding_path(@id, "binding-1", "alpha")
+
+    assert binding == Path.join([Scratch.base_dir(), "bindings", @id, "binding-1", "alpha"])
+    assert String.starts_with?(binding, Scratch.bindings_root(@id) <> "/")
+    refute String.starts_with?(binding, legacy <> "/")
+    refute String.starts_with?(binding, multi <> "/")
+
+    Scratch.ensure(legacy)
+    Scratch.ensure(multi)
+    Scratch.ensure(binding)
+    assert :ok = Scratch.remove_session(@id)
+    refute File.dir?(legacy)
+    refute File.dir?(Scratch.bindings_root(@id))
+  end
+
   test "path segments reject traversal and separators" do
     for bad <- ["", ".", "..", "../evil", "a/b", "a\\b", "a" <> <<0>>] do
       assert_raise ArgumentError, fn -> Scratch.path(@id, bad) end

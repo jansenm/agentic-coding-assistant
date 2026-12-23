@@ -16,77 +16,134 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
       path keeps working); the lock is a writer registry whose conflicts are
       what Move/Fork validate, not a hard start barrier.
 
-  Roots are expanded paths. `conflicts/2` reports every target root that has
-  a writer other than `:except` (the moving session for Move).
+  The check-and-reserve operations run in one GenServer call (`claim/4`),
+  so two concurrent moves/forks cannot both observe an empty target. The
+  registry is **fail-closed**: when its process is unavailable every
+  operation returns `{:error, :not_running}` and callers refuse the
+  transition instead of assuming there is no writer. Registrations are
+  mirrored in the stable `WriterLock.Table` ETS table, so a registry
+  restart re-monitors live owners instead of forgetting them.
+
+  Roots are expanded paths. `conflicts/2` reports every target root that
+  has a writer other than `:except` (the moving session for Move).
   """
 
   use GenServer
+
+  alias CodingAgent.Core.Workspace.WriterLock.Table
 
   @name __MODULE__
 
   @type state :: %{
           sessions: %{
-            String.t() => %{roots: MapSet.t(String.t()), monitor: reference() | nil}
+            String.t() => %{
+              roots: MapSet.t(String.t()),
+              monitor: reference() | nil,
+              pid: pid() | nil
+            }
           },
           monitors: %{reference() => String.t()}
         }
 
   def start_link(_opts \\ []) do
-    GenServer.start_link(__MODULE__, %{sessions: %{}, monitors: %{}}, name: @name)
+    GenServer.start_link(__MODULE__, :recover, name: @name)
   end
 
   @doc false
-  @spec set_owners(String.t(), [String.t()], pid() | nil) :: :ok
+  @spec set_owners(String.t(), [String.t()], pid() | nil) :: :ok | {:error, term()}
   def set_owners(session_id, roots, pid \\ nil) when is_binary(session_id) and is_list(roots) do
     call({:set_owners, session_id, normalize_roots(roots), pid})
   end
 
+  @doc """
+  Atomically checks target roots against every writer except `:except` and,
+  when free, assigns `roots` to `session_id` in the same call. On conflict
+  returns `{:error, {:conflict, conflicts}}` without changing ownership.
+  """
+  @spec claim(String.t(), [String.t()], pid() | nil, keyword()) ::
+          :ok | {:error, {:conflict, [map()]} | term()}
+  def claim(session_id, roots, pid \\ nil, opts \\ [])
+      when is_binary(session_id) and is_list(roots) do
+    call({
+      :claim,
+      session_id,
+      normalize_roots(roots),
+      pid,
+      Keyword.get(opts, :except)
+    })
+  end
+
   @doc "Removes `session_id` from every sandbox it owns."
-  @spec release(String.t()) :: :ok
+  @spec release(String.t()) :: :ok | {:error, term()}
   def release(session_id) when is_binary(session_id), do: call({:release, session_id})
 
   @doc "Updates the session id under which a root set is registered."
-  @spec rename(String.t(), String.t()) :: :ok
+  @spec rename(String.t(), String.t()) :: :ok | {:error, term()}
   def rename(old_id, new_id) when is_binary(old_id) and is_binary(new_id),
     do: call({:rename, old_id, new_id})
 
   @doc """
   Returns target roots that have at least one writer other than `:except`.
-  Each conflict is `%{root: root, writers: [session_id]}`.
+  Each conflict is `%{root: root, writers: [session_id]}`. Unavailable
+  registry is reported as `{:error, :not_running}` (fail-closed).
   """
-  @spec conflicts([String.t()], keyword()) :: [map()]
+  @spec conflicts([String.t()], keyword()) :: {:ok, [map()]} | {:error, term()}
   def conflicts(roots, opts \\ []) when is_list(roots) do
-    case call({:conflicts, normalize_roots(roots), Keyword.get(opts, :except)}) do
-      {:ok, conflicts} -> conflicts
-      _ -> []
-    end
+    call({:conflicts, normalize_roots(roots), Keyword.get(opts, :except)})
   end
 
   @doc "The writers registered for one sandbox root."
-  @spec writers(String.t()) :: [String.t()]
+  @spec writers(String.t()) :: {:ok, [String.t()]} | {:error, term()}
   def writers(root) when is_binary(root) do
-    case call({:writers, Path.expand(root)}) do
-      {:ok, writers} -> writers
-      _ -> []
-    end
+    call({:writers, Path.expand(root)})
   end
 
   @doc false
-  @spec reset() :: :ok
+  @spec reset() :: :ok | {:error, term()}
   def reset, do: call(:reset)
 
   defp call(message) do
     GenServer.call(@name, message)
   catch
-    :exit, _ -> :not_running
+    :exit, _ -> {:error, :not_running}
   end
 
   @impl true
-  def init(state), do: {:ok, state}
+  def init(:recover) do
+    state =
+      Table.table()
+      |> :ets.tab2list()
+      |> Enum.reduce(empty_state(), fn {session_id, roots, pid}, acc ->
+        if alive_or_unmonitored?(pid) do
+          put_session(acc, session_id, MapSet.new(roots), pid, false)
+        else
+          :ets.delete(Table.table(), session_id)
+          acc
+        end
+      end)
+
+    {:ok, state}
+  end
+
+  def init(_state), do: {:ok, empty_state()}
 
   @impl true
   def handle_call({:set_owners, session_id, roots, pid}, _from, state) do
-    {:reply, :ok, put_session(state, session_id, MapSet.new(roots), pid)}
+    state = put_session(state, session_id, MapSet.new(roots), pid, true)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:claim, session_id, roots, pid, except}, _from, state) do
+    root_set = MapSet.new(roots)
+
+    case conflicts_for(state.sessions, roots, except) do
+      [] ->
+        state = put_session(state, session_id, root_set, pid, true)
+        {:reply, :ok, state}
+
+      conflicts ->
+        {:reply, {:error, {:conflict, conflicts}}, state}
+    end
   end
 
   def handle_call({:release, session_id}, _from, state) do
@@ -98,53 +155,36 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
       {nil, _sessions} ->
         {:reply, :ok, state}
 
-      {%{roots: roots, monitor: monitor}, sessions} ->
+      {%{roots: roots, monitor: monitor, pid: pid}, sessions} ->
         monitors =
           case monitor do
             nil -> state.monitors
             ref -> Map.put(state.monitors, ref, new_id)
           end
 
-        {:reply, :ok,
-         %{
-           state
-           | sessions: Map.put(sessions, new_id, %{roots: roots, monitor: monitor}),
-             monitors: monitors
-         }}
+        new_state = %{
+          state
+          | sessions: Map.put(sessions, new_id, %{roots: roots, monitor: monitor, pid: pid}),
+            monitors: monitors
+        }
+
+        :ets.delete(Table.table(), old_id)
+        :ets.insert(Table.table(), {new_id, MapSet.to_list(roots), pid})
+        {:reply, :ok, new_state}
     end
   end
 
   def handle_call({:conflicts, roots, except}, _from, state) do
-    conflicts =
-      roots
-      |> Enum.map(fn root ->
-        writers =
-          state.sessions
-          |> Enum.filter(fn {session_id, %{roots: owned}} ->
-            session_id != except and MapSet.member?(owned, root)
-          end)
-          |> Enum.map(&elem(&1, 0))
-          |> Enum.sort()
-
-        %{root: root, writers: writers}
-      end)
-      |> Enum.reject(&(&1.writers == []))
-
-    {:reply, {:ok, conflicts}, state}
+    {:reply, {:ok, conflicts_for(state.sessions, roots, except)}, state}
   end
 
   def handle_call({:writers, root}, _from, state) do
-    writers =
-      state.sessions
-      |> Enum.filter(fn {_session_id, %{roots: owned}} -> MapSet.member?(owned, root) end)
-      |> Enum.map(&elem(&1, 0))
-      |> Enum.sort()
-
-    {:reply, {:ok, writers}, state}
+    {:reply, {:ok, writers_for(state.sessions, root)}, state}
   end
 
   def handle_call(:reset, _from, state) do
     Enum.each(Map.keys(state.monitors), &Process.demonitor(&1, [:flush]))
+    :ets.delete_all_objects(Table.table())
     {:reply, :ok, %{sessions: %{}, monitors: %{}}}
   end
 
@@ -157,8 +197,12 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
       {session_id, monitors} ->
         sessions =
           case Map.get(state.sessions, session_id) do
-            %{monitor: ^ref} -> Map.delete(state.sessions, session_id)
-            _ -> state.sessions
+            %{monitor: ^ref} ->
+              :ets.delete(Table.table(), session_id)
+              Map.delete(state.sessions, session_id)
+
+            _ ->
+              state.sessions
           end
 
         {:noreply, %{state | sessions: sessions, monitors: monitors}}
@@ -167,30 +211,83 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
 
   def handle_info(_msg, state), do: {:noreply, state}
 
-  defp put_session(state, session_id, root_set, pid) do
-    existing = Map.get(state.sessions, session_id)
+  defp empty_state, do: %{sessions: %{}, monitors: %{}}
 
-    {monitor, monitors} =
-      cond do
-        existing && existing.monitor ->
-          {existing.monitor, state.monitors}
+  defp alive_or_unmonitored?(pid) when is_pid(pid), do: Process.alive?(pid)
+  defp alive_or_unmonitored?(_pid), do: true
 
-        is_pid(pid) ->
-          ref = Process.monitor(pid)
-          {ref, Map.put(state.monitors, ref, session_id)}
+  defp conflicts_for(sessions, roots, except) do
+    roots
+    |> Enum.map(fn root ->
+      writers =
+        sessions
+        |> Enum.filter(fn {session_id, %{roots: owned}} ->
+          session_id != except and MapSet.member?(owned, root)
+        end)
+        |> Enum.map(&elem(&1, 0))
+        |> Enum.sort()
 
-        true ->
-          {nil, state.monitors}
-      end
-
-    %{
-      state
-      | sessions: Map.put(state.sessions, session_id, %{roots: root_set, monitor: monitor}),
-        monitors: monitors
-    }
+      %{root: root, writers: writers}
+    end)
+    |> Enum.reject(&(&1.writers == []))
   end
 
+  defp writers_for(sessions, root) do
+    sessions
+    |> Enum.filter(fn {_session_id, %{roots: owned}} -> MapSet.member?(owned, root) end)
+    |> Enum.map(&elem(&1, 0))
+    |> Enum.sort()
+  end
+
+  defp put_session(state, session_id, root_set, pid, persist?) do
+    existing = Map.get(state.sessions, session_id)
+    {monitor, pid, monitors} = monitor_for(state.monitors, existing, pid, session_id)
+
+    state = %{
+      state
+      | sessions:
+          Map.put(state.sessions, session_id, %{roots: root_set, monitor: monitor, pid: pid}),
+        monitors: monitors
+    }
+
+    if persist? do
+      :ets.insert(Table.table(), {session_id, MapSet.to_list(root_set), pid})
+    end
+
+    state
+  end
+
+  # Keep an existing monitor only for the SAME pid. A fresh pid (for
+  # example a Fork reservation promoted to the started session process)
+  # replaces the old monitor; otherwise the old process's late :DOWN could
+  # delete the new owner, or the new process's death would not release the
+  # roots.
+  defp monitor_for(monitors, existing, pid, session_id) do
+    cond do
+      existing && existing.monitor && existing.pid == pid ->
+        {existing.monitor, existing.pid, monitors}
+
+      is_pid(pid) ->
+        monitors = demonitor_existing(monitors, existing)
+        ref = Process.monitor(pid)
+        {ref, pid, Map.put(monitors, ref, session_id)}
+
+      true ->
+        monitors = demonitor_existing(monitors, existing)
+        {nil, nil, monitors}
+    end
+  end
+
+  defp demonitor_existing(monitors, %{monitor: ref}) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    Map.delete(monitors, ref)
+  end
+
+  defp demonitor_existing(monitors, _existing), do: monitors
+
   defp drop_session(state, session_id) do
+    :ets.delete(Table.table(), session_id)
+
     case Map.pop(state.sessions, session_id) do
       {nil, _sessions} ->
         state

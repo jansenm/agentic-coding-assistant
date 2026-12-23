@@ -12,6 +12,13 @@ defmodule CodingAgent.Core.Session.Transition do
   (writer lock) and a clean source unless `on_dirty: :allow` confirms leaving
   uncommitted changes behind.
 
+  Target resolution is fail-closed for identity and shape: an empty/unknown
+  project, an empty shape, a malformed explicit sandbox list, an explicit
+  sandbox that does not match the target shape/members, or a nil root is
+  rejected instead of being treated as "same". The writer lock check and
+  reservation happen atomically via `WriterLock.claim/4`; an unavailable
+  registry refuses the transition.
+
   `move/2` keeps the session id and transcript, archives the current binding
   (`closed_at` + reason) and creates a fresh binding for the target workspace;
   it reloads workspace config/AGENTS/permissions/prompt while keeping model
@@ -34,96 +41,108 @@ defmodule CodingAgent.Core.Session.Transition do
   @doc "Moves a state to a target workspace/sandboxes (same session id)."
   @spec move(State.t(), keyword()) :: {:ok, State.t(), meta()} | {:error, term()}
   def move(%State{} = state, opts) when is_list(opts) do
-    with :ok <- boundary(state),
-         {:ok, workspace, sandboxes} <- target_context(opts),
-         :ok <- validate_target(state, workspace, sandboxes),
-         :ok <- check_locks(state, sandboxes, :move),
-         :ok <- check_dirty(state, opts),
-         {:ok, built} <- build_transition(state, workspace, sandboxes, opts, :move) do
-      old = State.active_binding(state)
-
-      if old == nil do
-        {:error, :no_binding}
-      else
-        now = DateTime.utc_now()
-        reason = Keyword.get(opts, :reason, "moved")
-
-        archived = %{old | closed_at: now, reason: reason}
-
-        bindings =
-          Enum.map(state.bindings, fn binding ->
-            if binding.id == old.id, do: archived, else: binding
-          end) ++ [built.binding]
-
-        first = hd(built.sandboxes)
-
-        new_state = %{
-          state
-          | bindings: bindings,
-            current_binding_id: built.binding.id,
-            policy: first.policy,
-            base_policy: first.base_policy,
-            agent: built.agent,
-            base_prompt: built.base_prompt,
-            context: Prompt.replace_in_context(state.context, built.system_prompt),
-            mounts: first.profile.mounts || built.base_snapshot.mounts,
-            provider_config: built.base_snapshot.providers,
-            max_tool_rounds: built.config.max_tool_rounds,
-            reasoning_effort: built.config.reasoning_effort,
-            context_window: built.config.context_window,
-            compaction_soft_limit: built.config.compaction_soft_limit,
-            compaction_hard_limit: built.config.compaction_hard_limit,
-            context_window_source: built.config.context_window_source,
-            subagents: built.config.subagents,
-            checkpoints: [],
-            checkpointed_sandboxes: [],
-            pending_tool_calls: [],
-            pending_round_calls: [],
-            pending_round_results: [],
-            budget_pause: nil,
-            doom_pause: nil,
-            question_pause: nil,
-            recent_calls: [],
-            tool_rounds: 0,
-            status: :idle,
-            worker_ref: nil,
-            worker_from: nil,
-            queued_calls: [],
-            pending_agent: :none,
-            pending_model: :none,
-            window_warned: false
-        }
-
-        meta = %{
-          operation: :move,
-          session_id: state.id,
-          from_binding_id: old.id,
-          to_binding_id: built.binding.id,
-          workspace: workspace.name,
-          workspace_root: Workspace.root(workspace),
-          project: workspace.project,
-          active_sandbox: Sandbox.label(first),
-          reason: reason
-        }
-
-        {:ok, new_state, meta}
-      end
-    end
+    do_move(state, opts)
+  rescue
+    error -> {:error, {:transition_failed, Exception.message(error)}}
   end
 
   @doc "Forks a state into a new session id with a fresh binding."
   @spec fork(State.t(), keyword()) :: {:ok, State.t(), meta()} | {:error, term()}
   def fork(%State{} = state, opts) when is_list(opts) do
+    do_fork(state, opts)
+  rescue
+    error -> {:error, {:transition_failed, Exception.message(error)}}
+  end
+
+  defp do_move(%State{} = state, opts) do
+    with {:ok, old} <- active_binding(state),
+         :ok <- boundary(state),
+         {:ok, workspace, sandboxes} <- target_context(opts),
+         :ok <- validate_target(state, workspace, sandboxes),
+         :ok <- check_dirty(state, opts),
+         {:ok, built} <- safe_build_transition(state, workspace, sandboxes, opts, :move),
+         :ok <- claim_locks(state.id, sandboxes, self(), except: state.id) do
+      now = DateTime.utc_now()
+      reason = Keyword.get(opts, :reason, "moved")
+
+      archived = %{old | closed_at: now, reason: reason}
+
+      bindings =
+        Enum.map(state.bindings, fn binding ->
+          if binding.id == old.id, do: archived, else: binding
+        end) ++ [built.binding]
+
+      first = hd(built.sandboxes)
+
+      new_state = %{
+        state
+        | bindings: bindings,
+          current_binding_id: built.binding.id,
+          policy: first.policy,
+          base_policy: first.base_policy,
+          agent: built.agent,
+          base_prompt: built.base_prompt,
+          context: Prompt.replace_in_context(state.context, built.system_prompt),
+          mounts: first.profile.mounts || built.base_snapshot.mounts,
+          provider_config: built.base_snapshot.providers,
+          max_tool_rounds: built.config.max_tool_rounds,
+          reasoning_effort: built.config.reasoning_effort,
+          context_window: built.config.context_window,
+          compaction_soft_limit: built.config.compaction_soft_limit,
+          compaction_hard_limit: built.config.compaction_hard_limit,
+          context_window_source: built.config.context_window_source,
+          subagents: built.config.subagents,
+          checkpoints: [],
+          checkpointed_sandboxes: [],
+          pending_tool_calls: [],
+          pending_round_calls: [],
+          pending_round_results: [],
+          budget_pause: nil,
+          doom_pause: nil,
+          question_pause: nil,
+          recent_calls: [],
+          tool_rounds: 0,
+          status: :idle,
+          worker_ref: nil,
+          worker_from: nil,
+          queued_calls: [],
+          pending_agent: :none,
+          pending_model: :none,
+          window_warned: false,
+          compaction_warned: false,
+          compaction_pin_dropped: nil,
+          checkpoint_warned: false,
+          compaction_backoff: 0,
+          last_error: nil
+      }
+
+      meta = %{
+        operation: :move,
+        session_id: state.id,
+        from_binding_id: old.id,
+        to_binding_id: built.binding.id,
+        workspace: workspace.name,
+        workspace_root: Workspace.root(workspace),
+        project: workspace.project,
+        active_sandbox: Sandbox.label(first),
+        reason: reason
+      }
+
+      {:ok, new_state, meta}
+    end
+  end
+
+  defp do_fork(%State{} = state, opts) do
     new_id = Keyword.get(opts, :id) || CodingAgent.Core.ID.new("tui")
     opts = Keyword.put(opts, :id, new_id)
 
-    with :ok <- boundary(state),
+    with {:ok, old} <- active_binding(state),
+         :ok <- boundary(state),
          {:ok, workspace, sandboxes} <- target_context(opts),
          :ok <- validate_target(state, workspace, sandboxes),
-         :ok <- check_locks(state, sandboxes, :fork),
          :ok <- check_dirty(state, opts),
-         {:ok, built} <- build_transition(state, workspace, sandboxes, opts, :fork) do
-      old = State.active_binding(state)
+         {:ok, built} <- safe_build_transition(state, workspace, sandboxes, opts, :fork),
+         :ok <- claim_locks(new_id, sandboxes, self(), except: nil) do
       source_workspace = State.workspace(state) || Workspace.from_root(State.root(state))
       first = hd(built.sandboxes)
 
@@ -181,6 +200,7 @@ defmodule CodingAgent.Core.Session.Transition do
           checkpoint_warned: false,
           compaction_backoff: 0,
           window_warned: false,
+          last_error: nil,
           depth: 0,
           persist?: true
       }
@@ -189,7 +209,7 @@ defmodule CodingAgent.Core.Session.Transition do
         operation: :fork,
         parent_session_id: state.id,
         session_id: new_id,
-        from_binding_id: old && old.id,
+        from_binding_id: old.id,
         to_binding_id: built.binding.id,
         workspace: workspace.name,
         workspace_root: Workspace.root(workspace),
@@ -217,67 +237,99 @@ defmodule CodingAgent.Core.Session.Transition do
   # -- Target resolution and validation --------------------------------------
 
   defp target_context(opts) do
-    if Keyword.has_key?(opts, :manifest) or Keyword.has_key?(opts, :manifest_path) do
-      manifest_opts =
-        Keyword.take(opts, [:manifest, :manifest_path, :env, :cwd, :gitspace_runner, :auto_detect])
+    manifest = Keyword.get(opts, :manifest)
+    manifest_path = Keyword.get(opts, :manifest_path)
 
-      case Workspace.Resolver.resolve(manifest_opts) do
-        {:ok, %{workspace: workspace, sandboxes: sandboxes}} ->
-          normalize_target(workspace, sandboxes)
-
-        {:error, reason} ->
-          {:error, {:invalid_target, reason}}
-      end
-    else
-      target = Keyword.get(opts, :target)
-      workspace = Keyword.get(opts, :workspace)
-      sandboxes = Keyword.get(opts, :sandboxes)
-
-      {workspace, sandboxes} =
-        cond do
-          match?(%Workspace{}, workspace) ->
-            {workspace, sandboxes}
-
-          is_binary(workspace) ->
-            {Workspace.from_root(workspace), sandboxes}
-
-          is_map(target) and Map.has_key?(target, :workspace) ->
-            {Map.get(target, :workspace), Map.get(target, :sandboxes)}
-
-          match?(%Workspace{}, target) ->
-            {target, sandboxes}
-
-          is_binary(target) ->
-            {Workspace.from_root(target), sandboxes}
-
-          true ->
-            {nil, nil}
+    cond do
+      manifest != nil ->
+        if is_map(manifest) or is_binary(manifest) do
+          resolve_manifest_target(opts)
+        else
+          {:error, {:invalid_target, {:invalid_manifest, manifest}}}
         end
 
-      normalize_target(workspace, sandboxes)
+      manifest_path != nil ->
+        if is_binary(manifest_path) and manifest_path != "" do
+          resolve_manifest_target(opts)
+        else
+          {:error, {:invalid_target, {:invalid_manifest_path, manifest_path}}}
+        end
+
+      Keyword.has_key?(opts, :manifest) or Keyword.has_key?(opts, :manifest_path) ->
+        {:error, {:invalid_target, :missing_manifest}}
+
+      true ->
+        resolve_inline_target(opts)
     end
+  end
+
+  defp resolve_manifest_target(opts) do
+    manifest_opts =
+      opts
+      |> Keyword.take([:manifest, :manifest_path, :env, :cwd, :gitspace_runner])
+      |> Keyword.put(:auto_detect, false)
+
+    case Workspace.Resolver.resolve(manifest_opts) do
+      {:ok, %{workspace: workspace, sandboxes: sandboxes}} ->
+        normalize_target(workspace, sandboxes)
+
+      {:error, reason} ->
+        {:error, {:invalid_target, reason}}
+    end
+  end
+
+  defp resolve_inline_target(opts) do
+    target = Keyword.get(opts, :target)
+    workspace = Keyword.get(opts, :workspace)
+    sandboxes = Keyword.get(opts, :sandboxes)
+
+    {workspace, sandboxes} =
+      cond do
+        match?(%Workspace{}, workspace) ->
+          {workspace, sandboxes}
+
+        is_binary(workspace) ->
+          {Workspace.from_root(workspace), sandboxes}
+
+        is_map(target) and Map.has_key?(target, :workspace) ->
+          {Map.get(target, :workspace), Map.get(target, :sandboxes)}
+
+        match?(%Workspace{}, target) ->
+          {target, sandboxes}
+
+        is_binary(target) ->
+          {Workspace.from_root(target), sandboxes}
+
+        true ->
+          {nil, nil}
+      end
+
+    normalize_target(workspace, sandboxes)
   end
 
   defp normalize_target(%Workspace{} = workspace, sandboxes) do
     root = Workspace.root(workspace)
 
     cond do
-      not is_binary(root) ->
+      not is_binary(root) or root == "" ->
         {:error, {:invalid_target, :missing_root}}
 
-      true ->
-        list =
-          case sandboxes do
-            list when is_list(list) and list != [] ->
-              Enum.map(list, &Sandbox.from_map/1)
+      is_list(sandboxes) and sandboxes != [] ->
+        if Enum.all?(sandboxes, &is_map/1) do
+          {:ok, workspace, Enum.map(sandboxes, &Sandbox.from_map/1)}
+        else
+          {:error, {:invalid_target, :invalid_sandboxes}}
+        end
 
-            _ ->
-              sandboxes_from_workspace(workspace, root)
-          end
+      sandboxes in [nil, []] ->
+        list = sandboxes_from_workspace(workspace, root)
 
         if list == [],
           do: {:error, {:invalid_target, :no_sandboxes}},
           else: {:ok, workspace, list}
+
+      true ->
+        {:error, {:invalid_target, :invalid_sandboxes}}
     end
   end
 
@@ -298,22 +350,29 @@ defmodule CodingAgent.Core.Session.Transition do
     source = State.workspace(state) || Workspace.from_root(State.root(state))
     source_project = source.project
     target_project = workspace.project
+    source_shape = source.shape
+    target_shape = workspace.shape
 
     cond do
+      blank?(source_project) or blank?(target_project) ->
+        {:error, {:conflict, :unknown_project, %{source: source_project, target: target_project}}}
+
       source_project != target_project ->
         {:error,
          {:conflict, :different_project, %{source: source_project, target: target_project}}}
 
-      true ->
-        case Manifest.compare_shape(source.shape || [], workspace.shape || []) do
-          :ok ->
-            missing =
-              [Workspace.root(workspace) | Enum.map(sandboxes, &Sandbox.root/1)]
-              |> Enum.find(fn root -> not is_binary(root) or not File.dir?(root) end)
+      not valid_shape?(source_shape) or not valid_shape?(target_shape) ->
+        {:error,
+         {:conflict, :unknown_workspace_shape, %{source: source_shape, target: target_shape}}}
 
-            if missing,
-              do: {:error, {:target_not_found, missing}},
-              else: :ok
+      true ->
+        case Manifest.compare_shape(source_shape, target_shape) do
+          :ok ->
+            with :ok <- validate_workspace_root(workspace),
+                 :ok <- validate_sandboxes(workspace, sandboxes),
+                 :ok <- validate_sandbox_roots(sandboxes) do
+              :ok
+            end
 
           {:error, {:workspace_shape_mismatch, diffs}} ->
             {:error, {:conflict, :workspace_shape_mismatch, diffs}}
@@ -324,18 +383,262 @@ defmodule CodingAgent.Core.Session.Transition do
     end
   end
 
-  defp check_locks(%State{} = state, sandboxes, operation) do
+  defp validate_workspace_root(%Workspace{} = workspace) do
+    root = Workspace.root(workspace)
+
+    cond do
+      not is_binary(root) or root == "" -> {:error, {:invalid_target, :missing_root}}
+      not File.dir?(root) -> {:error, {:target_not_found, root}}
+      true -> :ok
+    end
+  end
+
+  defp validate_sandbox_roots(sandboxes) do
+    missing =
+      Enum.reduce_while(sandboxes, nil, fn sandbox, _acc ->
+        root = Sandbox.root(sandbox)
+
+        if not is_binary(root) or root == "" or not File.dir?(root) do
+          {:halt, {:missing, root}}
+        else
+          {:cont, nil}
+        end
+      end)
+
+    case missing do
+      nil ->
+        :ok
+
+      {:missing, root} when is_nil(root) or root == "" ->
+        {:error, {:invalid_target, :missing_root}}
+
+      {:missing, root} ->
+        {:error, {:target_not_found, root}}
+    end
+  end
+
+  defp validate_sandboxes(%Workspace{} = workspace, sandboxes) do
+    ws_root = Workspace.root(workspace)
+
+    with :ok <- validate_sandbox_entries(sandboxes, ws_root),
+         :ok <- validate_sandboxes_against_shape(workspace, sandboxes),
+         :ok <- validate_sandboxes_against_members(workspace, sandboxes) do
+      :ok
+    end
+  end
+
+  defp validate_sandbox_entries([], _ws_root), do: {:error, {:invalid_target, :no_sandboxes}}
+
+  defp validate_sandbox_entries(sandboxes, ws_root) do
+    result =
+      Enum.reduce_while(sandboxes, {:ok, MapSet.new(), MapSet.new()}, fn sandbox,
+                                                                         {:ok, ids, roots} ->
+        root = Sandbox.root(sandbox)
+        id = sandbox.id
+        label = Sandbox.label(sandbox)
+
+        cond do
+          not is_binary(root) or root == "" ->
+            {:halt, {:error, {:invalid_target, {:missing_sandbox_root, label}}}}
+
+          not Scratch.valid_segment?(id) ->
+            {:halt, {:error, {:invalid_target, {:invalid_sandbox_id, id}}}}
+
+          not within_root?(root, ws_root) ->
+            {:halt, {:error, {:invalid_target, {:sandbox_outside_workspace, label, root}}}}
+
+          MapSet.member?(ids, id) ->
+            {:halt, {:error, {:invalid_target, {:duplicate_sandbox_id, id}}}}
+
+          MapSet.member?(roots, Path.expand(root)) ->
+            {:halt, {:error, {:invalid_target, {:duplicate_sandbox_root, Path.expand(root)}}}}
+
+          true ->
+            {:cont, {:ok, MapSet.put(ids, id), MapSet.put(roots, Path.expand(root))}}
+        end
+      end)
+
+    case result do
+      {:ok, _ids, _roots} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp validate_sandboxes_against_shape(%Workspace{} = workspace, sandboxes) do
+    ws_root = Workspace.root(workspace)
+    shape = workspace.shape || []
+    members = if is_list(workspace.members), do: workspace.members, else: []
+    shape_names = shape |> Enum.map(&field(&1, :name)) |> Enum.filter(&is_binary/1)
+
+    result =
+      Enum.reduce_while(shape, :ok, fn entry, :ok ->
+        name = field(entry, :name)
+
+        cond do
+          not is_binary(name) or name == "" ->
+            {:halt, {:error, {:invalid_target, {:invalid_shape_entry, entry}}}}
+
+          true ->
+            member = Enum.find(members, fn m -> member_name(m) == name end)
+
+            ownership =
+              cond do
+                field_present?(entry, :ownership) -> field(entry, :ownership)
+                member && field_present?(member, :ownership) -> field(member, :ownership)
+                true -> "owned"
+              end
+
+            role =
+              if field_present?(entry, :role),
+                do: field(entry, :role),
+                else: member && field(member, :role)
+
+            member_path = member && field(member, :path)
+            location = field(entry, :location)
+
+            expected_root =
+              cond do
+                is_binary(member_path) and member_path != "" ->
+                  Path.expand(member_path, ws_root)
+
+                is_binary(location) and location != "" ->
+                  Path.expand(location, ws_root)
+
+                true ->
+                  nil
+              end
+
+            cond do
+              is_nil(expected_root) ->
+                {:halt, {:error, {:invalid_target, {:missing_sandbox_location, name}}}}
+
+              true ->
+                case matching_sandboxes(sandboxes, name) do
+                  [] ->
+                    {:halt, {:error, {:invalid_target, {:missing_sandbox, name}}}}
+
+                  [sandbox] ->
+                    validate_sandbox_metadata(
+                      sandbox,
+                      name,
+                      expected_root,
+                      ownership,
+                      role
+                    )
+
+                  many ->
+                    {:halt, {:error, {:invalid_target, {:ambiguous_sandbox, name, length(many)}}}}
+                end
+            end
+        end
+      end)
+
+    with :ok <- result,
+         :ok <- validate_no_extra_sandboxes(sandboxes, shape_names) do
+      :ok
+    end
+  end
+
+  defp validate_no_extra_sandboxes(sandboxes, shape_names) do
+    extra =
+      Enum.find(sandboxes, fn sandbox ->
+        names = sandbox_names(sandbox)
+        not Enum.any?(shape_names, &(&1 in names))
+      end)
+
+    if extra,
+      do: {:error, {:invalid_target, {:unexpected_sandbox, Sandbox.label(extra)}}},
+      else: :ok
+  end
+
+  defp validate_sandboxes_against_members(%Workspace{} = workspace, sandboxes) do
+    ws_root = Workspace.root(workspace)
+    members = if is_list(workspace.members), do: workspace.members, else: []
+
+    Enum.reduce_while(members, :ok, fn member, :ok ->
+      name = member_name(member)
+      path = field(member, :path)
+      ownership = field(member, :ownership) || "owned"
+      role = field(member, :role)
+
+      cond do
+        not is_binary(name) or name == "" or not is_binary(path) or path == "" ->
+          {:halt, {:error, {:invalid_target, {:invalid_member, member}}}}
+
+        true ->
+          expected_root = Path.expand(path, ws_root)
+
+          case matching_sandboxes(sandboxes, name) do
+            [sandbox] ->
+              validate_sandbox_metadata(sandbox, name, expected_root, ownership, role)
+
+            [] ->
+              {:halt, {:error, {:invalid_target, {:missing_sandbox, name}}}}
+
+            many ->
+              {:halt, {:error, {:invalid_target, {:ambiguous_sandbox, name, length(many)}}}}
+          end
+      end
+    end)
+  end
+
+  defp validate_sandbox_metadata(sandbox, name, expected_root, ownership, role) do
+    cond do
+      Path.expand(Sandbox.root(sandbox) || "") != expected_root ->
+        {:halt,
+         {:error,
+          {:invalid_target,
+           {:sandbox_location_mismatch, name, expected_root, Sandbox.root(sandbox)}}}}
+
+      sandbox.ownership != ownership ->
+        {:halt,
+         {:error,
+          {:invalid_target,
+           {:sandbox_metadata_mismatch, name, :ownership, ownership, sandbox.ownership}}}}
+
+      sandbox.role != role ->
+        {:halt,
+         {:error,
+          {:invalid_target, {:sandbox_metadata_mismatch, name, :role, role, sandbox.role}}}}
+
+      true ->
+        {:cont, :ok}
+    end
+  end
+
+  defp matching_sandboxes(sandboxes, name) do
+    Enum.filter(sandboxes, fn sandbox -> name in sandbox_names(sandbox) end)
+  end
+
+  defp sandbox_names(%Sandbox{} = sandbox) do
+    [sandbox.id, sandbox.member, sandbox.name]
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+  end
+
+  defp member_name(member) when is_map(member),
+    do: field(member, :name) || field(member, :id)
+
+  defp member_name(_member), do: nil
+
+  defp claim_locks(session_id, sandboxes, pid, opts) do
     roots =
       sandboxes
       |> Enum.map(&Sandbox.root/1)
       |> Enum.filter(&is_binary/1)
       |> Enum.uniq()
 
-    except = if operation == :move, do: state.id, else: nil
+    case WriterLock.claim(session_id, roots, pid, except: Keyword.get(opts, :except)) do
+      :ok ->
+        :ok
 
-    case WriterLock.conflicts(roots, except: except) do
-      [] -> :ok
-      conflicts -> {:error, {:conflict, :sandbox_locked, conflicts}}
+      {:error, :not_running} ->
+        {:error, :writer_lock_unavailable}
+
+      {:error, {:conflict, conflicts}} ->
+        {:error, {:conflict, :sandbox_locked, conflicts}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -348,7 +651,7 @@ defmodule CodingAgent.Core.Session.Transition do
           {:error, reason} -> {:error, reason}
         end
 
-      value when value in [:allow, :confirm, :ignore, true] ->
+      :allow ->
         :ok
 
       other ->
@@ -423,6 +726,18 @@ defmodule CodingAgent.Core.Session.Transition do
 
   # -- Binding building --------------------------------------------------------
 
+  defp safe_build_transition(state, workspace, sandboxes, opts, operation) do
+    try do
+      build_transition(state, workspace, sandboxes, opts, operation)
+    rescue
+      error ->
+        {:error, {:invalid_target, {:target_config_error, Exception.message(error)}}}
+    catch
+      kind, reason ->
+        {:error, {:invalid_target, {:target_config_error, {kind, reason}}}}
+    end
+  end
+
   defp build_transition(%State{} = state, workspace, raw_sandboxes, opts, operation) do
     session_id =
       if operation == :fork,
@@ -431,90 +746,109 @@ defmodule CodingAgent.Core.Session.Transition do
 
     binding_id = Keyword.get(opts, :binding_id) || CodingAgent.Core.ID.new("binding")
 
-    first_binding? =
-      if operation == :move, do: state.bindings == [], else: true
+    with :ok <- validate_id_segment(session_id, :session_id),
+         :ok <- validate_id_segment(binding_id, :binding_id) do
+      first_binding? =
+        if operation == :move, do: state.bindings == [], else: true
 
-    first_sandbox = hd(raw_sandboxes)
-    base_snapshot = Config.snapshot(workspace, first_sandbox)
+      first_sandbox = hd(raw_sandboxes)
+      base_snapshot = Config.snapshot(workspace, first_sandbox)
 
-    base_prompt =
-      Prompt.base(
-        state.prompt_override,
-        workspace,
-        state.model,
-        Keyword.put(store_row(), :sandboxes, raw_sandboxes)
-      )
+      with :ok <- validate_agents(base_snapshot.agents) do
+        base_prompt =
+          Prompt.base(
+            state.prompt_override,
+            workspace,
+            state.model,
+            Keyword.put(store_row(), :sandboxes, raw_sandboxes)
+          )
 
-    active_base_policy = base_snapshot.permissions
-    agent = choose_agent(state.agent, base_snapshot.agents)
-    primary_policy = Permissions.apply_agent(active_base_policy, agent)
-    single_sandbox? = length(raw_sandboxes) == 1
+        active_base_policy = base_snapshot.permissions
+        agent = choose_agent(state.agent, base_snapshot.agents)
+        primary_policy = Permissions.apply_agent(active_base_policy, agent)
+        single_sandbox? = length(raw_sandboxes) == 1
 
-    prepared =
-      Enum.map(raw_sandboxes, fn sandbox ->
-        snapshot =
-          if sandbox.id == first_sandbox.id,
-            do: base_snapshot,
-            else: Config.snapshot(workspace, sandbox)
+        prepared =
+          Enum.map(raw_sandboxes, fn sandbox ->
+            snapshot =
+              if sandbox.id == first_sandbox.id,
+                do: base_snapshot,
+                else: Config.snapshot(workspace, sandbox)
 
-        base = snapshot.permissions
-        final = Permissions.apply_agent(base, agent)
-        read_only = Sandbox.read_only?(sandbox)
+            base = snapshot.permissions
+            final = Permissions.apply_agent(base, agent)
+            read_only = Sandbox.read_only?(sandbox)
 
-        profile = %{
-          mounts: snapshot.mounts,
-          shell_mode: if(read_only, do: :ro, else: Permissions.shell_mode(final)),
-          workspace_root: Workspace.root(workspace),
-          ownership: sandbox.ownership,
-          role: sandbox.role,
-          read_only: read_only,
-          checkpoint_depth: Config.checkpoint_depth(snapshot)
-        }
+            profile = %{
+              mounts: snapshot.mounts,
+              shell_mode: if(read_only, do: :ro, else: Permissions.shell_mode(final)),
+              workspace_root: Workspace.root(workspace),
+              ownership: sandbox.ownership,
+              role: sandbox.role,
+              read_only: read_only,
+              checkpoint_depth: Config.checkpoint_depth(snapshot)
+            }
 
-        %{
-          sandbox
-          | base_policy: base,
-            policy: final,
-            profile: profile,
-            scratch:
-              Scratch.for_binding(session_id, binding_id, sandbox.id,
-                first_binding: first_binding?,
-                single_sandbox: single_sandbox?
-              ),
-            checkpoints: []
-        }
-      end)
+            %{
+              sandbox
+              | base_policy: base,
+                policy: final,
+                profile: profile,
+                scratch:
+                  Scratch.for_binding(session_id, binding_id, sandbox.id,
+                    first_binding: first_binding?,
+                    single_sandbox: single_sandbox?
+                  ),
+                checkpoints: []
+            }
+          end)
 
-    prepared =
-      case prepared do
-        [first | rest] -> [%{first | policy: primary_policy} | rest]
-        [] -> []
+        prepared =
+          case prepared do
+            [first | rest] -> [%{first | policy: primary_policy} | rest]
+            [] -> []
+          end
+
+        binding = Binding.new(workspace, prepared, id: binding_id)
+        system_prompt = compose_system_prompt(base_prompt, agent)
+
+        config = config_fields(state, base_snapshot, agent)
+
+        {:ok,
+         %{
+           binding: binding,
+           sandboxes: prepared,
+           base_snapshot: base_snapshot,
+           base_prompt: base_prompt,
+           system_prompt: system_prompt,
+           agent: agent,
+           config: config
+         }}
       end
-
-    binding = Binding.new(workspace, prepared, id: binding_id)
-    system_prompt = compose_system_prompt(base_prompt, agent)
-
-    config = config_fields(state, base_snapshot, agent)
-
-    {:ok,
-     %{
-       binding: binding,
-       sandboxes: prepared,
-       base_snapshot: base_snapshot,
-       base_prompt: base_prompt,
-       system_prompt: system_prompt,
-       agent: agent,
-       config: config
-     }}
+    end
   end
+
+  defp validate_id_segment(value, label) do
+    if Scratch.valid_segment?(value),
+      do: :ok,
+      else: {:error, {:invalid_target, {:invalid_id, label, value}}}
+  end
+
+  defp validate_agents({:ok, _definitions}), do: :ok
+
+  defp validate_agents({:error, errors}),
+    do: {:error, {:invalid_target, {:invalid_agents, errors}}}
+
+  defp validate_agents(other), do: {:error, {:invalid_target, {:invalid_agents, other}}}
 
   defp choose_agent(nil, _agents), do: nil
 
   defp choose_agent(%Agent{} = existing, {:ok, definitions}) do
-    Enum.find(definitions, &(&1.name == existing.name)) || existing
+    case Agent.resolve_selectable(definitions, existing.name) do
+      {:ok, agent} -> agent
+      {:error, _reason} -> nil
+    end
   end
-
-  defp choose_agent(%Agent{} = existing, _agents), do: existing
 
   defp compose_system_prompt(base_prompt, nil), do: base_prompt
 
@@ -546,13 +880,57 @@ defmodule CodingAgent.Core.Session.Transition do
 
   defp delegatable_names(_), do: []
 
+  defp active_binding(%State{} = state) do
+    case State.active_binding(state) do
+      nil -> {:error, :no_binding}
+      binding -> {:ok, binding}
+    end
+  end
+
   defp store_row do
     [store: Config.store_path()]
   rescue
     _ -> []
   end
 
+  defp blank?(value) when is_binary(value), do: String.trim(value) == ""
+  defp blank?(nil), do: true
+  defp blank?(_value), do: false
+
+  defp valid_shape?(shape) when is_list(shape) and shape != [] do
+    Enum.all?(shape, &is_map/1)
+  end
+
+  defp valid_shape?(_shape), do: false
+
+  defp within_root?(root, workspace_root)
+       when is_binary(root) and is_binary(workspace_root) do
+    root = Path.expand(root)
+    workspace_root = Path.expand(workspace_root)
+
+    cond do
+      root == workspace_root ->
+        true
+
+      true ->
+        relative = Path.relative_to(root, workspace_root)
+
+        Path.type(relative) == :relative and relative != ".." and
+          not String.starts_with?(relative, "../")
+    end
+  end
+
+  defp within_root?(_root, _workspace_root), do: false
+
   defp field(map, key) when is_map(map) do
     Map.get(map, key) || Map.get(map, to_string(key))
   end
+
+  defp field(_other, _key), do: nil
+
+  defp field_present?(map, key) when is_map(map) do
+    Map.has_key?(map, key) or Map.has_key?(map, to_string(key))
+  end
+
+  defp field_present?(_other, _key), do: false
 end

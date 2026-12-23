@@ -273,6 +273,8 @@ defmodule CodingAgent.Core.Session do
       question_pause: state.question_pause,
       # the model's todo list is durable (ADR 031)
       todos: state.todos,
+      # per-user-turn agent attribution survives a resume (phase 04 step 4)
+      turn_agents: state.turn_agents,
       # lineage/session metadata survives a resume (phase 04 step 4)
       title: state.title,
       lineage_kind: state.lineage_kind,
@@ -401,9 +403,10 @@ defmodule CodingAgent.Core.Session do
   """
   @spec move(String.t(), keyword()) :: {:ok, State.t()} | {:error, term()}
   def move(id, opts \\ []) do
-    case safe_call(id, {:move, opts}, "move", @call_timeout) do
-      {:error, :not_found} -> offline_move(id, opts)
-      other -> other
+    if live_session?(id) do
+      safe_call(id, {:move, opts}, "move", @call_timeout)
+    else
+      offline_move(id, opts)
     end
   end
 
@@ -415,22 +418,38 @@ defmodule CodingAgent.Core.Session do
   """
   @spec fork(String.t(), keyword()) :: {:ok, State.t()} | {:error, term()}
   def fork(id, opts \\ []) do
-    case safe_call(id, {:fork, opts}, "fork", @call_timeout) do
-      {:error, :not_found} -> offline_fork(id, opts)
-      other -> other
+    if live_session?(id) do
+      safe_call(id, {:fork, opts}, "fork", @call_timeout)
+    else
+      offline_fork(id, opts)
+    end
+  end
+
+  defp live_session?(id) do
+    case Registry.lookup(CodingAgent.Registry, {:session, id}) do
+      [{pid, _}] -> Process.alive?(pid)
+      _ -> false
     end
   end
 
   defp offline_move(id, opts) do
     with {:ok, state} <- offline_load(id),
-         {:ok, moved, meta} <- Transition.move(state, opts),
-         :ok <- Store.save(moved) do
-      if moved.persist? do
-        note = "· moved to #{meta.workspace || meta.workspace_root} (#{meta.to_binding_id})"
-        _ = Store.append_display(moved.id, :info, note)
-      end
+         {:ok, moved, meta} <- Transition.move(state, opts) do
+      case Store.save(moved) do
+        :ok ->
+          _ = WriterLock.release(moved.id)
 
-      {:ok, moved}
+          if moved.persist? do
+            note = "· moved to #{meta.workspace || meta.workspace_root} (#{meta.to_binding_id})"
+            _ = Store.append_display(moved.id, :info, note)
+          end
+
+          {:ok, moved}
+
+        {:error, reason} ->
+          _ = WriterLock.release(moved.id)
+          {:error, reason}
+      end
     else
       {:error, :enoent} -> {:error, :not_found}
       {:error, reason} -> {:error, reason}
@@ -438,14 +457,28 @@ defmodule CodingAgent.Core.Session do
   end
 
   defp offline_fork(id, opts) do
-    with {:ok, state} <- offline_load(id),
-         {:ok, fork_state, _meta} <- Transition.fork(state, opts),
-         :ok <- ensure_new_session_id(fork_state.id),
-         {:ok, live} <- persist_fork(fork_state, id) do
-      {:ok, live}
-    else
-      {:error, :enoent} -> {:error, :not_found}
-      {:error, reason} -> {:error, reason}
+    case offline_load(id) do
+      {:ok, state} ->
+        case Transition.fork(state, opts) do
+          {:ok, fork_state, _meta} ->
+            case ensure_new_session_id(fork_state.id) do
+              :ok ->
+                persist_fork(fork_state, id)
+
+              {:error, reason} ->
+                _ = WriterLock.release(fork_state.id)
+                {:error, reason}
+            end
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      {:error, :enoent} ->
+        {:error, :not_found}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -457,9 +490,15 @@ defmodule CodingAgent.Core.Session do
   end
 
   defp ensure_new_session_id(id) do
-    case Store.load(id) do
-      {:ok, _existing} -> {:error, :exists}
-      _ -> :ok
+    cond do
+      live_session?(id) ->
+        {:error, :exists}
+
+      true ->
+        case Store.load(id) do
+          {:ok, _existing} -> {:error, :exists}
+          _ -> :ok
+        end
     end
   end
 
@@ -879,6 +918,8 @@ defmodule CodingAgent.Core.Session do
         # the model's todo list survives a resume (ADR 031), fitted to what
         # one request may carry
         todos: todos,
+        # per-user-turn agent attribution survives a resume (phase 04 step 4)
+        turn_agents: Keyword.get(opts, :turn_agents, []),
         title: Keyword.get(opts, :title),
         parent_session_id: Keyword.get(opts, :parent_session_id),
         lineage_kind: Keyword.get(opts, :lineage_kind, :root),
@@ -891,8 +932,18 @@ defmodule CodingAgent.Core.Session do
       )
 
     state = note_dropped_todos(state, dropped_todos)
-    if state.depth == 0, do: WriterLock.set_owners(state.id, State.sandbox_roots(state), self())
-    {:ok, state}
+
+    if state.depth == 0 do
+      case WriterLock.set_owners(state.id, State.sandbox_roots(state), self()) do
+        :ok ->
+          {:ok, state}
+
+        {:error, reason} ->
+          {:stop, {:writer_lock_unavailable, reason}}
+      end
+    else
+      {:ok, state}
+    end
   end
 
   # Builds the bindings/sandboxes before the model/config snapshot is resolved:
@@ -1283,7 +1334,6 @@ defmodule CodingAgent.Core.Session do
   def handle_call({:move, opts}, _from, state) do
     case Transition.move(state, opts) do
       {:ok, new_state, meta} ->
-        WriterLock.set_owners(state.id, State.sandbox_roots(new_state), self())
         persist(new_state)
 
         if new_state.persist? do
@@ -1309,11 +1359,11 @@ defmodule CodingAgent.Core.Session do
                 {:reply, {:ok, live}, state}
 
               {:error, reason} ->
-                _ = Store.delete(fork_state.id)
                 {:reply, {:error, reason}, state}
             end
 
           {:error, reason} ->
+            _ = WriterLock.release(fork_state.id)
             {:reply, {:error, reason}, state}
         end
 
@@ -4254,27 +4304,77 @@ defmodule CodingAgent.Core.Session do
   # must never be serialized (Store.restore clears them too, belt and
   # braces for snapshots written by an older build).
   defp persist_fork(fork_state, source_id) do
-    with :ok <- Store.save(fork_state),
-         {:ok, _pid} <-
-           resume(fork_state,
-             test_mode: fork_state.test_mode,
-             interactive: fork_state.interactive
-           ) do
-      live =
-        case state(fork_state.id) do
-          {:ok, live} -> live
-          _ -> fork_state
-        end
+    {result, started_pid} =
+      try do
+        case Store.save(fork_state) do
+          :ok ->
+            case resume(fork_state,
+                   test_mode: fork_state.test_mode,
+                   interactive: fork_state.interactive
+                 ) do
+              {:ok, pid} ->
+                case live_fork_state(fork_state) do
+                  {:ok, live} ->
+                    case {Store.save(live), Store.copy_display(source_id, fork_state.id)} do
+                      {:ok, :ok} ->
+                        {{:ok, live}, pid}
 
-      _ = Store.save(live)
-      _ = Store.copy_display(source_id, fork_state.id)
-      {:ok, live}
-    else
-      {:error, reason} -> {:error, reason}
-      other -> {:error, other}
+                      {{:error, reason}, _} ->
+                        {{:error, reason}, pid}
+
+                      {_, {:error, reason}} ->
+                        {{:error, reason}, pid}
+                    end
+
+                  {:error, reason} ->
+                    {{:error, reason}, pid}
+                end
+
+              {:error, reason} ->
+                {{:error, reason}, nil}
+            end
+
+          {:error, reason} ->
+            {{:error, reason}, nil}
+        end
+      rescue
+        error -> {{:error, {:fork_failed, Exception.message(error)}}, nil}
+      catch
+        kind, reason -> {{:error, {:fork_failed, {kind, reason}}}, nil}
+      end
+
+    case result do
+      {:ok, live} ->
+        {:ok, live}
+
+      {:error, reason} ->
+        cleanup_fork(fork_state, started_pid)
+        {:error, reason}
     end
-  rescue
-    error -> {:error, {:fork_failed, Exception.message(error)}}
+  end
+
+  defp live_fork_state(fork_state) do
+    case state(fork_state.id) do
+      {:ok, live} -> {:ok, live}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # A fork that failed after reserving the target roots / saving / starting
+  # must leave no half-created session behind, in either the live or the
+  # offline path. Only the process this fork started is stopped; a failed
+  # start (including an id collision) leaves any pre-existing owner alone.
+  defp cleanup_fork(fork_state, started_pid) do
+    if is_pid(started_pid), do: stop_pid(started_pid)
+    _ = Store.delete(fork_state.id)
+    _ = WriterLock.release(fork_state.id)
+    :ok
+  end
+
+  defp stop_pid(pid) when is_pid(pid) do
+    GenServer.stop(pid, :normal, 5_000)
+  catch
+    :exit, _ -> :ok
   end
 
   defp persist(%{persist?: false} = state), do: state

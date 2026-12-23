@@ -14,7 +14,10 @@ defmodule CodingAgent.Core.Session.Scratch do
       (including a legacy sandbox id ``"local"``);
     * multi-sandbox: ``<tmp>/coding-agent/<session-id>/<sandbox-id>/`` for
       EVERY sandbox, including one named ``"local"``, so a member scratch
-      directory is never the parent of its siblings.
+      directory is never the parent of its siblings;
+    * later bindings (after Move): a sibling namespace
+      ``<tmp>/coding-agent/bindings/<session-id>/<binding-id>/<sandbox-id>/``
+      so old and new bindings never nest inside each other.
 
   Segment values are validated: empty/relative/separator-bearing ids are
   rejected instead of being joined into a path. Elixir's
@@ -68,9 +71,10 @@ defmodule CodingAgent.Core.Session.Scratch do
   The scratch directory for one session + binding + sandbox.
 
   The first binding keeps the historical single-sandbox/per-sandbox layout
-  (compatibility); every later binding (a Move) gets its own binding segment
-  so a moved session does not inherit the old scratch tree. Bindings are
-  per-session history: `<base>/<session-id>/<binding-id>/<sandbox-id>`.
+  (compatibility); every later binding (a Move) gets a sibling namespace
+  under `<base>/bindings/<session-id>/<binding-id>/<sandbox-id>` so it is
+  never nested inside the legacy `<base>/<session-id>` scratch tree (a
+  single-sandbox first binding uses exactly that directory).
   """
   @spec for_binding(
           String.t(),
@@ -97,10 +101,33 @@ defmodule CodingAgent.Core.Session.Scratch do
       when is_binary(id) and is_binary(binding_id) and is_binary(sandbox_id) do
     Path.join([
       base_dir(),
+      "bindings",
       validate_segment!(id, "session id"),
       validate_segment!(binding_id, "binding id"),
       validate_segment!(sandbox_id, "sandbox id")
     ])
+  end
+
+  @doc "The parent directory of all binding-scoped scratch for one session."
+  @spec bindings_root(String.t()) :: String.t()
+  def bindings_root(id) when is_binary(id) do
+    Path.join([base_dir(), "bindings", validate_segment!(id, "session id")])
+  end
+
+  @doc "Removes a session's legacy and binding-scoped scratch trees (best effort)."
+  @spec remove_session(String.t()) :: :ok
+  def remove_session(id) when is_binary(id) do
+    remove(path(id))
+    remove(bindings_root(id))
+    :ok
+  end
+
+  @doc "Moves both the legacy and binding-scoped scratch trees on rename."
+  @spec move_session(String.t(), String.t()) :: :ok
+  def move_session(old_id, new_id) when is_binary(old_id) and is_binary(new_id) do
+    move(path(old_id), path(new_id))
+    move(bindings_root(old_id), bindings_root(new_id))
+    :ok
   end
 
   @doc """
@@ -158,9 +185,18 @@ defmodule CodingAgent.Core.Session.Scratch do
     end
   end
 
+  @doc "Whether a value is a safe single path segment (id validation helper)."
+  @spec valid_segment?(term()) :: boolean()
+  def valid_segment?(value) when is_binary(value) do
+    value not in ["", ".", ".."] and
+      not String.contains?(value, ["/", "\\", <<0>>])
+  end
+
+  def valid_segment?(_value), do: false
+
   defp validate_segment!(value, label) do
     cond do
-      value in ["", ".", ".."] ->
+      not is_binary(value) or value in ["", ".", ".."] ->
         raise ArgumentError,
               "#{label} must be a non-empty, non-relative path segment: #{inspect(value)}"
 

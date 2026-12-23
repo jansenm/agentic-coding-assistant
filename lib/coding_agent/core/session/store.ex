@@ -859,7 +859,7 @@ defmodule CodingAgent.Core.Session.Store do
       :ok
     end)
 
-    Scratch.remove(Scratch.path(id))
+    Scratch.remove_session(id)
     drop_checkpoints(checkpoints)
     :ok
   end
@@ -1008,7 +1008,7 @@ defmodule CodingAgent.Core.Session.Store do
              :ok <-
                exec(db, "UPDATE display SET session_id = ? WHERE session_id = ?", [new_id, id]),
              :ok <- exec(db, "DELETE FROM sessions WHERE id = ?", [id]) do
-          Scratch.move(Scratch.path(id), Scratch.path(new_id))
+          Scratch.move_session(id, new_id)
           {:ok, new_id}
         end
 

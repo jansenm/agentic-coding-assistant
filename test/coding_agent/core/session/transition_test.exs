@@ -7,7 +7,7 @@ defmodule CodingAgent.Core.Session.TransitionTest do
 
   alias CodingAgent.Core.{Permissions, Workspace}
   alias CodingAgent.Core.Session
-  alias CodingAgent.Core.Session.{State, Store, Timing, Usage}
+  alias CodingAgent.Core.Session.{Scratch, State, Store, Timing, Transition, Usage}
   alias CodingAgent.Core.Workspace.{Sandbox, WriterLock}
 
   defp root!(name), do: CodingAgent.TestScope.root!(name)
@@ -75,6 +75,55 @@ defmodule CodingAgent.Core.Session.TransitionTest do
       alpha_root: alpha_root,
       beta_root: beta_root
     }
+  end
+
+  defp manifest_data(fx, opts \\ []) do
+    %{
+      "workspace" => Keyword.get(opts, :workspace_name, fx.workspace.name),
+      "project" => "demo",
+      "topic" => "topic",
+      "path" => fx.ws_root,
+      "labels" => [],
+      "members" => [
+        %{
+          "name" => "alpha",
+          "repo" => "alpha",
+          "ownership" => "owned",
+          "role" => nil,
+          "path" => fx.alpha_root
+        },
+        %{
+          "name" => "beta",
+          "repo" => "beta",
+          "ownership" => "owned",
+          "role" => nil,
+          "path" => fx.beta_root
+        }
+      ],
+      "shape" => fx.workspace.shape
+    }
+  end
+
+  defp assert_writer(root, id) do
+    assert {:ok, writers} = WriterLock.writers(root)
+    assert id in writers
+  end
+
+  defp refute_writer(root, id) do
+    assert {:ok, writers} = WriterLock.writers(root)
+    refute id in writers
+  end
+
+  defp wait_until(fun, attempts \\ 100)
+  defp wait_until(_fun, 0), do: false
+
+  defp wait_until(fun, attempts) do
+    if fun.() do
+      true
+    else
+      Process.sleep(10)
+      wait_until(fun, attempts - 1)
+    end
   end
 
   defp git!(dir, args) do
@@ -153,7 +202,7 @@ defmodule CodingAgent.Core.Session.TransitionTest do
     {:ok, _} = Session.run(id, "hello")
     :ok = Session.subscribe(id)
     {:ok, before} = Session.state(id)
-    assert id in WriterLock.writers(source.alpha_root)
+    assert_writer(source.alpha_root, id)
 
     assert [old_binding] = before.bindings
     assert [%{checkpoints: [_]}] = old_binding.sandboxes |> Enum.filter(&(&1.id == "alpha"))
@@ -211,8 +260,8 @@ defmodule CodingAgent.Core.Session.TransitionTest do
     assert length(stored.bindings) == 2
     assert Enum.any?(Store.list_in(target.workspace), &(&1.id == id))
     refute Enum.any?(Store.list_in(source.workspace), &(&1.id == id))
-    refute id in WriterLock.writers(source.alpha_root)
-    assert id in WriterLock.writers(target.alpha_root)
+    refute_writer(source.alpha_root, id)
+    assert_writer(target.alpha_root, id)
   end
 
   test "move/fork conflicts: shape mismatch, different project, dirty, target missing, locked" do
@@ -240,6 +289,87 @@ defmodule CodingAgent.Core.Session.TransitionTest do
              Session.fork(id,
                workspace: other_project.workspace,
                sandboxes: other_project.sandboxes
+             )
+
+    assert {:error, {:invalid_option, :on_dirty, :confirm}} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :confirm
+             )
+
+    assert {:error, {:invalid_option, :on_dirty, true}} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: true
+             )
+
+    assert {:error, {:invalid_target, {:sandbox_outside_workspace, _, _}}} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: source.sandboxes,
+               on_dirty: :allow
+             )
+
+    wrong_alpha =
+      Sandbox.from_root(target.alpha_root,
+        id: "alpha",
+        repo: "alpha",
+        member: "alpha",
+        name: "alpha",
+        ownership: "borrowed"
+      )
+
+    assert {:error, {:invalid_target, {:sandbox_metadata_mismatch, "alpha", :ownership, _, _}}} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: [wrong_alpha | tl(target.sandboxes)],
+               on_dirty: :allow
+             )
+
+    wrong_role =
+      Sandbox.from_root(target.alpha_root,
+        id: "alpha",
+        repo: "alpha",
+        member: "alpha",
+        name: "alpha",
+        ownership: "owned",
+        role: "research"
+      )
+
+    assert {:error, {:invalid_target, {:sandbox_metadata_mismatch, "alpha", :role, _, _}}} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: [wrong_role | tl(target.sandboxes)],
+               on_dirty: :allow
+             )
+
+    nil_root = Sandbox.from_map(%{id: "alpha", name: "alpha"})
+
+    assert {:error, {:invalid_target, {:missing_sandbox_root, "alpha"}}} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: [nil_root],
+               on_dirty: :allow
+             )
+
+    unknown_project = workspace_fixture("unknown-project-target", project: nil)
+
+    assert {:error, {:conflict, :unknown_project, %{source: "demo", target: nil}}} =
+             Session.move(id,
+               workspace: unknown_project.workspace,
+               sandboxes: unknown_project.sandboxes,
+               on_dirty: :allow
+             )
+
+    unknown_shape = workspace_fixture("unknown-shape-target", shape: [])
+
+    assert {:error, {:conflict, :unknown_workspace_shape, %{source: _, target: []}}} =
+             Session.move(id,
+               workspace: unknown_shape.workspace,
+               sandboxes: unknown_shape.sandboxes,
+               on_dirty: :allow
              )
 
     File.write!(Path.join(source.alpha_root, "file.txt"), "dirty\n")
@@ -381,8 +511,272 @@ defmodule CodingAgent.Core.Session.TransitionTest do
     assert stored_fork.parent_session_id == id
     assert stored_fork.lineage_kind == :fork
     assert Enum.any?(Store.list_in(target.workspace), &(&1.id == forked.id))
-    assert id in WriterLock.writers(source.alpha_root)
-    assert forked.id in WriterLock.writers(target.alpha_root)
+    assert_writer(source.alpha_root, id)
+    assert_writer(target.alpha_root, forked.id)
+  end
+
+  test "turn_agents survives fork, move, resume and offline lifecycle" do
+    source = workspace_fixture("offline-source", workspace_name: "source@topic")
+    target = workspace_fixture("offline-target", workspace_name: "target@topic")
+    target2 = workspace_fixture("offline-target2", workspace_name: "target2@topic")
+    init_git!(source.alpha_root)
+    init_git!(source.beta_root)
+
+    id = "offline-source-#{System.unique_integer([:positive])}"
+
+    turn_runner = fn state ->
+      state = Session.debug_complete_turn(state, "done", [{:assistant, "done"}])
+      {state, {:ok, state}}
+    end
+
+    start_session(id, source.workspace, source.sandboxes,
+      test_mode: false,
+      turn_runner: turn_runner
+    )
+
+    {:ok, _} = Session.run(id, "hello")
+    {:ok, source_live} = Session.state(id)
+    assert source_live.turn_agents == ["build"]
+
+    :ok = Session.stop(id)
+
+    assert {:ok, moved} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    assert moved.turn_agents == ["build"]
+    assert State.workspace(moved).name == "target@topic"
+    assert length(moved.bindings) == 2
+    refute_writer(target.alpha_root, id)
+
+    # Resume after Move, then move again: turn attribution and binding
+    # history survive, and each later binding gets non-nested scratch.
+    {:ok, _pid} = Session.resume(moved, test_mode: true)
+    on_exit(fn -> Session.stop(id) end)
+    {:ok, resumed} = Session.state(id)
+    assert resumed.turn_agents == ["build"]
+    assert State.workspace(resumed).name == "target@topic"
+
+    assert {:ok, moved_again} =
+             Session.move(id,
+               workspace: target2.workspace,
+               sandboxes: target2.sandboxes,
+               on_dirty: :allow
+             )
+
+    assert moved_again.turn_agents == ["build"]
+    assert length(moved_again.bindings) == 3
+    assert Enum.map(moved_again.bindings, & &1.reason) == ["moved", "moved", nil]
+
+    scratch = State.sandbox(moved_again, "alpha").scratch
+
+    assert String.starts_with?(
+             scratch,
+             Path.join([Scratch.base_dir(), "bindings", id])
+           )
+
+    refute String.starts_with?(scratch, Scratch.path(id) <> "/")
+
+    :ok = Session.stop(id)
+
+    # Offline fork: creates and starts a new persisted session with lineage
+    # and a copied display, while the source state remains untouched.
+    {:ok, source_offline} = Store.load(id)
+
+    assert {:ok, forked} =
+             Session.fork(id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    on_exit(fn -> Session.stop(forked.id) end)
+    assert forked.turn_agents == ["build"]
+    assert forked.parent_session_id == id
+    assert forked.lineage_kind == :fork
+    assert Store.display(forked.id) == Store.display(id)
+    assert_writer(target.alpha_root, forked.id)
+    {:ok, source_after_offline_fork} = Store.load(id)
+    assert source_after_offline_fork.id == source_offline.id
+    assert source_after_offline_fork.bindings == source_offline.bindings
+
+    # Offline fork against an existing persisted id refuses and releases the
+    # target reservation; the existing row is not touched.
+    :ok = Session.stop(forked.id)
+
+    assert {:error, :exists} =
+             Session.fork(id,
+               id: forked.id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    refute_writer(target.alpha_root, forked.id)
+    assert {:ok, _existing} = Store.load(forked.id)
+  end
+
+  test "target resolution accepts explicit manifests and rejects nil/empty/invalid ones" do
+    source = workspace_fixture("manifest-source", workspace_name: "source-m@topic")
+    target = workspace_fixture("manifest-target", workspace_name: "target-m@topic")
+    id = "manifest-transition-#{System.unique_integer([:positive])}"
+
+    start_session(id, source.workspace, source.sandboxes)
+
+    assert {:ok, moved} =
+             Session.move(id,
+               manifest: manifest_data(target),
+               on_dirty: :allow
+             )
+
+    assert moved.id == id
+    assert State.workspace(moved).name == "target-m@topic"
+    assert State.workspace_root(moved) == Path.expand(target.ws_root)
+    assert_writer(target.alpha_root, id)
+
+    manifest_path = Path.join(source.ws_root, "source-manifest.json")
+    File.write!(manifest_path, Jason.encode!(manifest_data(source)))
+
+    assert {:ok, forked} =
+             Session.fork(id,
+               manifest_path: manifest_path,
+               on_dirty: :allow
+             )
+
+    on_exit(fn -> Session.stop(forked.id) end)
+    assert State.workspace(forked).name == "source-m@topic"
+    assert State.workspace_root(forked) == Path.expand(source.ws_root)
+    assert_writer(source.alpha_root, forked.id)
+
+    assert {:error, {:invalid_target, :missing_manifest}} =
+             Session.move(id, manifest: nil, on_dirty: :allow)
+
+    assert {:error, {:invalid_target, :missing_manifest}} =
+             Session.move(id, manifest_path: nil, on_dirty: :allow)
+
+    assert {:error, {:invalid_target, _reason}} =
+             Session.move(id, manifest: %{}, on_dirty: :allow)
+
+    missing_path = Path.join(root!("manifest-missing"), "nope.json")
+
+    assert {:error, {:invalid_target, %{code: :manifest_unreadable}}} =
+             Session.move(id, manifest_path: missing_path, on_dirty: :allow)
+
+    # The live session survived every rejected transition.
+    assert {:ok, current} = Session.state(id)
+    assert State.workspace(current).name == "target-m@topic"
+    assert_writer(target.alpha_root, id)
+  end
+
+  test "invalid target config/agents are rejected without killing the live session" do
+    source = workspace_fixture("bad-target-source")
+    target = workspace_fixture("bad-target-target")
+    id = "bad-target-#{System.unique_integer([:positive])}"
+    start_session(id, source.workspace, source.sandboxes)
+    {:ok, before} = Session.state(id)
+
+    File.write!(Path.join(target.ws_root, ".coding-agent/config.toml"), "[broken\n")
+
+    assert {:error, {:invalid_target, {:target_config_error, message}}} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    assert message =~ "invalid TOML"
+
+    assert {:ok, still_alive} = Session.state(id)
+    assert still_alive.id == before.id
+    assert still_alive.bindings == before.bindings
+    assert_writer(source.alpha_root, id)
+    refute_writer(target.alpha_root, id)
+
+    # A broken agent definition fails closed too.
+    File.write!(
+      Path.join(target.ws_root, ".coding-agent/config.toml"),
+      "context_window = 500000\n"
+    )
+
+    File.mkdir_p!(Path.join(target.ws_root, ".coding-agent/agents"))
+
+    File.write!(
+      Path.join(target.ws_root, ".coding-agent/agents/bad.md"),
+      "---\nname: bad\ndescription: bad\nmode: bogus\n---\nbody\n"
+    )
+
+    assert {:error, {:invalid_target, {:invalid_agents, errors}}} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    assert Enum.any?(errors, &String.contains?(&1, "mode"))
+
+    # A target definition that is no longer selectable falls back to no
+    # agent, consistent with resume, instead of carrying the old struct.
+    File.rm!(Path.join(target.ws_root, ".coding-agent/agents/bad.md"))
+
+    File.write!(
+      Path.join(target.ws_root, ".coding-agent/agents/build.md"),
+      "---\nname: build\ndescription: replaced\nmode: subagent\n---\nbody\n"
+    )
+
+    assert {:ok, moved} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    assert moved.agent == nil
+  end
+
+  test "move resets workspace-dependent warning/backoff flags and uses non-nested scratch" do
+    source = workspace_fixture("flags-source")
+    target = workspace_fixture("flags-target")
+    id = "flags-session-#{System.unique_integer([:positive])}"
+    start_session(id, source.workspace, source.sandboxes)
+    {:ok, state} = Session.state(id)
+    :ok = Session.stop(id)
+
+    dirty_state = %{
+      state
+      | compaction_warned: true,
+        compaction_pin_dropped: :too_small,
+        checkpoint_warned: true,
+        compaction_backoff: 3,
+        last_error: "old-workspace-error"
+    }
+
+    assert {:ok, moved, _meta} =
+             Transition.move(dirty_state,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    on_exit(fn -> WriterLock.release(id) end)
+
+    assert moved.compaction_warned == false
+    assert moved.compaction_pin_dropped == nil
+    assert moved.checkpoint_warned == false
+    assert moved.compaction_backoff == 0
+    assert moved.window_warned == false
+    assert moved.last_error == nil
+
+    scratch = State.sandbox(moved, "alpha").scratch
+
+    assert String.starts_with?(
+             scratch,
+             Path.join([Scratch.base_dir(), "bindings", id])
+           )
+
+    refute String.starts_with?(scratch, Scratch.path(id) <> "/")
   end
 
   test "move and fork refuse while a turn is in flight" do
@@ -425,17 +819,135 @@ defmodule CodingAgent.Core.Session.TransitionTest do
     root = root!("writer-lock")
     on_exit(fn -> WriterLock.release("lock-test") end)
 
-    WriterLock.set_owners("lock-test", [root])
-    assert WriterLock.writers(root) == ["lock-test"]
+    :ok = WriterLock.set_owners("lock-test", [root])
+    assert {:ok, ["lock-test"]} = WriterLock.writers(root)
 
-    assert WriterLock.conflicts([root], except: nil) == [
-             %{root: Path.expand(root), writers: ["lock-test"]}
-           ]
+    assert {:ok, [%{root: expanded, writers: ["lock-test"]}]} =
+             WriterLock.conflicts([root], except: nil)
 
-    assert WriterLock.conflicts([root], except: "lock-test") == []
+    assert expanded == Path.expand(root)
 
-    WriterLock.release("lock-test")
-    assert WriterLock.writers(root) == []
+    assert {:ok, []} = WriterLock.conflicts([root], except: "lock-test")
+
+    :ok = WriterLock.release("lock-test")
+    assert {:ok, []} = WriterLock.writers(root)
+  end
+
+  test "writer lock claim is atomic and replacing a pid replaces its monitor" do
+    root = root!("writer-lock-claim-#{System.unique_integer([:positive])}")
+
+    on_exit(fn ->
+      WriterLock.release("claim-a")
+      WriterLock.release("claim-b")
+    end)
+
+    parent = self()
+
+    spawn_claimer = fn id ->
+      Task.async(fn ->
+        receive do
+          :go -> :ok
+        end
+
+        result = WriterLock.claim(id, [root], self())
+        send(parent, {:claim_result, self(), result})
+
+        receive do
+          :release -> result
+        end
+      end)
+    end
+
+    a = spawn_claimer.("claim-a")
+    b = spawn_claimer.("claim-b")
+
+    send(a.pid, :go)
+    send(b.pid, :go)
+
+    assert_receive {:claim_result, a_pid, a_result}, 2_000
+    assert_receive {:claim_result, b_pid, b_result}, 2_000
+    results = [a_result, b_result]
+    assert Enum.count(results, &(&1 == :ok)) == 1
+
+    assert Enum.any?(results, fn
+             {:error, {:conflict, [%{root: ^root, writers: [_]}]}} -> true
+             _ -> false
+           end)
+
+    send(a_pid, :release)
+    send(b_pid, :release)
+    Task.await(a, 2_000)
+    Task.await(b, 2_000)
+
+    # A reservation promoted to a new process replaces the old monitor.
+    p1 = spawn(fn -> receive do: (:stop -> :ok) end)
+    p2 = spawn(fn -> receive do: (:stop -> :ok) end)
+
+    on_exit(fn ->
+      send(p1, :stop)
+      send(p2, :stop)
+    end)
+
+    root2 = root!("writer-lock-pid")
+    on_exit(fn -> WriterLock.release("pid-owner") end)
+
+    :ok = WriterLock.set_owners("pid-owner", [root2], p1)
+    :ok = WriterLock.set_owners("pid-owner", [root2], p2)
+
+    Process.exit(p1, :kill)
+    Process.sleep(50)
+    assert {:ok, ["pid-owner"]} = WriterLock.writers(root2)
+  end
+
+  test "writer lock recovers registrations after restart and fails closed when stopped" do
+    root = root!("writer-lock-recovery-#{System.unique_integer([:positive])}")
+    on_exit(fn -> WriterLock.release("recover-test") end)
+    :ok = WriterLock.set_owners("recover-test", [root], self())
+
+    old_pid = Process.whereis(WriterLock)
+    ref = Process.monitor(old_pid)
+    Process.exit(old_pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^old_pid, _reason}, 2_000
+    assert wait_until(fn -> Process.whereis(WriterLock) not in [nil, old_pid] end)
+    assert wait_until(fn -> WriterLock.writers(root) == {:ok, ["recover-test"]} end)
+
+    :ok = Supervisor.terminate_child(CodingAgent.Supervisor, WriterLock)
+
+    try do
+      assert {:error, :not_running} = WriterLock.writers(root)
+      assert {:error, :not_running} = WriterLock.conflicts([root])
+      assert {:error, :not_running} = WriterLock.claim("nobody", [root], self())
+      assert {:error, :not_running} = WriterLock.set_owners("nobody", [root], self())
+    after
+      {:ok, _pid} = Supervisor.restart_child(CodingAgent.Supervisor, WriterLock)
+    end
+
+    assert wait_until(fn -> WriterLock.writers(root) == {:ok, ["recover-test"]} end)
+  end
+
+  test "move refuses fail-closed when the writer lock registry is unavailable" do
+    source = workspace_fixture("lock-down-source")
+    target = workspace_fixture("lock-down-target")
+    id = "lock-down-#{System.unique_integer([:positive])}"
+    start_session(id, source.workspace, source.sandboxes)
+
+    :ok = Supervisor.terminate_child(CodingAgent.Supervisor, WriterLock)
+
+    try do
+      assert {:error, :writer_lock_unavailable} =
+               Session.move(id,
+                 workspace: target.workspace,
+                 sandboxes: target.sandboxes,
+                 on_dirty: :allow
+               )
+    after
+      {:ok, _pid} = Supervisor.restart_child(CodingAgent.Supervisor, WriterLock)
+    end
+
+    assert {:ok, current} = Session.state(id)
+    assert length(current.bindings) == 1
+    assert_writer(source.alpha_root, id)
+    refute_writer(target.alpha_root, id)
   end
 
   defp message_text(%ReqLLM.Message{content: content}) when is_binary(content), do: content
