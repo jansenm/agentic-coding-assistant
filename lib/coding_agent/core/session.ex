@@ -512,6 +512,22 @@ defmodule CodingAgent.Core.Session do
   @spec debug_execute_tools(State.t(), [term()]) :: {State.t(), [map()]}
   def debug_execute_tools(%State{} = state, calls), do: execute_tools(state, calls)
 
+  # Test-only view of the runtime config knobs resolved through the
+  # workspace+sandbox snapshot, so tests can prove the workspace layer
+  # reaches provider retries, concurrency and checkpoint depth.
+  @doc false
+  @spec debug_runtime_config(State.t()) :: map()
+  def debug_runtime_config(%State{} = state) do
+    snapshot = runtime_snapshot(state)
+
+    %{
+      provider_retries: Config.provider_retries(snapshot),
+      provider_retry_delay_ms: Config.provider_retry_delay_ms(snapshot),
+      subagent_concurrency: Config.subagent_concurrency(snapshot),
+      checkpoint_depth: Config.checkpoint_depth(snapshot)
+    }
+  end
+
   # -- Server -----------------------------------------------------------------
 
   @impl true
@@ -814,13 +830,16 @@ defmodule CodingAgent.Core.Session do
         [] -> Config.snapshot(workspace || root)
       end
 
+    single_sandbox? = length(sandboxes) == 1
+
     sandboxes =
       Enum.map(sandboxes, fn sandbox ->
         profile = if is_map(sandbox.profile), do: sandbox.profile, else: %{}
 
         %{
           sandbox
-          | scratch: CodingAgent.Core.Session.Scratch.path(id, sandbox.id),
+          | scratch:
+              CodingAgent.Core.Session.Scratch.path(id, sandbox.id, legacy: single_sandbox?),
             profile: Map.put_new(profile, :workspace_root, Workspace.root(workspace))
         }
       end)
@@ -864,6 +883,8 @@ defmodule CodingAgent.Core.Session do
         {bindings, nil}
 
       binding ->
+        single_sandbox? = length(binding.sandboxes) == 1
+
         updated =
           Enum.map(binding.sandboxes, fn sandbox ->
             snapshot = Config.snapshot(workspace, sandbox)
@@ -891,7 +912,7 @@ defmodule CodingAgent.Core.Session do
             }
 
             sandbox_checkpoints =
-              if checkpoints != nil and length(binding.sandboxes) == 1 do
+              if checkpoints != nil and single_sandbox? do
                 checkpoints
               else
                 sandbox.checkpoints
@@ -902,7 +923,10 @@ defmodule CodingAgent.Core.Session do
               | base_policy: base,
                 policy: final,
                 profile: profile,
-                scratch: CodingAgent.Core.Session.Scratch.path(session_id, sandbox.id),
+                scratch:
+                  CodingAgent.Core.Session.Scratch.path(session_id, sandbox.id,
+                    legacy: single_sandbox?
+                  ),
                 checkpoints: sandbox_checkpoints
             }
           end)
@@ -1944,7 +1968,7 @@ defmodule CodingAgent.Core.Session do
   end
 
   defp legacy_take_checkpoint(state) do
-    depth = Config.checkpoint_depth(Config.snapshot(State.workspace(state), State.sandbox(state)))
+    depth = Config.checkpoint_depth(runtime_snapshot(state))
 
     cond do
       depth == 0 or state.test_mode or state.depth > 0 ->
@@ -1973,8 +1997,11 @@ defmodule CodingAgent.Core.Session do
   defp take_sandbox_checkpoint(state, sandbox) do
     depth =
       case sandbox.profile do
-        %{checkpoint_depth: n} when is_integer(n) -> n
-        _ -> Config.checkpoint_depth(sandbox)
+        %{checkpoint_depth: n} when is_integer(n) ->
+          n
+
+        _ ->
+          Config.checkpoint_depth(Config.snapshot(State.workspace(state), sandbox))
       end
 
     cond do
@@ -2030,7 +2057,7 @@ defmodule CodingAgent.Core.Session do
   defp maybe_checkpoint_call(state, call) do
     {_id, name, args} = ToolCall.normalize(call)
 
-    if mutating_tool?(name) do
+    if mutating_tool?(name, args) do
       case Tools.resolve_repo(tool_scope(state), args) do
         {:ok, sandbox, _scope} ->
           # Re-fetch the current sandbox (an earlier call may have changed it).
@@ -2045,85 +2072,98 @@ defmodule CodingAgent.Core.Session do
     end
   end
 
-  defp mutating_tool?(name) do
-    name in ~w(write_file edit delete_file move_file move_region shell git)
-  end
+  # Git read-only subcommands (`status`, `log`, `diff`, ...) do not mutate
+  # and therefore do not need a lazy checkpoint; unknown git arguments are
+  # treated conservatively as writes. Shell stays conservative (we do not
+  # parse command lines), as documented in ADR 051.
+  defp mutating_tool?("git", args), do: CodingAgent.Core.Tools.Git.write_operation?(args)
+
+  defp mutating_tool?(name, _args),
+    do: name in ~w(write_file edit delete_file move_file move_region shell)
 
   # Multi-sandbox undo: one sandbox via `repo:`, or every sandbox with a
   # checkpoint (the sandboxes changed in this turn). Partial success is
   # reported per sandbox; there is no cross-repo atomicity pretence.
   defp undo_sandboxes(state, opts) do
-    sandboxes = State.sandboxes(state)
+    case undo_targets(state, Keyword.get(opts, :repo)) do
+      {:error, reason} ->
+        {{:error, reason}, state}
 
-    targets =
-      case Keyword.get(opts, :repo) do
-        nil ->
-          Enum.filter(sandboxes, &(&1.checkpoints != []))
+      {:ok, []} ->
+        {{:error, :nothing_to_undo}, state}
 
-        repo ->
-          case Enum.find(sandboxes, &MemberSandbox.matches_repo?(&1, repo)) do
-            nil -> []
-            sandbox -> [sandbox]
-          end
-      end
+      {:ok, targets} ->
+        results =
+          Enum.map(targets, fn sandbox ->
+            [cp | rest] = Enum.reverse(sandbox.checkpoints)
+            scope = tool_scope(state, sandbox)
 
-    if targets == [] do
-      {{:error, :nothing_to_undo}, state}
-    else
-      results =
-        Enum.map(targets, fn sandbox ->
-          [cp | rest] = Enum.reverse(sandbox.checkpoints)
-          scope = tool_scope(state, sandbox)
+            case Checkpoint.restore(scope, cp) do
+              :ok ->
+                {:ok, sandbox, %{sandbox | checkpoints: Enum.reverse(rest)}}
 
-          case Checkpoint.restore(scope, cp) do
-            :ok ->
-              {:ok, sandbox, %{sandbox | checkpoints: Enum.reverse(rest)}}
+              {:error, reason} ->
+                {:error, sandbox, reason}
 
-            {:error, reason} ->
-              {:error, sandbox, reason}
+              other ->
+                {:error, sandbox, other}
+            end
+          end)
 
-            other ->
-              {:error, sandbox, other}
-          end
+        {state, restored, failed} =
+          Enum.reduce(results, {state, [], []}, fn
+            {:ok, sandbox, updated}, {state, restored, failed} ->
+              state = State.put_sandbox(state, updated)
+              {state, [MemberSandbox.label(sandbox) | restored], failed}
+
+            {:error, sandbox, reason}, {state, restored, failed} ->
+              {state, restored, [{MemberSandbox.label(sandbox), reason} | failed]}
+          end)
+
+        Enum.each(Enum.reverse(restored), fn label ->
+          broadcast(state, {:info, "· undid the last checkpoint for #{label} (files restored)"})
         end)
 
-      {state, restored, failed} =
-        Enum.reduce(results, {state, [], []}, fn
-          {:ok, sandbox, updated}, {state, restored, failed} ->
-            state = State.put_sandbox(state, updated)
-            {state, [MemberSandbox.label(sandbox) | restored], failed}
-
-          {:error, sandbox, reason}, {state, restored, failed} ->
-            {state, restored, [{MemberSandbox.label(sandbox), reason} | failed]}
+        Enum.each(Enum.reverse(failed), fn {label, reason} ->
+          broadcast(
+            state,
+            {:info, "· undo failed for #{label}: #{checkpoint_reason(reason)}"}
+          )
         end)
 
-      Enum.each(Enum.reverse(restored), fn label ->
-        broadcast(state, {:info, "· undid the last checkpoint for #{label} (files restored)"})
-      end)
+        cond do
+          failed != [] and restored == [] ->
+            {elem(hd(Enum.reverse(failed)), 1), state}
 
-      Enum.each(Enum.reverse(failed), fn {label, reason} ->
-        broadcast(
-          state,
-          {:info, "· undo failed for #{label}: #{checkpoint_reason(reason)}"}
-        )
-      end)
+          failed != [] ->
+            {{:undo_partial, %{restored: Enum.reverse(restored), failed: Enum.reverse(failed)}},
+             state}
 
-      cond do
-        failed != [] and restored == [] ->
-          {elem(hd(Enum.reverse(failed)), 1), state}
+          true ->
+            remaining =
+              state
+              |> State.sandboxes()
+              |> Enum.reduce(0, fn sandbox, acc -> acc + length(sandbox.checkpoints) end)
 
-        failed != [] ->
-          {{:undo_partial, %{restored: Enum.reverse(restored), failed: Enum.reverse(failed)}},
-           state}
+            {{:ok_count, remaining}, state}
+        end
+    end
+  end
 
-        true ->
-          remaining =
-            state
-            |> State.sandboxes()
-            |> Enum.reduce(0, fn sandbox, acc -> acc + length(sandbox.checkpoints) end)
+  defp undo_targets(state, nil) do
+    {:ok, Enum.filter(State.sandboxes(state), &(&1.checkpoints != []))}
+  end
 
-          {{:ok_count, remaining}, state}
-      end
+  defp undo_targets(state, repo) do
+    case State.sandbox_by_repo(state, repo) do
+      nil ->
+        {:error, {:unknown_sandbox, repo}}
+
+      %MemberSandbox{checkpoints: []} ->
+        {:ok, []}
+
+      %MemberSandbox{} = sandbox ->
+        {:ok, [sandbox]}
     end
   end
 
@@ -3013,10 +3053,7 @@ defmodule CodingAgent.Core.Session do
       Events.publish(state.id, {:tool_started, CodingAgent.Core.Tools.Task.name()})
     end)
 
-    cap =
-      CodingAgent.Core.Config.subagent_concurrency(
-        Config.snapshot(State.workspace(state), State.sandbox(state))
-      )
+    cap = CodingAgent.Core.Config.subagent_concurrency(runtime_snapshot(state))
 
     Task.Supervisor.async_stream_nolink(
       task_supervisor(),
@@ -3290,7 +3327,7 @@ defmodule CodingAgent.Core.Session do
     context = Keyword.get(overrides, :context, state.context)
     tools = Keyword.get(overrides, :tools, current_tools(state))
 
-    config = Config.snapshot(State.workspace(state), State.sandbox(state))
+    config = runtime_snapshot(state)
 
     with {:ok, model_input, base_opts} <-
            Request.build(model, state.provider_config, config) do
@@ -3444,8 +3481,12 @@ defmodule CodingAgent.Core.Session do
   # is retried up to `provider_retries` times with `provider_retry_delay_ms`
   # between attempts; every other failure ends the turn immediately, as
   # before.
+  defp runtime_snapshot(%State{} = state) do
+    Config.snapshot(State.workspace(state), State.sandbox(state))
+  end
+
   defp call_llm(state, overrides \\ []) do
-    config = Config.snapshot(State.workspace(state), State.sandbox(state))
+    config = runtime_snapshot(state)
     retries = Config.provider_retries(config)
     delay = Config.provider_retry_delay_ms(config)
     retry_llm(state, retries, delay, fn -> stream_attempt(state, overrides) end)

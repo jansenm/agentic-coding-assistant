@@ -1002,9 +1002,14 @@ defmodule CodingAgent.Core.Session.Store do
   defp rename_state_scratch(%State{} = state, new_id) do
     bindings =
       Enum.map(state.bindings, fn binding ->
+        single_sandbox? = length(binding.sandboxes) == 1
+
         sandboxes =
           Enum.map(binding.sandboxes, fn sandbox ->
-            %{sandbox | scratch: Scratch.path(new_id, sandbox.id)}
+            %{
+              sandbox
+              | scratch: Scratch.path(new_id, sandbox.id, legacy: single_sandbox?)
+            }
           end)
 
         %{binding | sandboxes: sandboxes}

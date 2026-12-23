@@ -44,13 +44,15 @@ and builds a target scope with that sandbox's root, mounts, shell mode and
 read-only flag. Workspace/session-wide tools (``webfetch``, ``question``,
 ``todowrite``, ``compact``, ``task``) are not repo-bound.
 
-In a multi-sandbox workspace a missing or unknown ``repo`` is a tool error
-naming the available sandboxes; it is never executed. The single-sandbox
-compatibility bridge still resolves an omitted ``repo`` to the only sandbox
-so existing sessions and migrated snapshots work unchanged, while an
-explicit unknown ``repo`` is still refused. The gate also validates the
-target before classifying a call: an invalid target is a refused result with
-the same sandbox list, not a policy decision against the wrong repo.
+In a multi-sandbox workspace the tool schema marks ``repo`` as required and
+a missing or unknown value is a tool error naming the available sandboxes;
+it is never executed. The single-sandbox compatibility bridge keeps ``repo``
+optional in the schema, resolves an omitted value to the only sandbox and
+states that exception in the prompt, so existing sessions and migrated
+snapshots work unchanged while an explicit unknown ``repo`` is still
+refused. The gate also validates the target before classifying a call: an
+invalid target is a refused result with the same sandbox list, not a policy
+decision against the wrong repo.
 
 **2. Configuration, permissions and AGENTS.md layer User < Workspace < Sandbox.**
 
@@ -84,22 +86,29 @@ store. Read-only profiles keep ``change_vcs`` from widening the git binds.
 
 **4. Scratch and checkpoints are per session+sandbox.**
 
-``Scratch.path(session_id, sandbox_id)`` keeps the historical
-``<base>/<session-id>`` path for the single/local compatibility sandbox and
-uses ``<base>/<session-id>/<sandbox-id>`` for real member sandboxes. The
-sandbox carries its scratch path; tools, spill files and the checkpoint temp
-index derive the bind from the same profile.
+``Scratch.path(session_id)` keeps the historical
+``<base>/<session-id>`` path for a true single-sandbox session; every
+multi-sandbox session uses ``<base>/<session-id>/<sandbox-id>`` for all of
+its sandboxes, including one named ``"local"``, so a member directory is
+never the parent of its siblings. Session and sandbox id segments are
+validated (empty/relative/separator-bearing values raise instead of being
+joined). The sandbox carries its scratch path; tools, spill files and the
+checkpoint temp index derive the bind from the same profile.
 
 ``Sandbox.checkpoints`` is the authoritative stack per sandbox;
 ``State.checkpoints`` remains the active-sandbox mirror for single-sandbox
 compatibility. In a multi-sandbox workspace the session snapshots a sandbox
 lazily before the first mutating tool call in a turn targeting it; untouched
-sandboxes are not snapshotted. The single-sandbox path keeps the eager
-pre-turn snapshot so existing sessions behave as before.
+sandboxes are not snapshotted. A ``git`` call counts as mutating only when
+``Git.write_operation?/1`` says so (read-only subcommands such as ``status``
+or ``diff`` do not snapshot); ``shell`` stays conservatively mutating
+because command lines are not parsed. The single-sandbox path keeps the
+eager pre-turn snapshot so existing sessions behave as before.
 ``Session.undo/2`` takes ``repo:`` to undo one sandbox or, by default, all
-sandboxes with checkpoints; each result is reported per sandbox and a partial
-success returns ``{:error, {:undo_partial, report}}`` while persisting the
-successful restores. Refs stay in each repo, as before.
+sandboxes with checkpoints; an explicit unknown ``repo`` returns
+``{:error, {:unknown_sandbox, repo}}``. Each result is reported per sandbox
+and a partial success returns ``{:error, {:undo_partial, report}}`` while
+persisting the successful restores. Refs stay in each repo, as before.
 
 **5. The UI mirrors the active sandbox and approval target.**
 

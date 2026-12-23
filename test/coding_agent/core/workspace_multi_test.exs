@@ -94,10 +94,15 @@ defmodule CodingAgent.Core.WorkspaceMultiTest do
       write = tool(tools, "write_file")
       shell = tool(tools, "shell")
 
-      {:error, missing} = ReqLLM.Tool.execute(read, %{"path" => "lib/shared.txt"})
+      assert read.parameter_schema[:repo][:required] == true
+
+      {:error, missing} = Tools.resolve_repo(scope, %{"path" => "lib/shared.txt"})
       assert missing =~ "missing `repo`"
       assert missing =~ "alpha"
       assert missing =~ "beta"
+
+      assert {:error, validation} = ReqLLM.Tool.execute(read, %{"path" => "lib/shared.txt"})
+      assert Exception.message(validation) =~ "repo"
 
       {:error, unknown} =
         ReqLLM.Tool.execute(read, %{"repo" => "nope", "path" => "lib/shared.txt"})
@@ -127,9 +132,12 @@ defmodule CodingAgent.Core.WorkspaceMultiTest do
 
       assert pwd =~ Path.expand(fx.b_root)
 
-      {:error, shell_missing} =
-        ReqLLM.Tool.execute(shell, %{"command" => "pwd"})
+      assert {:error, shell_validation} =
+               ReqLLM.Tool.execute(shell, %{"command" => "pwd"})
 
+      assert Exception.message(shell_validation) =~ "repo"
+
+      {:error, shell_missing} = Tools.resolve_repo(scope, %{"command" => "pwd"})
       assert shell_missing =~ "missing `repo`"
     end
 
@@ -248,6 +256,7 @@ defmodule CodingAgent.Core.WorkspaceMultiTest do
       prompt = Enum.map_join(system.content, "", &(&1.text || ""))
 
       assert prompt =~ "# Workspace and sandboxes"
+      assert prompt =~ "requires an explicit `repo`"
       assert prompt =~ "repo: alpha"
       assert prompt =~ "repo: beta"
       assert prompt =~ "path: #{Path.expand(fx.a_root)}"
@@ -255,6 +264,143 @@ defmodule CodingAgent.Core.WorkspaceMultiTest do
       assert prompt =~ "policy:"
       assert prompt =~ "WORKSPACE-RULE"
       assert prompt =~ "ALPHA-RULE"
+    end
+
+    test "workspace config reaches runtime knobs, compaction agent and subagent model" do
+      fx = workspace_fixture("multi-runtime-config")
+
+      File.mkdir_p!(Path.join(fx.ws_root, ".coding-agent/agents"))
+
+      File.write!(Path.join(fx.ws_root, ".coding-agent/config.toml"), """
+      context_window = 400000
+      checkpoint_depth = 2
+      provider_receive_timeout_ms = 7000
+      provider_retries = 4
+      provider_retry_delay_ms = 250
+      subagent_concurrency = 5
+      subagent_model = "ollama:workspace-cheap"
+      """)
+
+      File.write!(
+        Path.join(fx.ws_root, ".coding-agent/agents/explorer.md"),
+        "---\nname: explorer\ndescription: test subagent\nmode: subagent\n---\nExplore.\n"
+      )
+
+      File.write!(
+        Path.join(fx.ws_root, ".coding-agent/agents/compaction.md"),
+        "---\nname: compaction\ndescription: workspace summarizer\nmode: internal\n" <>
+          "model: ollama:workspace-compact\n---\nSummarize.\n"
+      )
+
+      id = "multi-runtime-config-#{System.unique_integer([:positive])}"
+
+      child_runner = fn state ->
+        state = Session.debug_complete_turn(state, "done", [{:assistant, "done"}])
+        {state, {:ok, state}}
+      end
+
+      {:ok, _} =
+        CodingAgent.Core.Session.Supervisor.start_session(
+          id: id,
+          workspace: fx.workspace,
+          sandboxes: [fx.a, fx.b],
+          model: "openai:gpt-4o",
+          test_mode: true,
+          interactive: true,
+          subagent_runner: child_runner
+        )
+
+      on_exit(fn -> Session.stop(id) end)
+
+      {:ok, state} = Session.state(id)
+      assert state.context_window == 400_000
+      assert State.sandbox(state, "alpha").profile.checkpoint_depth == 2
+
+      assert Session.debug_runtime_config(state) == %{
+               provider_retries: 4,
+               provider_retry_delay_ms: 250,
+               subagent_concurrency: 5,
+               checkpoint_depth: 2
+             }
+
+      assert {:ok, _input, opts, _context} = Session.wire_request(state)
+      assert opts[:receive_timeout] == 7_000
+
+      assert CodingAgent.Core.Session.Compactor.compaction_agent(state).model ==
+               "ollama:workspace-compact"
+
+      :ok = Session.subscribe(id)
+
+      task_call = %{
+        id: "task-1",
+        name: "task",
+        arguments: %{
+          "description" => "d",
+          "prompt" => "go",
+          "subagent_type" => "explorer"
+        }
+      }
+
+      :ok = Session.debug_gate(id, [task_call])
+
+      assert_receive {:agent, ^id, {:subagent_started, _child_id, "explorer", model}}, 2_000
+      assert model == "ollama:workspace-cheap"
+    end
+
+    test "a local sandbox id alongside another sandbox keeps separate scratch dirs" do
+      fx = workspace_fixture("multi-local-scratch")
+
+      local =
+        MemberSandbox.from_root(fx.a_root,
+          id: "local",
+          repo: "alpha",
+          member: "alpha",
+          name: "alpha"
+        )
+
+      id = "multi-local-scratch-#{System.unique_integer([:positive])}"
+
+      {:ok, _} =
+        CodingAgent.Core.Session.Supervisor.start_session(
+          id: id,
+          workspace: fx.workspace,
+          sandboxes: [local, fx.b],
+          model: "ollama:test-model",
+          test_mode: true
+        )
+
+      on_exit(fn -> Session.stop(id) end)
+
+      {:ok, state} = Session.state(id)
+      local_sandbox = State.sandbox(state, "local")
+      beta = State.sandbox(state, "beta")
+
+      assert local_sandbox.scratch == Session.Scratch.path(id, "local")
+      assert local_sandbox.scratch != Session.Scratch.path(id)
+      assert beta.scratch == Session.Scratch.path(id, "repo-b")
+      refute String.starts_with?(beta.scratch, local_sandbox.scratch <> "/")
+
+      scope = CodingAgent.Core.Session.ToolRunner.scope_for_sandbox(state, local_sandbox)
+      assert Session.Scratch.from_scope(scope) == local_sandbox.scratch
+    end
+
+    test "undo with an unknown repo reports unknown_sandbox" do
+      fx = workspace_fixture("multi-undo-unknown")
+      id = "multi-undo-unknown-#{System.unique_integer([:positive])}"
+
+      {:ok, _} =
+        CodingAgent.Core.Session.Supervisor.start_session(
+          id: id,
+          workspace: fx.workspace,
+          sandboxes: [fx.a, fx.b],
+          model: "ollama:test-model",
+          test_mode: true
+        )
+
+      on_exit(fn -> Session.stop(id) end)
+
+      assert {:error, {:unknown_sandbox, "nope"}} = Session.undo(id, repo: "nope")
+      assert {:error, :nothing_to_undo} = Session.undo(id, repo: "alpha")
     end
 
     test "workspace config, memory, listing and export use the workspace root" do
@@ -533,6 +679,50 @@ defmodule CodingAgent.Core.WorkspaceMultiTest do
   end
 
   describe "multi-sandbox lazy checkpoints and undo" do
+    test "git reads do not create lazy checkpoints while shell stays conservative" do
+      fx = workspace_fixture("multi-git-read-checkpoint")
+
+      for root <- [fx.a_root, fx.b_root] do
+        git!(root, ["init", "-q", "-b", "main"])
+        git!(root, ["config", "user.email", "t@example.com"])
+        git!(root, ["config", "user.name", "T"])
+        File.write!(Path.join(root, "file.txt"), "before\n")
+        git!(root, ["add", "-A"])
+        git!(root, ["commit", "-qm", "init"])
+      end
+
+      id = "multi-git-read-#{System.unique_integer([:positive])}"
+
+      runner = fn state ->
+        {state, _results} =
+          Session.debug_execute_tools(state, [
+            call("g1", "git", %{"repo" => "alpha", "args" => ["status"]}),
+            call("s1", "shell", %{"repo" => "beta", "command" => "ls"})
+          ])
+
+        state = Session.debug_complete_turn(state, "done", [{:assistant, "done"}])
+        {state, {:ok, state}}
+      end
+
+      {:ok, _} =
+        CodingAgent.Core.Session.Supervisor.start_session(
+          id: id,
+          workspace: fx.workspace,
+          sandboxes: [fx.a, fx.b],
+          model: "openai:gpt-4o",
+          test_mode: false,
+          turn_runner: runner
+        )
+
+      on_exit(fn -> Session.stop(id) end)
+
+      {:ok, _} = Session.run(id, "check status")
+      {:ok, state} = Session.state(id)
+
+      assert State.sandbox(state, "alpha").checkpoints == []
+      assert length(State.sandbox(state, "beta").checkpoints) == 1
+    end
+
     test "snapshots only the sandbox a turn mutates and undoes it per repo" do
       fx = workspace_fixture("multi-checkpoint")
 

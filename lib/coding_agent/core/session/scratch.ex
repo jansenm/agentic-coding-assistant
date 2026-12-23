@@ -10,10 +10,17 @@ defmodule CodingAgent.Core.Session.Scratch do
 
   The path rule lives here, once:
 
-    * ``System.tmp_dir!()/coding-agent/<session-id>/`` — Elixir's
-      ``System.tmp_dir!/0`` already honours a set ``$TMPDIR`` and falls
-      back to ``/tmp``, exactly the ADR's rule, so we do not re-read the
-      environment.
+    * single-sandbox compatibility: ``<tmp>/coding-agent/<session-id>/``
+      (including a legacy sandbox id ``"local"``);
+    * multi-sandbox: ``<tmp>/coding-agent/<session-id>/<sandbox-id>/`` for
+      EVERY sandbox, including one named ``"local"``, so a member scratch
+      directory is never the parent of its siblings.
+
+  Segment values are validated: empty/relative/separator-bearing ids are
+  rejected instead of being joined into a path. Elixir's
+  ``System.tmp_dir!/0`` already honours a set ``$TMPDIR`` and falls back
+  to ``/tmp``, exactly the ADR's rule, so we do not re-read the
+  environment.
 
   The directory is created lazily by ``Bwrap.wrap/2`` on the first
   confined call and removed by the session lifecycle verbs
@@ -28,37 +35,51 @@ defmodule CodingAgent.Core.Session.Scratch do
   @spec base_dir() :: String.t()
   def base_dir, do: Path.join(System.tmp_dir!(), @app)
 
-  @doc "The scratch directory for a session id."
+  @doc "The legacy single-sandbox scratch directory for a session id."
   @spec path(String.t()) :: String.t()
-  def path(id) when is_binary(id), do: Path.join(base_dir(), id)
+  def path(id) when is_binary(id) do
+    Path.join(base_dir(), validate_segment!(id, "session id"))
+  end
 
   @doc """
-  The scratch directory for one session and member sandbox. The legacy
-  single-sandbox id (`nil`, empty or `"local"`) keeps the historical
-  `<base>/<session-id>` path so migrated single-repo sessions keep their
-  scratch; real multi-sandbox ids get their own directory below the session.
-  """
-  @spec path(String.t(), String.t() | nil) :: String.t()
-  def path(id, sandbox_id) when is_binary(id) do
-    case sandbox_id do
-      sid when sid in [nil, "", "local"] ->
-        path(id)
+  The scratch directory for one session and member sandbox.
 
-      sid ->
-        Path.join([base_dir(), id, to_string(sid)])
+  A non-nil sandbox id always gets its own `<base>/<session-id>/<sandbox-id>`
+  directory; pass `legacy: true` only for a true single-sandbox session with
+  sandbox id `"local"` to keep the historical `<base>/<session-id>` path.
+  """
+  @spec path(String.t(), String.t() | nil, keyword()) :: String.t()
+  def path(id, sandbox_id, opts \\ [])
+
+  def path(id, nil, _opts), do: path(id)
+
+  def path(id, sandbox_id, opts) when is_binary(id) and is_binary(sandbox_id) do
+    session_id = validate_segment!(id, "session id")
+
+    if sandbox_id == "local" and Keyword.get(opts, :legacy, false) do
+      Path.join(base_dir(), session_id)
+    else
+      sandbox = validate_segment!(sandbox_id, "sandbox id")
+      Path.join([base_dir(), session_id, sandbox])
     end
   end
 
   @doc """
   The scratch directory implied by a tool scope, or `nil` when the sandbox
-  carries no session id (the no-op default and bare test scopes) — in
-  which case the sandbox keeps its ephemeral tmpfs `/tmp`.
+  carries no session id (the no-op default and bare test scopes) — in which
+  case the sandbox keeps its ephemeral tmpfs `/tmp`.
 
-  One rule for the three profile builders (`Shell`, `Git`, `Tools`).
+  The legacy path is used only when the scope carries one sandbox (or no
+  sandbox list at all); a multi-sandbox scope always gets per-sandbox
+  directories. One rule for the three profile builders (`Shell`, `Git`,
+  `Tools`).
   """
   @spec from_scope(map()) :: String.t() | nil
   def from_scope(%{session_id: id} = scope) when is_binary(id) and id != "" do
-    path(id, Map.get(scope, :sandbox_id))
+    sandboxes = Map.get(scope, :sandboxes)
+    legacy? = not (is_list(sandboxes) and length(sandboxes) > 1)
+
+    path(id, Map.get(scope, :sandbox_id), legacy: legacy?)
   end
 
   def from_scope(_scope), do: nil
@@ -95,6 +116,21 @@ defmodule CodingAgent.Core.Session.Scratch do
       :ok -> :ok
       {:error, :enoent} -> :ok
       {:error, _reason} -> :ok
+    end
+  end
+
+  defp validate_segment!(value, label) do
+    cond do
+      value in ["", ".", ".."] ->
+        raise ArgumentError,
+              "#{label} must be a non-empty, non-relative path segment: #{inspect(value)}"
+
+      String.contains?(value, ["/", "\\", <<0>>]) ->
+        raise ArgumentError,
+              "#{label} must not contain path separators: #{inspect(value)}"
+
+      true ->
+        value
     end
   end
 end

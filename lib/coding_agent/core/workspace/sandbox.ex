@@ -68,12 +68,20 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
   def new(opts) do
     opts = Map.new(opts)
     root = expand_root(Map.get(opts, :root))
-    {git_dir, git_common_dir} = git_metadata(root)
+    supplied_git_dir = Map.get(opts, :git_dir)
+    supplied_git_common_dir = Map.get(opts, :git_common_dir)
+
+    {resolved_git_dir, resolved_git_common_dir} =
+      if is_binary(supplied_git_dir) and is_binary(supplied_git_common_dir) do
+        {nil, nil}
+      else
+        git_metadata(root)
+      end
 
     build(
       opts,
-      Map.get(opts, :git_dir) || git_dir,
-      Map.get(opts, :git_common_dir) || git_common_dir
+      supplied_git_dir || resolved_git_dir,
+      supplied_git_common_dir || resolved_git_common_dir
     )
   end
 

@@ -29,6 +29,31 @@ defmodule CodingAgent.Core.Session.ScratchTest do
     assert Scratch.from_scope(%{root: "/x", session_id: 123}) == nil
   end
 
+  test "a sandbox id local gets its own directory in a multi-sandbox session" do
+    assert Scratch.path(@id, "local") == Path.join([Scratch.base_dir(), @id, "local"])
+    assert Scratch.path(@id, "local", legacy: true) == Scratch.path(@id)
+    assert Scratch.path(@id, "alpha") == Path.join([Scratch.base_dir(), @id, "alpha"])
+
+    # The parent legacy directory is never a member's scratch in a multi
+    # sandbox session, so siblings cannot see or delete each other.
+    refute Scratch.path(@id, "local") == Scratch.path(@id)
+    refute Scratch.path(@id, "local") == Path.dirname(Scratch.path(@id, "alpha"))
+
+    multi = %{session_id: @id, sandbox_id: "local", sandboxes: [%{}, %{}]}
+    single = %{session_id: @id, sandbox_id: "local", sandboxes: [%{}]}
+
+    assert Scratch.from_scope(multi) == Scratch.path(@id, "local")
+    assert Scratch.from_scope(single) == Scratch.path(@id)
+  end
+
+  test "path segments reject traversal and separators" do
+    for bad <- ["", ".", "..", "../evil", "a/b", "a\\b", "a" <> <<0>>] do
+      assert_raise ArgumentError, fn -> Scratch.path(@id, bad) end
+    end
+
+    assert_raise ArgumentError, fn -> Scratch.path("../session") end
+  end
+
   test "ensure creates the directory (idempotent), remove drops it", %{dir: dir} do
     refute File.dir?(dir)
 

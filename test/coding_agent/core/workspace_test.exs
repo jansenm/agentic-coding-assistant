@@ -5,7 +5,7 @@
 defmodule CodingAgent.Core.WorkspaceTest do
   use ExUnit.Case, async: true
 
-  alias CodingAgent.Core.{Binding, Config, ProjectMemory, UserConfig, Workspace}
+  alias CodingAgent.Core.{Binding, Config, ProjectMemory, Tools, UserConfig, Workspace}
   alias CodingAgent.Core.Session
   alias CodingAgent.Core.Session.State
   alias CodingAgent.Core.Workspace.Sandbox
@@ -129,6 +129,36 @@ defmodule CodingAgent.Core.WorkspaceTest do
       healed = Sandbox.from_map(sandbox)
       assert healed.git_dir == Path.expand(git_dir)
       assert healed.git_common_dir == Path.expand(git_dir)
+    end
+
+    test "new/1 keeps supplied git metadata instead of re-reading the checkout", %{root: root} do
+      File.mkdir_p!(Path.join(root, ".git"))
+
+      sandbox =
+        Sandbox.new(
+          id: "supplied",
+          root: root,
+          git_dir: "/git/wt",
+          git_common_dir: "/git/common"
+        )
+
+      assert sandbox.git_dir == "/git/wt"
+      assert sandbox.git_common_dir == "/git/common"
+    end
+
+    test "Tools.resolve_repo reuses sandbox structs without git re-reads", %{root: root} do
+      git_dir = Path.join(root, ".git")
+      File.mkdir_p!(git_dir)
+      sandbox = Sandbox.from_root(root, id: "repo-a", repo: "alpha")
+      scope = %{root: sandbox.root, sandboxes: [sandbox]}
+
+      assert {:ok, ^sandbox, _scope} = Tools.resolve_repo(scope, %{"repo" => "alpha"})
+      File.rm_rf!(git_dir)
+
+      for _ <- 1..3 do
+        assert {:ok, resolved, _scope} = Tools.resolve_repo(scope, %{"repo" => "alpha"})
+        assert resolved.git_dir == Path.expand(git_dir)
+      end
     end
   end
 
@@ -259,7 +289,7 @@ defmodule CodingAgent.Core.WorkspaceTest do
       assert sandbox.base_policy == base_policy
       assert sandbox.profile.mounts == mounts
       assert sandbox.profile.shell_mode == :ro
-      assert sandbox.scratch == Session.Scratch.path("state-v2-fields", "local")
+      assert sandbox.scratch == Session.Scratch.path("state-v2-fields")
     end
 
     test "State.new/1 preserves an explicit workspace and sandbox list", %{root: root} do
@@ -328,6 +358,81 @@ defmodule CodingAgent.Core.WorkspaceTest do
       assert active.profile.shell_mode == :rw
       assert active.scratch == Session.Scratch.path(id, "repo-a")
       assert State.root(state) == Path.expand(root)
+
+      # Single-sandbox bridge: repo is optional in the schema and the prompt
+      # states that exception explicitly.
+      scope = CodingAgent.Core.Session.ToolRunner.session_scope(state)
+      read = Enum.find(Tools.all(scope), &(&1.name == "read_file"))
+      assert read.parameter_schema[:repo][:required] == false
+
+      [system | _] = ReqLLM.Context.to_list(state.context)
+      prompt = Enum.map_join(system.content, "", &(&1.text || ""))
+      assert prompt =~ "may omit `repo`"
+    end
+
+    test "put_sandbox/update_sandbox upsert by id and mirror active checkpoints", %{root: root} do
+      workspace = Workspace.from_root(root)
+      a = Sandbox.from_root(root, id: "a")
+      b = Sandbox.from_root(root, id: "b")
+
+      state =
+        State.new(
+          id: "state-upsert",
+          context: ReqLLM.Context.new(),
+          model: "m",
+          status: :idle,
+          workspace: workspace,
+          sandboxes: [a, b]
+        )
+
+      cp = %{
+        ref: "refs/coding-agent/checkpoints/s/s/" <> String.duplicate("a", 40),
+        commit: String.duplicate("a", 40),
+        tree: String.duplicate("b", 40),
+        staged_tree: nil,
+        untracked: [],
+        at: 1
+      }
+
+      state = State.put_sandbox(state, %{b | role: "impl", checkpoints: [cp]})
+      assert Enum.map(State.sandboxes(state), & &1.id) == ["a", "b"]
+      assert State.sandbox(state, "b").role == "impl"
+      assert State.sandbox(state, "b").checkpoints == [cp]
+      assert state.checkpoints == []
+
+      state = State.put_sandbox(state, Sandbox.from_root(root, id: "c"))
+      assert Enum.map(State.sandboxes(state), & &1.id) == ["a", "b", "c"]
+
+      state = State.put_sandbox(state, %{a | checkpoints: [cp]})
+      assert state.checkpoints == [cp]
+
+      updated =
+        state
+        |> State.update_sandbox("c", fn sandbox -> %{sandbox | role: "new"} end)
+        |> State.update_sandbox(fn sandbox -> %{sandbox | role: "active"} end)
+
+      assert State.sandbox(updated, "a").role == "active"
+      assert State.sandbox(updated, "c").role == "new"
+      assert State.update_sandbox(updated, "missing", fn _ -> raise "unexpected" end) == updated
+
+      empty = Binding.new(workspace, [])
+
+      empty_state =
+        State.new(
+          id: "state-empty-binding",
+          context: ReqLLM.Context.new(),
+          model: "m",
+          status: :idle,
+          binding: empty
+        )
+
+      assert State.sandboxes(empty_state) == []
+
+      added =
+        State.put_sandbox(empty_state, %{Sandbox.from_root(root, id: "s1") | checkpoints: [cp]})
+
+      assert Enum.map(State.sandboxes(added), & &1.id) == ["s1"]
+      assert added.checkpoints == [cp]
     end
 
     test "starting a session with bindings: [] and scope_root builds a binding", %{root: root} do

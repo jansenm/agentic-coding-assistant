@@ -435,25 +435,15 @@ defmodule CodingAgent.Core.Session.State do
   end
 
   @doc """
-  Updates one sandbox (matched by id) in the active binding, preserving its
-  position. When the updated sandbox is the active/first one, the legacy
-  top-level `checkpoints` mirror follows it.
+  Updates the active (first) sandbox in the active binding. When the active
+  sandbox's checkpoints change, the legacy top-level `checkpoints` mirror
+  follows it. Use `update_sandbox/3` to target a sandbox by id.
   """
-  @spec update_sandbox(t(), Sandbox.t() | (Sandbox.t() -> Sandbox.t())) :: t()
+  @spec update_sandbox(t(), (Sandbox.t() -> Sandbox.t()) | map()) :: t()
   def update_sandbox(%__MODULE__{} = state, fun) when is_function(fun, 1) do
     case active_binding(state) do
-      %Binding{sandboxes: [active | rest]} = binding ->
-        updated = fun.(active)
-        sandboxes = [updated | Enum.map(rest, &if(&1.id == updated.id, do: updated, else: &1))]
-        binding = %{binding | sandboxes: sandboxes}
-        bindings = Enum.map(state.bindings, &if(&1.id == binding.id, do: binding, else: &1))
-
-        state
-        |> Map.put(:bindings, bindings)
-        |> maybe_mirror_active_checkpoints(updated)
-
-      _ ->
-        state
+      %Binding{sandboxes: [active | _rest]} -> put_sandbox(state, fun.(active))
+      _ -> state
     end
   end
 
@@ -461,18 +451,38 @@ defmodule CodingAgent.Core.Session.State do
     update_sandbox(state, fn sandbox -> struct(sandbox, attrs) end)
   end
 
-  @doc "Replaces or updates a specific sandbox in the active binding."
+  @doc """
+  Updates one sandbox by exact id in the active binding, preserving its
+  position and mirroring the legacy checkpoints field when it is the active
+  one. An unknown id leaves the state unchanged.
+  """
+  @spec update_sandbox(t(), String.t(), (Sandbox.t() -> Sandbox.t()) | map()) :: t()
+  def update_sandbox(%__MODULE__{} = state, id, fun) when is_function(fun, 1) do
+    case Enum.find(sandboxes(state), &(&1.id == id)) do
+      %Sandbox{} = sandbox -> put_sandbox(state, fun.(sandbox))
+      nil -> state
+    end
+  end
+
+  def update_sandbox(%__MODULE__{} = state, id, attrs) when is_map(attrs) do
+    update_sandbox(state, id, fn sandbox -> struct(sandbox, attrs) end)
+  end
+
+  @doc """
+  Upserts a sandbox in the active binding: replaces the entry with the same
+  id in place, or appends a new sandbox. Mirrors the legacy checkpoints
+  field when the sandbox is the active/first one (including the empty-binding
+  case).
+  """
   @spec put_sandbox(t(), Sandbox.t()) :: t()
   def put_sandbox(%__MODULE__{} = state, %Sandbox{} = sandbox) do
     case active_binding(state) do
-      %Binding{sandboxes: [active | rest]} = binding ->
-        others = Enum.map(rest, &if(&1.id == sandbox.id, do: sandbox, else: &1))
-
+      %Binding{} = binding ->
         sandboxes =
-          if active.id == sandbox.id do
-            [sandbox | others]
+          if Enum.any?(binding.sandboxes, &(&1.id == sandbox.id)) do
+            Enum.map(binding.sandboxes, &if(&1.id == sandbox.id, do: sandbox, else: &1))
           else
-            [active | Enum.map(others, &if(&1.id == sandbox.id, do: sandbox, else: &1))]
+            binding.sandboxes ++ [sandbox]
           end
 
         binding = %{binding | sandboxes: sandboxes}
@@ -481,11 +491,6 @@ defmodule CodingAgent.Core.Session.State do
         state
         |> Map.put(:bindings, bindings)
         |> maybe_mirror_active_checkpoints(sandbox)
-
-      %Binding{sandboxes: []} = binding ->
-        binding = %{binding | sandboxes: [sandbox]}
-        bindings = Enum.map(state.bindings, &if(&1.id == binding.id, do: binding, else: &1))
-        Map.put(state, :bindings, bindings)
 
       _ ->
         state
@@ -597,7 +602,7 @@ defmodule CodingAgent.Core.Session.State do
       checkpoints: Map.get(state, :checkpoints, []),
       scratch:
         if(is_binary(session_id),
-          do: CodingAgent.Core.Session.Scratch.path(session_id, "local")
+          do: CodingAgent.Core.Session.Scratch.path(session_id)
         ),
       policy: policy,
       base_policy: base_policy,

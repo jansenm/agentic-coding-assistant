@@ -210,6 +210,19 @@ defmodule CodingAgent.Core.Session.Prompt do
         |> Enum.map(fn {label, value} -> "  #{label}: #{value}" end)
         |> Enum.join("\n")
 
+      repo_guidance =
+        case sandboxes do
+          [_one] ->
+            "This session has one sandbox. Sandbox-bound tools may omit `repo`; " <>
+              "it resolves to that only sandbox (an unknown explicit `repo` is " <>
+              "still an error)."
+
+          _many ->
+            "Each sandbox-bound tool call requires an explicit `repo` naming " <>
+              "one of these sandboxes. A missing or unknown repo is an error; " <>
+              "there is no implicit fallback."
+        end
+
       """
 
       # Workspace and sandboxes
@@ -217,9 +230,8 @@ defmodule CodingAgent.Core.Session.Prompt do
       #{context_text}
 
       Sandbox-bound tools (read_file, write_file, edit, delete_file, move_file,
-      move_region, list_dir, grep, glob, shell, git) take an explicit `repo`
-      argument naming one of these sandboxes. A missing or unknown repo is an
-      error; there is no implicit fallback.
+      move_region, list_dir, grep, glob, shell, git) take a `repo` argument.
+      #{repo_guidance}
 
       #{Enum.join(sandbox_lines, "")}\
       """

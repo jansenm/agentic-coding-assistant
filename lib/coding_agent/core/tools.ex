@@ -124,7 +124,11 @@ defmodule CodingAgent.Core.Tools do
   def sandboxes(scope) when is_map(scope) do
     case Map.get(scope, :sandboxes) do
       list when is_list(list) and list != [] ->
-        Enum.map(list, &Sandbox.from_map/1)
+        if Enum.all?(list, &match?(%Sandbox{}, &1)) do
+          list
+        else
+          Enum.map(list, &Sandbox.from_map/1)
+        end
 
       _ ->
         [legacy_sandbox(scope)]
@@ -182,18 +186,29 @@ defmodule CodingAgent.Core.Tools do
   @doc "The `repo` parameter schema fragment for a sandbox-bound tool."
   @spec repo_parameter(scope()) :: keyword()
   def repo_parameter(scope) do
-    doc =
-      case sandboxes(scope) do
-        [one] ->
-          "Repository/sandbox name (optional in this single-sandbox session: " <>
-            "#{Sandbox.label(one)})."
+    case sandboxes(scope) do
+      [one] ->
+        [
+          repo: [
+            type: :string,
+            required: false,
+            doc:
+              "Repository/sandbox name (optional in this single-sandbox session: " <>
+                "#{Sandbox.label(one)})."
+          ]
+        ]
 
-        many ->
-          "Repository/sandbox name (required in a multi-repo workspace). One of: " <>
-            Enum.map_join(many, ", ", &Sandbox.label/1)
-      end
-
-    [repo: [type: :string, required: false, doc: doc]]
+      many ->
+        [
+          repo: [
+            type: :string,
+            required: true,
+            doc:
+              "Repository/sandbox name (required in a multi-repo workspace). One of: " <>
+                Enum.map_join(many, ", ", &Sandbox.label/1)
+          ]
+        ]
+    end
   end
 
   defp repo_arg(args) when is_map(args), do: Map.get(args, :repo) || Map.get(args, "repo")

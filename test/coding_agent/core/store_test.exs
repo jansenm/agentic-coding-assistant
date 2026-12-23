@@ -1142,7 +1142,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
       assert sandbox.base_policy == base_policy
       assert sandbox.profile.mounts == mounts
       assert sandbox.profile.shell_mode == :ro
-      assert sandbox.scratch == CodingAgent.Core.Session.Scratch.path(id, "local")
+      assert sandbox.scratch == CodingAgent.Core.Session.Scratch.path(id)
       assert loaded.checkpoints == [checkpoint]
       assert State.root(loaded) == Path.expand(root)
 
