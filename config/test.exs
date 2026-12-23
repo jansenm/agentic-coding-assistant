@@ -33,3 +33,7 @@ config :coding_agent, sandbox: CodingAgent.TestSandbox.Stub
 # the pipeline is exercised directly through `Catalog.Refresh`'s parameterized
 # entry points, with local documents and a local fetcher.
 config :coding_agent, catalog_refresh: [interval_ms: :never]
+
+# The workspace reaper is exercised directly in tests; its supervised timer
+# must not delete test sessions whose temporary roots are removed on exit.
+config :coding_agent, workspace_reaper: [initial_delay_ms: :never, interval_ms: :never]

@@ -39,6 +39,8 @@ defmodule CodingAgent.Application do
       # owns the session store's single SQLite connection (see Store):
       # one connection per store path, serialising this VM's access.
       CodingAgent.Core.Session.Store,
+      # startup + periodic reconciliation for deleted workspaces (ADR 055)
+      CodingAgent.Core.Workspace.Reaper.Server,
       # Two named Task.Supervisors, used directly: the library already
       # declares the child spec (`type: :supervisor`, `id:` from the
       # name), so a wrapper module would only hand-roll what it provides

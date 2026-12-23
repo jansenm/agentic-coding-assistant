@@ -237,6 +237,10 @@ built-in default. They are listed here so the surface is complete.
    * - ``:store_path``
      - *unset*
      - Hard store-path override (the test seam and what ``--store`` sets).
+   * - ``:workspace_reaper``
+     - ``[initial_delay_ms: 2000, interval_ms: 1800000]``
+     - Startup/periodic deleted-workspace reconciliation (ADR 055); either
+       value may be set to ``:never`` to disable that scan.
 
 ``ui.toml`` keys
 ----------------
