@@ -1098,6 +1098,10 @@ defmodule CodingAgent.Core.Session.StoreTest do
         at: 1
       }
 
+      policy = %{Permissions.load(nil, nil) | shell_mode: :ro}
+      base_policy = Permissions.load(nil, nil)
+      mounts = %{rw: ["/tmp/extra"], ro: ["/srv/data"], hide: []}
+
       state =
         State.new(
           id: id,
@@ -1105,7 +1109,10 @@ defmodule CodingAgent.Core.Session.StoreTest do
           model: "ollama:test-model",
           status: :idle,
           scope_root: root,
-          checkpoints: [checkpoint]
+          checkpoints: [checkpoint],
+          policy: policy,
+          base_policy: base_policy,
+          mounts: mounts
         )
 
       # Simulate the v2 BLOB shape: no bindings/current_binding_id, the old
@@ -1131,6 +1138,11 @@ defmodule CodingAgent.Core.Session.StoreTest do
       assert sandbox.id == "local"
       assert sandbox.root == Path.expand(root)
       assert sandbox.checkpoints == [checkpoint]
+      assert sandbox.policy == policy
+      assert sandbox.base_policy == base_policy
+      assert sandbox.profile.mounts == mounts
+      assert sandbox.profile.shell_mode == :ro
+      assert sandbox.scratch == CodingAgent.Core.Session.Scratch.path(id, "local")
       assert loaded.checkpoints == [checkpoint]
       assert State.root(loaded) == Path.expand(root)
 

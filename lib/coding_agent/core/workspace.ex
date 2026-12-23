@@ -22,9 +22,10 @@ defmodule CodingAgent.Core.Workspace do
 
   @typedoc """
   Anything that identifies a workspace context: a workspace, a member
-  sandbox, a binding, a legacy path, or nil (globals only).
+  sandbox, a binding, a map carrying a `:root`, a legacy path, or nil
+  (globals only).
   """
-  @type context :: t() | Sandbox.t() | map() | String.t() | nil
+  @type context :: t() | Sandbox.t() | %{root: String.t() | nil} | String.t() | nil
 
   @typedoc "Workspace metadata from the manifest or the single-directory fallback."
   @type t :: %__MODULE__{
@@ -90,10 +91,10 @@ defmodule CodingAgent.Core.Workspace do
   @doc """
   Resolves the filesystem root of a workspace context.
 
-  Accepts a workspace, a sandbox, a binding, or a legacy path string. This is
-  the single compatibility bridge for the existing config/memory/prompt/gate
-  functions: a path is still accepted while every caller with a context
-  passes the structured value.
+  Accepts a workspace, a sandbox, a binding, a map with `:root`, or a legacy
+  path string. This is the single compatibility bridge for the existing
+  config/memory/prompt/gate functions: a path is still accepted while every
+  caller with a context passes the structured value.
   """
   @spec root(context()) :: String.t() | nil
   def root(%__MODULE__{root: root}), do: expand_root(root)
@@ -104,6 +105,7 @@ defmodule CodingAgent.Core.Workspace do
   def root(%{__struct__: binding, root: root}) when binding == CodingAgent.Core.Binding,
     do: expand_root(root)
 
+  def root(%{root: root}), do: expand_root(root)
   def root(root) when is_binary(root), do: Path.expand(root)
   def root(nil), do: nil
 

@@ -46,6 +46,8 @@ defmodule CodingAgent.Core.WorkspaceTest do
       assert Workspace.root(workspace) == Path.expand(root)
       assert Workspace.root(sandbox) == Path.expand(root)
       assert Workspace.root(binding) == Path.expand(root)
+      assert Workspace.root(%{root: root}) == Path.expand(root)
+      assert Workspace.root(%{root: nil}) == nil
       assert Workspace.root(root) == Path.expand(root)
       assert Workspace.root(nil) == nil
     end
@@ -115,6 +117,19 @@ defmodule CodingAgent.Core.WorkspaceTest do
       assert sandbox.git_dir == "/git/wt"
       assert sandbox.git_common_dir == "/git/common"
     end
+
+    test "from_map/1 keeps recorded git metadata without re-reading the checkout", %{root: root} do
+      git_dir = Path.join(root, ".git")
+      File.mkdir_p!(git_dir)
+      sandbox = Sandbox.from_root(root)
+
+      assert sandbox.git_dir == Path.expand(git_dir)
+      File.rm_rf!(git_dir)
+
+      healed = Sandbox.from_map(sandbox)
+      assert healed.git_dir == Path.expand(git_dir)
+      assert healed.git_common_dir == Path.expand(git_dir)
+    end
   end
 
   describe "binding" do
@@ -145,6 +160,8 @@ defmodule CodingAgent.Core.WorkspaceTest do
       assert Binding.active([first, second], "b1").id == "b1"
       assert Binding.active([closed, second], nil).id == "b2"
       assert Binding.sandbox(first).id == "repo-a"
+      assert Binding.sandbox(first, "repo-a").id == "repo-a"
+      assert Binding.sandbox(first, "missing") == nil
       assert Binding.sandbox_root(first) == Path.expand(root)
     end
   end
@@ -185,6 +202,64 @@ defmodule CodingAgent.Core.WorkspaceTest do
       assert State.root(state) == Path.expand(root)
       assert State.workspace_root(state) == Path.expand(root)
       refute Map.has_key?(state, :scope_root)
+    end
+
+    test "repeated State root lookups do not re-read git metadata", %{root: root} do
+      git_dir = Path.join(root, ".git")
+      File.mkdir_p!(git_dir)
+
+      state =
+        State.new(
+          id: "state-stable-git",
+          context: ReqLLM.Context.new(),
+          model: "m",
+          status: :idle,
+          scope_root: root
+        )
+
+      assert State.sandbox(state).git_dir == Path.expand(git_dir)
+      File.rm_rf!(git_dir)
+
+      for _ <- 1..3 do
+        assert State.root(state) == Path.expand(root)
+        assert State.workspace(state).root == Path.expand(root)
+        assert State.sandbox(state).git_dir == Path.expand(git_dir)
+        assert State.sandbox(state, "missing") == nil
+      end
+    end
+
+    test "State.restore/1 heals a v2 snapshot with policy, mounts and scratch", %{root: root} do
+      policy = %{CodingAgent.Core.Permissions.load(nil, nil) | shell_mode: :ro}
+      base_policy = CodingAgent.Core.Permissions.load(nil, nil)
+      mounts = %{rw: ["/tmp/extra"], ro: ["/srv/data"], hide: []}
+
+      state =
+        State.new(
+          id: "state-v2-fields",
+          context: ReqLLM.Context.new(),
+          model: "m",
+          status: :idle,
+          scope_root: root,
+          policy: policy,
+          base_policy: base_policy,
+          mounts: mounts
+        )
+
+      old =
+        state
+        |> Map.from_struct()
+        |> Map.drop([:bindings, :current_binding_id])
+        |> Map.put(:scope_root, root)
+        |> Map.put(:__struct__, State)
+
+      assert {:ok, restored} = State.restore(old)
+      [sandbox] = State.sandboxes(restored)
+
+      assert sandbox.policy == policy
+      assert sandbox.base_policy == base_policy
+      assert sandbox.profile.mounts == mounts
+      assert sandbox.profile.shell_mode == :ro
+      assert sandbox.scratch == Session.Scratch.path("state-v2-fields", "local")
     end
 
     test "State.new/1 preserves an explicit workspace and sandbox list", %{root: root} do
@@ -253,6 +328,28 @@ defmodule CodingAgent.Core.WorkspaceTest do
       assert active.profile.shell_mode == :rw
       assert active.scratch == Session.Scratch.path(id, "repo-a")
       assert State.root(state) == Path.expand(root)
+    end
+
+    test "starting a session with bindings: [] and scope_root builds a binding", %{root: root} do
+      root = CodingAgent.TestScope.declare_window!(root)
+      id = "workspace-empty-bindings-#{System.unique_integer([:positive])}"
+
+      {:ok, _pid} =
+        CodingAgent.Core.Session.Supervisor.start_session(
+          id: id,
+          bindings: [],
+          scope_root: root,
+          model: "ollama:test-model",
+          test_mode: true
+        )
+
+      on_exit(fn -> Session.stop(id) end)
+
+      assert {:ok, state} = Session.state(id)
+      assert [%Binding{} = binding] = state.bindings
+      assert state.current_binding_id == binding.id
+      assert State.root(state) == Path.expand(root)
+      assert State.workspace_root(state) == Path.expand(root)
     end
   end
 end

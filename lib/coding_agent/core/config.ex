@@ -85,7 +85,7 @@ defmodule CodingAgent.Core.Config do
     layers = user.layers
 
     %__MODULE__{
-      root: Workspace.root(sandbox) || Workspace.root(workspace),
+      root: Workspace.root(workspace) || Workspace.root(sandbox),
       config: user.config,
       ui: user.ui,
       permissions: user.permissions,

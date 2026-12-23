@@ -486,13 +486,15 @@ defmodule CodingAgent.UI.Tui do
             {0, 0, 0, nil}
         end
 
+      {agent_workspace, agent_sandbox} = session_agent_context(effective_id)
+
       initial = %{
         session_id: effective_id,
         model: session_model,
-        # the sandbox root this session works in, mirrored for the sidebar
-        # heading (read once per mount, like the model and the effort — the
-        # render path must not call into the session per frame)
-        workspace_root: session_root(effective_id),
+        # the workspace root (not the active member checkout), mirrored for
+        # the sidebar heading (read once per mount, like the model and the
+        # effort — the render path must not call into the session per frame)
+        workspace_root: session_workspace_root(effective_id),
         sandbox_label: session_active_sandbox(effective_id),
         sandboxes: session_sandboxes(effective_id),
         # ADR 018 two slots:
@@ -519,11 +521,13 @@ defmodule CodingAgent.UI.Tui do
         # session broadcasts its own turn_started) so the just-typed
         # "you" footer can show the target agent immediately.
         turn_agents: session_turn_agents(effective_id),
-        primary_agents: primary_agent_names(session_root(effective_id)),
+        primary_agents: primary_agent_names(agent_workspace, agent_sandbox),
         # models per slot, resolved once per mount (not per frame — the
         # sidebar runs at poll cadence and must not hit the disk)
-        running_agent_model: agent_model(session_root(effective_id), session_agent(effective_id)),
-        next_agent_model: agent_model(session_root(effective_id), session_agent(effective_id)),
+        running_agent_model:
+          agent_model(agent_workspace, agent_sandbox, session_agent(effective_id)),
+        next_agent_model:
+          agent_model(agent_workspace, agent_sandbox, session_agent(effective_id)),
         session_usage:
           CodingAgent.Core.Session.Usage.from_map(restored && Map.get(restored, :usage)),
         # the round accounting, seeded from the snapshot and kept current
@@ -1012,9 +1016,9 @@ defmodule CodingAgent.UI.Tui do
   end
 
   # Export the selected session's display view to a file (ADR 020 S3).
-  # Destination: the session's sandbox root when it still exists (the work
-  # context, and where a human would look), else the state dir. The name
-  # is derived from the session id, which is already a safe filename.
+  # Destination: the session's workspace root when it still exists (the
+  # visible work context, and where a human would look), else the state dir.
+  # The name is derived from the session id, which is already a safe filename.
   defp export_selected(state, format) do
     case picker_selected(state) do
       nil ->
@@ -1061,7 +1065,7 @@ defmodule CodingAgent.UI.Tui do
   end
 
   # The picker's unfiltered source: the search results when a content
-  # query is committed, else the metadata listing for the sandbox.
+  # query is committed, else the metadata listing for the workspace.
   defp picker_source(state) do
     case Map.get(state, :picker_search) do
       query when is_binary(query) and query != "" ->
@@ -1183,8 +1187,8 @@ defmodule CodingAgent.UI.Tui do
 
   # `e` / `E`: export the SELECTED session as a readable transcript
   # (ADR 020 S3) — Markdown by default, JSON with shift. The file lands
-  # in the session's own sandbox root (where the work happened), named
-  # after the session id, so it sits beside the repo it describes.
+  # in the session's workspace root (where the work happens), named after
+  # the session id, so it sits beside the workspace it describes.
   defp handle_picker_key(%Event.Key{code: "e"}, %{picker_op: nil} = state) do
     export_selected(state, :markdown)
   end
@@ -1880,19 +1884,24 @@ defmodule CodingAgent.UI.Tui do
   defp pattern_text(%{key: k, mod: :none}), do: to_string(k)
   defp pattern_text(%{key: k, mod: mod}), do: "#{mod}-#{k}"
 
-  # switch session: popup listing the OTHER sessions for this cwd
+  # switch session: popup listing the OTHER sessions for this workspace
   # (plus the current one, marked). Keep-alive: the current session's
   # GenServer stays up in the supervisor; attach swaps the view.
   defp switch_session_popup(state) do
-    # the CURRENT session's scope is the cwd (picker_opts is nil
-    # outside picker mode)
-    root =
+    # List against the WORKSPACE root, not a member sandbox root or cwd:
+    # Store.list_in/1 filters on the persisted workspace_root column.
+    context =
       case Session.state(state.session_id) do
-        {:ok, st} -> CodingAgent.Core.Session.State.root(st) || File.cwd!()
-        _ -> File.cwd!()
+        {:ok, st} ->
+          CodingAgent.Core.Session.State.workspace(st) ||
+            CodingAgent.Core.Session.State.workspace_root(st) ||
+            CodingAgent.Core.Session.State.root(st) || File.cwd!()
+
+        _ ->
+          File.cwd!()
       end
 
-    sessions = Store.list_in(root)
+    sessions = Store.list_in(context)
 
     others =
       Enum.reject(sessions, fn %{id: id} -> id == state.session_id end)
@@ -2536,16 +2545,18 @@ defmodule CodingAgent.UI.Tui do
   end
 
   # `/export`: export the CURRENT session (unlike the picker's `e`,
-  # which exports the SELECTED one). Writes into the sandbox root and
+  # which exports the SELECTED one). Writes into the workspace root and
   # reports the path, matching `export_selected/2`'s output.
   defp export_current(state, format) do
-    fmt = if format in ["json", "md"], do: String.to_atom(format), else: :markdown
+    fmt = if format == "json", do: :json, else: :markdown
     id = state.session_id
 
     case CodingAgent.Core.Session.Export.data(id) do
       {:ok, data} ->
         {ext, body} = render_export(data, fmt)
-        path = Path.join(export_dir(%{workspace_root: session_root(id)}), "#{id}.#{ext}")
+
+        path =
+          Path.join(export_dir(%{workspace_root: session_workspace_root(id)}), "#{id}.#{ext}")
 
         case File.write(path, body) do
           :ok -> {:noreply, status_note(state, "exported #{id} → #{path}")}
@@ -4549,6 +4560,32 @@ defmodule CodingAgent.UI.Tui do
     end
   end
 
+  # The workspace directory (not a member checkout) for headings, listings
+  # and export destinations. Falls back to the active sandbox root for
+  # legacy/hand-built states without a workspace.
+  defp session_workspace_root(id) do
+    case Session.state(id) do
+      {:ok, st} ->
+        CodingAgent.Core.Session.State.workspace_root(st) ||
+          CodingAgent.Core.Session.State.root(st) || File.cwd!()
+
+      _ ->
+        File.cwd!()
+    end
+  end
+
+  # Agent definitions layer User < Workspace < Sandbox, so the TUI needs
+  # both contexts, not just the active checkout root.
+  defp session_agent_context(id) do
+    case Session.state(id) do
+      {:ok, st} ->
+        {CodingAgent.Core.Session.State.workspace(st), CodingAgent.Core.Session.State.sandbox(st)}
+
+      _ ->
+        {nil, nil}
+    end
+  end
+
   defp session_sandboxes(id) do
     case Session.state(id) do
       {:ok, st} ->
@@ -4595,8 +4632,8 @@ defmodule CodingAgent.UI.Tui do
   # selectable here too (the old `mode == :primary` filter silently
   # dropped them, so an unpinned definition never appeared), and `hidden`
   # ones never are.
-  defp primary_agent_names(workspace) do
-    case CodingAgent.Core.Agent.load(workspace) do
+  defp primary_agent_names(workspace, sandbox) do
+    case CodingAgent.Core.Agent.load(workspace, sandbox) do
       {:ok, agents} ->
         agents |> Enum.filter(&CodingAgent.Core.Agent.selectable?/1) |> Enum.map(& &1.name)
 
@@ -4608,10 +4645,10 @@ defmodule CodingAgent.UI.Tui do
   end
 
   # The agent's own model, or nil (the definition left it unset).
-  defp agent_model(_workspace, nil), do: nil
+  defp agent_model(_workspace, _sandbox, nil), do: nil
 
-  defp agent_model(workspace, name) do
-    case CodingAgent.Core.Agent.load(workspace) do
+  defp agent_model(workspace, sandbox, name) do
+    case CodingAgent.Core.Agent.load(workspace, sandbox) do
       {:ok, agents} ->
         case Enum.find(agents, &(&1.name == name)) do
           %{model: m} when is_binary(m) and m != "" -> m
@@ -4650,8 +4687,8 @@ defmodule CodingAgent.UI.Tui do
   # turn's agent and refresh the composer identity, keeping the running
   # slot's attribution while a turn streams (ADR 018).
   defp apply_agent_switch(state, name) do
-    scope = session_root(state.session_id)
-    next_model = agent_model(scope, name)
+    {workspace, sandbox} = session_agent_context(state.session_id)
+    next_model = agent_model(workspace, sandbox, name)
 
     case Session.set_agent(state.session_id, name) do
       {:ok, _} ->

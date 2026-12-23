@@ -90,6 +90,7 @@ defmodule CodingAgent.Core.Binding do
         :git_common_dir,
         :profile,
         :policy,
+        :base_policy,
         :scratch,
         :checkpoints
       ])
@@ -114,10 +115,21 @@ defmodule CodingAgent.Core.Binding do
     end
   end
 
-  @doc "The active binding in a list: `current_id`, else the newest open one."
+  @doc """
+  The active binding in a list: `current_id`, else the newest open one.
+
+  Bindings that are already structs are used as-is: healing happens at the
+  persistence boundary (`State.restore/1` / `State.new/1`), not on every
+  hot-path lookup.
+  """
   @spec active([t()], String.t() | nil) :: t() | nil
   def active(bindings, current_id \\ nil) when is_list(bindings) do
-    bindings = Enum.map(bindings, &from_map/1)
+    bindings =
+      if Enum.all?(bindings, &match?(%__MODULE__{}, &1)) do
+        bindings
+      else
+        Enum.map(bindings, &from_map/1)
+      end
 
     Enum.find(bindings, &(&1.id == current_id)) ||
       bindings |> Enum.reverse() |> Enum.find(&is_nil(&1.closed_at)) ||

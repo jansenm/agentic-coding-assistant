@@ -113,18 +113,7 @@ defmodule CodingAgent.Core.Session do
   and make reconciliation keep the wrong session's refs.
   """
   @spec new_id() :: String.t()
-  def new_id, do: "tui-" <> ulid()
-
-  # A ULID-shaped, lexicographically sortable id with 80 bits of entropy in
-  # the random suffix — enough that the cross-VM collision the integer
-  # counter allowed cannot happen. Pure Elixir, no dependency.
-  defp ulid do
-    ts = System.system_time(:millisecond)
-    <<r1::unsigned-40, r2::unsigned-40>> = :crypto.strong_rand_bytes(10)
-    base36(ts, 10) <> base36(r1, 8) <> base36(r2, 8)
-  end
-
-  defp base36(n, width), do: n |> Integer.to_string(36) |> String.pad_leading(width, "0")
+  def new_id, do: CodingAgent.Core.ID.new("tui")
 
   @doc """
   Returns the session's current state (messages, status).
@@ -940,20 +929,15 @@ defmodule CodingAgent.Core.Session do
 
   # Resolves the session's workspace context. A fresh session accepts either
   # a structured workspace/sandbox context or the legacy `:scope_root`; a
-  # resumed session carries its persisted binding list unchanged.
+  # resumed session carries its persisted binding list unchanged. An empty
+  # `:bindings` list falls through to the fresh-session path so a caller
+  # that passes `bindings: []` plus `scope_root:` still gets a binding.
   defp initial_context(opts) do
     cond do
-      Keyword.has_key?(opts, :bindings) ->
-        case Enum.map(Keyword.get(opts, :bindings) || [], &Binding.from_map/1) do
-          [] ->
-            root = Keyword.get(opts, :scope_root)
-            workspace = if is_binary(root), do: Workspace.from_root(root), else: nil
-            {workspace, root, [], nil}
-
-          bindings ->
-            binding = Binding.active(bindings, Keyword.get(opts, :current_binding_id))
-            {binding.workspace, context_root(binding), bindings, binding.id}
-        end
+      match?([_ | _], Keyword.get(opts, :bindings)) ->
+        bindings = Enum.map(Keyword.get(opts, :bindings), &Binding.from_map/1)
+        binding = Binding.active(bindings, Keyword.get(opts, :current_binding_id))
+        {binding.workspace, context_root(binding), bindings, binding.id}
 
       match?(%Binding{}, Keyword.get(opts, :binding)) ->
         binding = Binding.from_map(Keyword.get(opts, :binding))
@@ -1769,7 +1753,7 @@ defmodule CodingAgent.Core.Session do
   defp recompute_window(state) do
     snapshot =
       case State.sandbox(state) do
-        nil -> Config.snapshot(State.root(state))
+        nil -> Config.snapshot(State.workspace(state) || State.root(state))
         sandbox -> Config.snapshot(State.workspace(state), sandbox)
       end
 
@@ -1960,7 +1944,7 @@ defmodule CodingAgent.Core.Session do
   end
 
   defp legacy_take_checkpoint(state) do
-    depth = Config.checkpoint_depth(State.root(state))
+    depth = Config.checkpoint_depth(Config.snapshot(State.workspace(state), State.sandbox(state)))
 
     cond do
       depth == 0 or state.test_mode or state.depth > 0 ->
@@ -3029,7 +3013,10 @@ defmodule CodingAgent.Core.Session do
       Events.publish(state.id, {:tool_started, CodingAgent.Core.Tools.Task.name()})
     end)
 
-    cap = CodingAgent.Core.Config.subagent_concurrency(State.root(state))
+    cap =
+      CodingAgent.Core.Config.subagent_concurrency(
+        Config.snapshot(State.workspace(state), State.sandbox(state))
+      )
 
     Task.Supervisor.async_stream_nolink(
       task_supervisor(),
@@ -3303,8 +3290,10 @@ defmodule CodingAgent.Core.Session do
     context = Keyword.get(overrides, :context, state.context)
     tools = Keyword.get(overrides, :tools, current_tools(state))
 
+    config = Config.snapshot(State.workspace(state), State.sandbox(state))
+
     with {:ok, model_input, base_opts} <-
-           Request.build(model, state.provider_config, State.sandbox(state) || State.root(state)) do
+           Request.build(model, state.provider_config, config) do
       opts =
         base_opts
         |> Keyword.put(:tools, tools)
@@ -3456,8 +3445,9 @@ defmodule CodingAgent.Core.Session do
   # between attempts; every other failure ends the turn immediately, as
   # before.
   defp call_llm(state, overrides \\ []) do
-    retries = Config.provider_retries(State.sandbox(state) || State.root(state))
-    delay = Config.provider_retry_delay_ms(State.sandbox(state) || State.root(state))
+    config = Config.snapshot(State.workspace(state), State.sandbox(state))
+    retries = Config.provider_retries(config)
+    delay = Config.provider_retry_delay_ms(config)
     retry_llm(state, retries, delay, fn -> stream_attempt(state, overrides) end)
   end
 

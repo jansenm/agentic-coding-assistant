@@ -25,6 +25,7 @@ defmodule CodingAgent.Core.Session.Store do
         saved_at INTEGER,       -- unix seconds (list ordering, prune by age)
         model TEXT, status TEXT,
         workspace_root TEXT, workspace_name TEXT, project TEXT, binding_id TEXT,
+        scope_root TEXT,        -- legacy v1/v2 column only
         size_bytes INTEGER,     -- whole footprint incl. message rows (R13)
         state BLOB              -- the %State{} WITHOUT its context
       )
@@ -32,6 +33,12 @@ defmodule CodingAgent.Core.Session.Store do
                                             -- context message; compaction
                                             -- mutates THIS
       display(session_id, seq, kind, text, agent, meta)  -- immutable record
+
+  The v1 `CREATE TABLE` below still declares the legacy ``scope_root`` column;
+  migration v3 adds ``workspace_root``/``workspace_name``/``project``/
+  ``binding_id`` with ``ALTER TABLE`` and backfills ``workspace_root`` from
+  ``scope_root``. New saves write the workspace/binding columns and leave
+  ``scope_root`` unused.
 
   The **agent view** (the context the next request is built from) is one
   `messages` row per `ReqLLM.Message`, each that message's exact
@@ -138,6 +145,9 @@ defmodule CodingAgent.Core.Session.Store do
     ]
   end
 
+  # The v1 DDL is historical and must stay unchanged (migrations are append
+  # only). `scope_root` is the legacy column here; migrate_v3/1 adds the
+  # workspace/binding columns above with ALTER TABLE and backfills them.
   @schema """
   CREATE TABLE IF NOT EXISTS sessions (
     id             TEXT PRIMARY KEY,

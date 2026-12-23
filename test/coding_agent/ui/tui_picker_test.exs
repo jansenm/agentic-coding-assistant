@@ -110,6 +110,77 @@ defmodule CodingAgent.UI.TuiPickerTest do
     refute Process.alive?(pid)
   end
 
+  test "picker, export and sidebar use the workspace root, not the member checkout", %{root: root} do
+    ws_root = Path.join(root, "workspace-#{System.unique_integer([:positive])}")
+    member_root = Path.join(ws_root, "alpha")
+    File.mkdir_p!(member_root)
+    on_exit(fn -> File.rm_rf!(ws_root) end)
+
+    id = "pick-member-#{System.unique_integer([:positive])}"
+
+    workspace =
+      CodingAgent.Core.Workspace.new(name: "workspace", project: "proj", root: ws_root)
+
+    sandbox =
+      CodingAgent.Core.Workspace.Sandbox.from_root(member_root,
+        id: "repo-a",
+        repo: "alpha",
+        member: "alpha",
+        name: "alpha"
+      )
+
+    :ok =
+      CodingAgent.Core.Session.Store.save(
+        CodingAgent.Core.Session.State.new(
+          id: id,
+          context: ReqLLM.Context.new(),
+          model: "m",
+          status: :idle,
+          workspace: workspace,
+          sandboxes: [sandbox]
+        )
+      )
+
+    pid =
+      start_supervised!(%{
+        id: String.to_atom("tui-#{System.unique_integer([:positive])}"),
+        start:
+          {CodingAgent.UI.Tui, :start_link,
+           [
+             [
+               name: nil,
+               test_mode: {100, 30},
+               picker: true,
+               workspace: workspace,
+               scope_root: member_root,
+               scope: member_root
+             ]
+           ]}
+      })
+
+    st = sync(pid)
+    assert Enum.map(st.picker, & &1.id) == [id]
+
+    key(pid, "e")
+    exported = Path.join(ws_root, "#{id}.md")
+    wait_until(fn -> File.exists?(exported) end)
+    refute File.exists?(Path.join(member_root, "#{id}.md"))
+
+    key(pid, "enter")
+    st2 = sync(pid)
+
+    assert st2.session_id == id
+    assert st2.workspace_root == Path.expand(ws_root)
+    assert st2.sandbox_label == "alpha"
+    assert Enum.join(buffer(pid), "\n") =~ "#{Path.basename(ws_root)} / alpha"
+
+    File.rm!(exported)
+    Enum.each(String.graphemes("/export"), &key(pid, &1))
+    key(pid, "enter", ["ctrl"])
+    wait_until(fn -> File.exists?(exported) end)
+    refute File.exists?(Path.join(member_root, "#{id}.md"))
+  end
+
   test "no sessions in cwd -> no picker, fresh session", %{root: root} do
     empty = Path.join(root, "empty-subdir")
     File.mkdir_p!(empty)

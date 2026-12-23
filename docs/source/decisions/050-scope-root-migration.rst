@@ -44,8 +44,10 @@ through the same ``State.restore/1`` path:
 - the binding id is deterministic from the session id
   (``binding-<session-id>``), so loading the same old row twice before a
   save does not invent different identities;
-- existing ``checkpoints`` are mirrored into the sandbox, and scratch is
-  derived from the session id when the sandbox is built;
+- existing ``checkpoints`` are mirrored into the sandbox, scratch is derived
+  from the session id when the sandbox is built, and the v2 ``policy``,
+  ``base_policy`` and ``mounts`` are carried into the sandbox and its
+  profile (mounts + shell mode);
 - no v2 field is written back by the migration itself. The next save writes
   v3.
 

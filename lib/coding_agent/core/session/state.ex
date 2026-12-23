@@ -570,12 +570,38 @@ defmodule CodingAgent.Core.Session.State do
 
   defp legacy_binding(root, state) do
     session_id = Map.get(state, :id)
+    policy = Map.get(state, :policy)
+    base_policy = Map.get(state, :base_policy) || policy
+    mounts = Map.get(state, :mounts) || CodingAgent.Core.Sandbox.Mounts.empty()
+
+    shell_mode =
+      case policy do
+        %CodingAgent.Core.Permissions{} = policy ->
+          CodingAgent.Core.Permissions.shell_mode(policy)
+
+        _ ->
+          :rw
+      end
+
+    profile = %{
+      mounts: mounts,
+      shell_mode: shell_mode,
+      workspace_root: Path.expand(root),
+      ownership: "owned",
+      role: nil,
+      read_only: false
+    }
 
     Binding.for_root(root,
       id: "binding-" <> to_string(session_id || "legacy"),
       checkpoints: Map.get(state, :checkpoints, []),
-      scratch: if(is_binary(session_id), do: CodingAgent.Core.Session.Scratch.path(session_id)),
-      policy: Map.get(state, :policy)
+      scratch:
+        if(is_binary(session_id),
+          do: CodingAgent.Core.Session.Scratch.path(session_id, "local")
+        ),
+      policy: policy,
+      base_policy: base_policy,
+      profile: profile
     )
   end
 

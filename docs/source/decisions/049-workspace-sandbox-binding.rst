@@ -77,13 +77,25 @@ second truth.
 Config/UserConfig, ProjectMemory, Prompt, Request, Gate, ToolRunner,
 Checkpoint, Sandbox/Bwrap, TUI and Subagents consume the workspace context
 through ``Core.Workspace.root/1``. That function accepts a
-``Core.Workspace``, a member sandbox, a binding, or a legacy path string;
-the string form is the compatibility bridge, not a second model. Session
-start accepts ``:workspace``/``:sandboxes``/``:bindings`` or the legacy
-``:scope_root`` and creates a binding for a fresh session. A resumed
+``Core.Workspace``, a member sandbox, a binding, a map with ``:root``, or a
+legacy path string; the string form is the compatibility bridge, not a
+second model. Session start accepts ``:workspace``/``:sandboxes``/``:bindings``
+or the legacy ``:scope_root`` and creates a binding for a fresh session. An
+empty ``:bindings`` list falls through to that fresh-session path. A resumed
 session keeps its persisted binding list. Subagents get their parent's
 workspace and sandboxes; TUI and export expose workspace/binding metadata
 instead of a scope path.
+
+The root boundary is explicit: workspace-level config, ``AGENTS.md``, the
+base prompt, session listing and export destinations use the **workspace
+root**; tools, gate path checks, checkpoints and Bwrap use the active
+**sandbox root**. ``State.root/1`` is the active sandbox root (the
+single-sandbox compatibility bridge), ``State.workspace_root/1`` is the
+workspace directory, and the sidebar combines the workspace heading with
+the active sandbox label. ``Workspace.from_map/1`` / ``Sandbox.from_map/1``
+are pure data heals: they never re-read git metadata. Healing happens at
+the persistence boundary (``State.restore/1`` / ``State.new/1``), so hot
+path lookups reuse the stored structs.
 
 **4. Multi-sandbox behaviour is deliberately later.**
 

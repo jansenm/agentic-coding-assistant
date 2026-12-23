@@ -257,6 +257,45 @@ defmodule CodingAgent.Core.WorkspaceMultiTest do
       assert prompt =~ "ALPHA-RULE"
     end
 
+    test "workspace config, memory, listing and export use the workspace root" do
+      fx = workspace_fixture("multi-workspace-root")
+      File.mkdir_p!(Path.join(fx.ws_root, ".coding-agent"))
+
+      File.write!(Path.join(fx.ws_root, ".coding-agent/config.toml"), "context_window = 400000\n")
+
+      File.write!(Path.join(fx.ws_root, "AGENTS.md"), "WS-AGENTS\n")
+
+      id = "multi-workspace-root-#{System.unique_integer([:positive])}"
+
+      {:ok, _} =
+        CodingAgent.Core.Session.Supervisor.start_session(
+          id: id,
+          workspace: fx.workspace,
+          sandboxes: [fx.a, fx.b],
+          test_mode: true
+        )
+
+      on_exit(fn -> Session.stop(id) end)
+
+      {:ok, state} = Session.state(id)
+
+      assert state.context_window == 400_000
+      assert State.workspace_root(state) == Path.expand(fx.ws_root)
+      assert State.root(state) == Path.expand(fx.a_root)
+
+      [system | _] = ReqLLM.Context.to_list(state.context)
+      prompt = Enum.map_join(system.content, "", &(&1.text || ""))
+      assert prompt =~ "Workspace root: #{Path.expand(fx.ws_root)}"
+      assert prompt =~ "WS-AGENTS"
+
+      :ok = CodingAgent.Core.Session.Store.save(state)
+
+      assert Enum.any?(CodingAgent.Core.Session.Store.list_in(fx.workspace), &(&1.id == id))
+      assert CodingAgent.Core.Session.Store.list_in(fx.a) == []
+      assert {:ok, export} = CodingAgent.Core.Session.Export.data(id)
+      assert export.workspace_root == Path.expand(fx.ws_root)
+    end
+
     test "gate resolves the explicit repo and refuses invalid targets with the sandbox list" do
       fx = workspace_fixture("multi-gate", ownership_b: "borrowed")
       id = "multi-gate-#{System.unique_integer([:positive])}"

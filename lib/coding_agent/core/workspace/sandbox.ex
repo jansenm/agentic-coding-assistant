@@ -70,25 +70,36 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
     root = expand_root(Map.get(opts, :root))
     {git_dir, git_common_dir} = git_metadata(root)
 
+    build(
+      opts,
+      Map.get(opts, :git_dir) || git_dir,
+      Map.get(opts, :git_common_dir) || git_common_dir
+    )
+  end
+
+  # Builds the struct from already-resolved fields. `new/1` resolves the
+  # checkout metadata from disk; `from_map/1` only heals a persisted shape
+  # and must not re-read the filesystem or overwrite the recorded git dirs.
+  defp build(fields, git_dir, git_common_dir) do
     %__MODULE__{
-      id: Map.get(opts, :id),
-      repo: Map.get(opts, :repo),
-      member: Map.get(opts, :member),
-      name: Map.get(opts, :name),
-      root: root,
-      ownership: Map.get(opts, :ownership) || "owned",
-      role: Map.get(opts, :role),
-      branch: Map.get(opts, :branch),
-      ref: Map.get(opts, :ref),
-      base: Map.get(opts, :base),
-      head_sha: Map.get(opts, :head_sha),
-      git_dir: Map.get(opts, :git_dir) || git_dir,
-      git_common_dir: Map.get(opts, :git_common_dir) || git_common_dir,
-      profile: Map.get(opts, :profile),
-      policy: Map.get(opts, :policy),
-      base_policy: Map.get(opts, :base_policy),
-      scratch: Map.get(opts, :scratch),
-      checkpoints: List.wrap(Map.get(opts, :checkpoints))
+      id: Map.get(fields, :id),
+      repo: Map.get(fields, :repo),
+      member: Map.get(fields, :member),
+      name: Map.get(fields, :name),
+      root: expand_root(Map.get(fields, :root)),
+      ownership: Map.get(fields, :ownership) || "owned",
+      role: Map.get(fields, :role),
+      branch: Map.get(fields, :branch),
+      ref: Map.get(fields, :ref),
+      base: Map.get(fields, :base),
+      head_sha: Map.get(fields, :head_sha),
+      git_dir: git_dir,
+      git_common_dir: git_common_dir,
+      profile: Map.get(fields, :profile),
+      policy: Map.get(fields, :policy),
+      base_policy: Map.get(fields, :base_policy),
+      scratch: Map.get(fields, :scratch),
+      checkpoints: List.wrap(Map.get(fields, :checkpoints))
     }
   end
 
@@ -158,21 +169,26 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
     )
   end
 
-  @doc "Heals a persisted/map shape into a sandbox struct (defaults filled)."
+  @doc """
+  Heals a persisted/map shape into a sandbox struct (defaults filled). The
+  recorded `git_dir`/`git_common_dir` are kept as-is: healing is a pure
+  data operation and never touches the checkout on disk.
+  """
   @spec from_map(t() | map() | nil) :: t()
   def from_map(nil), do: %__MODULE__{}
 
   def from_map(%__MODULE__{} = sandbox) do
-    sandbox
-    |> Map.from_struct()
-    |> Map.take(Map.keys(%__MODULE__{}))
-    |> new()
+    fields =
+      sandbox
+      |> Map.from_struct()
+      |> Map.take(Map.keys(%__MODULE__{}))
+
+    build(fields, Map.get(fields, :git_dir), Map.get(fields, :git_common_dir))
   end
 
   def from_map(sandbox) when is_map(sandbox) do
-    sandbox
-    |> Map.take(Map.keys(%__MODULE__{}) -- [:__struct__])
-    |> new()
+    fields = Map.take(sandbox, Map.keys(%__MODULE__{}) -- [:__struct__])
+    build(fields, Map.get(fields, :git_dir), Map.get(fields, :git_common_dir))
   end
 
   @doc "Whether the sandbox ownership is one the model knows."

@@ -168,7 +168,8 @@ defmodule CodingAgent.Core.Session.Subagent do
   defp child_model(_parent, %Agent{model: model}) when is_binary(model) and model != "", do: model
 
   defp child_model(parent, _definition) do
-    Config.subagent_model(State.root(parent)) || State.effective_model(parent)
+    Config.subagent_model(Config.snapshot(State.workspace(parent), State.sandbox(parent))) ||
+      State.effective_model(parent)
   end
 
   # -- The result -------------------------------------------------------------
@@ -222,7 +223,7 @@ defmodule CodingAgent.Core.Session.Subagent do
   # -- Definitions ------------------------------------------------------------
 
   defp find_definition(parent, type) do
-    case Config.agents(State.root(parent)) do
+    case Config.agents(State.workspace(parent), State.sandbox(parent)) do
       {:ok, definitions} ->
         case Enum.find(definitions, &(&1.name == type)) do
           nil ->
