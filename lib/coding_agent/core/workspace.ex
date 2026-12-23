@@ -12,10 +12,11 @@ defmodule CodingAgent.Core.Workspace do
   It is **not** a git checkout; the checkouts are `Workspace.Sandbox`
   entries inside a `Binding`.
 
-  `from_root/1` is the single-sandbox compatibility bridge: it turns the
+  `from_root/1` is the single-sandbox compatibility fallback: it turns the
   directory a session was started in into a workspace with that root.
-  Phase 04 step 3 replaces/extends that fallback with a Gitspace manifest;
-  the rest of the core already reads the workspace root through `root/1`.
+  `Core.Workspace.Manifest` consumes the Gitspace manifest JSON and
+  `Core.Workspace.Resolver` resolves manifest/env/fallback at the host edge;
+  the rest of the core reads the workspace root through `root/1`.
   """
 
   alias CodingAgent.Core.Workspace.Sandbox
@@ -37,6 +38,7 @@ defmodule CodingAgent.Core.Workspace do
           labels: [String.t()],
           description: String.t() | nil,
           members: [map()],
+          shape: [map()],
           manifest_hash: String.t() | nil
         }
 
@@ -48,6 +50,7 @@ defmodule CodingAgent.Core.Workspace do
             labels: [],
             description: nil,
             members: [],
+            shape: [],
             manifest_hash: nil
 
   @doc "Builds a workspace from keyword/map options."
@@ -64,6 +67,7 @@ defmodule CodingAgent.Core.Workspace do
       labels: List.wrap(Map.get(opts, :labels)),
       description: Map.get(opts, :description),
       members: List.wrap(Map.get(opts, :members)),
+      shape: List.wrap(Map.get(opts, :shape)),
       manifest_hash: Map.get(opts, :manifest_hash)
     }
   end
@@ -71,8 +75,8 @@ defmodule CodingAgent.Core.Workspace do
   @doc """
   The single-directory fallback workspace: a root, its basename as the name,
   and a marker path only when a `.gitspace.json` actually exists there. No
-  marker parsing happens here — the host supplies the manifest (phase 03/04
-  step 3).
+  marker parsing happens here — `Core.Workspace.Manifest` consumes the
+  host-supplied Gitspace manifest JSON.
   """
   @spec from_root(String.t() | nil) :: t()
   def from_root(nil), do: %__MODULE__{}
@@ -112,6 +116,21 @@ defmodule CodingAgent.Core.Workspace do
   @doc "Like `root/1`, but a missing root resolves to the current directory."
   @spec root!(context()) :: String.t()
   def root!(context), do: root(context) || File.cwd!()
+
+  @doc """
+  Builds a workspace and its sandboxes from a Gitspace manifest map/envelope
+  (delegates to `Core.Workspace.Manifest`).
+  """
+  @spec from_manifest(map()) ::
+          {:ok, %{workspace: t(), sandboxes: [Sandbox.t()]}} | {:error, map()}
+  def from_manifest(manifest), do: CodingAgent.Core.Workspace.Manifest.from_map(manifest)
+
+  @doc """
+  Resolves the session's workspace context from an explicit manifest, the
+  `GITSPACE_*` environment or the single-directory fallback.
+  """
+  @spec detect(keyword()) :: {:ok, map()} | {:error, term()}
+  def detect(opts \\ []), do: CodingAgent.Core.Workspace.Resolver.resolve(opts)
 
   @doc """
   The distinct roots of a workspace context plus optional sandbox/list:

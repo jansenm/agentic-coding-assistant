@@ -181,6 +181,75 @@ defmodule CodingAgent.UI.TuiPickerTest do
     refute File.exists?(Path.join(member_root, "#{id}.md"))
   end
 
+  test "a fresh TUI session receives the resolved workspace and member sandboxes" do
+    ws_root = CodingAgent.TestScope.root!("tui-ws")
+    a_root = Path.join(ws_root, "alpha")
+    b_root = Path.join(ws_root, "beta")
+    File.mkdir_p!(a_root)
+    File.mkdir_p!(b_root)
+    File.write!(Path.join(ws_root, "AGENTS.md"), "WS-TUI-RULE\n")
+
+    workspace =
+      CodingAgent.Core.Workspace.new(
+        name: "demo@topic",
+        project: "demo",
+        topic: "topic",
+        root: ws_root
+      )
+
+    a =
+      CodingAgent.Core.Workspace.Sandbox.from_root(a_root,
+        id: "alpha",
+        repo: "alpha",
+        member: "alpha",
+        name: "alpha"
+      )
+
+    b =
+      CodingAgent.Core.Workspace.Sandbox.from_root(b_root,
+        id: "repo-b",
+        repo: "beta",
+        member: "beta",
+        name: "beta"
+      )
+
+    pid =
+      start_supervised!(%{
+        id: String.to_atom("tui-ws-#{System.unique_integer([:positive])}"),
+        start:
+          {CodingAgent.UI.Tui, :start_link,
+           [
+             [
+               name: nil,
+               test_mode: {100, 30},
+               workspace: workspace,
+               sandboxes: [a, b],
+               scope_root: a_root
+             ]
+           ]}
+      })
+
+    st = sync(pid)
+    assert st.session_id != nil
+    assert st.workspace_root == Path.expand(ws_root)
+    assert st.sandbox_label == "alpha"
+
+    {:ok, state} = CodingAgent.Core.Session.state(st.session_id)
+
+    assert Enum.map(CodingAgent.Core.Session.State.sandboxes(state), & &1.id) == [
+             "alpha",
+             "repo-b"
+           ]
+
+    assert CodingAgent.Core.Session.State.root(state) == Path.expand(a_root)
+
+    [system | _] = ReqLLM.Context.to_list(state.context)
+    prompt = Enum.map_join(system.content, "", &(&1.text || ""))
+    assert prompt =~ "WS-TUI-RULE"
+    assert prompt =~ "repo: alpha"
+    assert prompt =~ "repo: beta"
+  end
+
   test "no sessions in cwd -> no picker, fresh session", %{root: root} do
     empty = Path.join(root, "empty-subdir")
     File.mkdir_p!(empty)

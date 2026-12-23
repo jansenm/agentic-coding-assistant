@@ -195,6 +195,22 @@ defmodule CodingAgent.UI.Tui do
     end
   end
 
+  # The member sandboxes supplied by the resolved workspace context (manifest
+  # or env fallback). Plain single-directory sessions carry none and let the
+  # session build its single-sandbox compatibility bridge.
+  defp mount_sandboxes(opts) do
+    case Keyword.get(opts, :sandboxes) do
+      list when is_list(list) and list != [] ->
+        Enum.map(list, &CodingAgent.Core.Workspace.Sandbox.from_map/1)
+
+      %CodingAgent.Core.Workspace.Sandbox{} = sandbox ->
+        [CodingAgent.Core.Workspace.Sandbox.from_map(sandbox)]
+
+      _ ->
+        nil
+    end
+  end
+
   # deferred start: the picker deferred session creation; run it now.
   # resume: the SELECTED (visible) session re-runs mount_session with
   # that id AND resume_id (start_session loads the snapshot); fresh: no
@@ -669,14 +685,21 @@ defmodule CodingAgent.UI.Tui do
   # it with warning + in-session pick. `notice` (a failed resume) is
   # carried up to render as an info line.
   defp start_fresh(id, opts, notice) do
-    case CodingAgent.model() do
+    workspace = mount_workspace(opts)
+    sandboxes = mount_sandboxes(opts)
+
+    snapshot =
+      CodingAgent.Core.Config.snapshot(workspace, List.first(sandboxes || []))
+
+    case CodingAgent.Core.Config.model(snapshot) do
       nil ->
         {:error, {:no_model, CodingAgent.Core.Config.no_model_message()}}
 
       model ->
         case Supervisor.start_session(
                id: id,
-               workspace: mount_workspace(opts),
+               workspace: workspace,
+               sandboxes: sandboxes,
                model: model,
                agent: Keyword.get(opts, :agent),
                # the TUI can answer a mid-turn question: at the round

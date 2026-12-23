@@ -43,7 +43,7 @@ defmodule CodingAgent.CLI do
 
     {parsed, args} =
       OptionParser.parse!(argv,
-        strict: [resume: :string, agent: :string, store: :string],
+        strict: [resume: :string, agent: :string, store: :string, workspace_manifest: :string],
         aliases: [r: :resume]
       )
 
@@ -57,23 +57,62 @@ defmodule CodingAgent.CLI do
         _ -> nil
       end
 
-    if CodingAgent.model() == nil do
-      IO.puts(:stderr, CodingAgent.Core.Config.no_model_message())
-      halt.(1)
-    else
-      tui_opts =
-        [
-          initial_prompt: prompt,
-          workspace: CodingAgent.Core.Workspace.from_root(File.cwd!()),
-          mouse_capture: true
-        ]
-        |> maybe_resume(parsed[:resume])
-        |> maybe_agent(parsed[:agent])
+    case resolve_workspace(parsed) do
+      {:error, reason} ->
+        IO.puts(:stderr, format_workspace_error(reason))
+        halt.(1)
 
-      {:ok, tui} = CodingAgent.UI.Tui.start_link(tui_opts)
-      await_tui(tui, halt)
+      {:ok, context} ->
+        snapshot =
+          CodingAgent.Core.Config.snapshot(
+            context.workspace,
+            List.first(context.sandboxes)
+          )
+
+        if CodingAgent.Core.Config.model(snapshot) == nil do
+          IO.puts(:stderr, CodingAgent.Core.Config.no_model_message())
+          halt.(1)
+        else
+          tui_opts =
+            [
+              initial_prompt: prompt,
+              workspace: context.workspace,
+              sandboxes: context.sandboxes,
+              mouse_capture: true
+            ]
+            |> maybe_resume(parsed[:resume])
+            |> maybe_agent(parsed[:agent])
+
+          {:ok, tui} = CodingAgent.UI.Tui.start_link(tui_opts)
+          await_tui(tui, halt)
+        end
     end
   end
+
+  @doc false
+  @spec resolve_workspace(keyword()) ::
+          {:ok, CodingAgent.Core.Workspace.Resolver.resolved()} | {:error, term()}
+  def resolve_workspace(parsed) do
+    opts =
+      case parsed[:workspace_manifest] do
+        nil -> [cwd: File.cwd!()]
+        path -> [cwd: File.cwd!(), manifest_path: path]
+      end
+
+    CodingAgent.Core.Workspace.Resolver.resolve(opts)
+  end
+
+  defp format_workspace_error(%{message: message} = error) do
+    hint =
+      case Map.get(error, :hint) do
+        text when is_binary(text) and text != "" -> "\n#{text}"
+        _ -> ""
+      end
+
+    "workspace context error (#{Map.get(error, :code)}): #{message}#{hint}"
+  end
+
+  defp format_workspace_error(reason), do: "workspace context error: #{inspect(reason)}"
 
   @doc """
   Wait for the TUI to stop, then take the VM down with it.

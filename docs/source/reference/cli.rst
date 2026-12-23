@@ -39,12 +39,21 @@ Options
        ``[stores]`` or a filesystem path. Equivalent to setting
        ``AGENT_STORE`` (see below). The store is pinned before the UI
        mounts, so the picker, the log path and every session read agree.
+   * - ``--workspace-manifest <path>``
+     - Use this ``gitspace workspace manifest --json`` file as the session's
+       workspace and sandbox list instead of resolving one automatically.
 
-The working directory the task is invoked in becomes the session's
-workspace/sandbox root (ADR 030/049): file tools and the sandbox are bounded
-to it, and project config / ``AGENTS.md`` are resolved relative to it. A
-sandbox inside a git checkout resolves repository-level config and ``.git``
-up to the repo root; the sandbox root itself stays the working directory.
+The workspace context is resolved before the TUI mounts (ADR 052): an
+explicit ``--workspace-manifest`` or ``CODING_AGENT_WORKSPACE_MANIFEST`` /
+``AGENT_WORKSPACE_MANIFEST`` wins; otherwise the host asks
+``gitspace workspace manifest --json`` for the current directory, falls back
+to ``GITSPACE_*`` context variables when the CLI is unavailable, and finally
+uses a single-directory workspace when no Gitspace context exists. In a
+manifest workspace the workspace root is the workspace directory while each
+member checkout is its own sandbox; file tools and the sandbox are bounded to
+the target sandbox. A sandbox inside a git checkout resolves repository-level
+config and ``.git`` up to the repo root; the sandbox root itself stays the
+member checkout.
 
 Environment variables
 ---------------------

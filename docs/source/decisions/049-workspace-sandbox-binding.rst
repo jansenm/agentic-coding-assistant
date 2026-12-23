@@ -40,7 +40,7 @@ Decision
 
 ``Core.Workspace``
   ``name, project, topic, root, marker_path, labels, description, members,
-  manifest_hash``. It is not a git checkout. The single-directory fallback is
+  shape, manifest_hash``. It is not a git checkout. The single-directory fallback is
   ``Workspace.from_root/1``: basename as name, the directory as root, and a
   marker path only when ``.gitspace.json`` exists there. Manifest parsing
   remains host-side (phase 03); the struct is ready to receive it in step 3.
