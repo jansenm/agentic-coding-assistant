@@ -32,6 +32,7 @@ defmodule CodingAgent.Core.Session.Transition do
   """
 
   alias CodingAgent.Core.{Agent, Binding, Config, Exec, Permissions, Repo, Workspace}
+  alias CodingAgent.Core.Handoff.Artifact
   alias CodingAgent.Core.Session.{Prompt, Scratch, State, Subagent, Timing, Usage}
   alias CodingAgent.Core.Tools.Git
   alias CodingAgent.Core.Workspace.{Manifest, Sandbox, WriterLock}
@@ -218,6 +219,95 @@ defmodule CodingAgent.Core.Session.Transition do
       }
 
       {:ok, new_state, meta}
+    end
+  end
+
+  @doc """
+  Builds a fresh target-workspace session state for a reviewed handoff
+  artifact (phase 04 step 5). Copies NOTHING from the source session: target
+  config/AGENTS/permissions/agent/prompt and a new context containing only
+  the target system prompt plus the artifact as untrusted user context.
+  Claims the target writer lock for the new session id.
+  """
+  @spec handoff(Artifact.t(), keyword()) :: {:ok, State.t(), meta()} | {:error, term()}
+  def handoff(%Artifact{} = artifact, opts) when is_list(opts) do
+    do_handoff(artifact, opts)
+  rescue
+    error -> {:error, {:transition_failed, Exception.message(error)}}
+  end
+
+  defp do_handoff(%Artifact{} = artifact, opts) do
+    new_id = Keyword.get(opts, :id) || CodingAgent.Core.ID.new("tui")
+    opts = Keyword.put(opts, :id, new_id)
+
+    with {:ok, workspace, sandboxes} <- target_context(opts),
+         :ok <- validate_handoff_project(artifact, workspace),
+         :ok <- validate_handoff_target(workspace, sandboxes),
+         {:ok, built} <- safe_build_handoff(artifact, workspace, sandboxes, new_id, opts),
+         :ok <- claim_locks(new_id, sandboxes, self(), except: nil) do
+      first = hd(built.sandboxes)
+      handoff_message = Artifact.context_message(artifact)
+
+      context =
+        ReqLLM.Context.new([
+          ReqLLM.Context.system(built.system_prompt),
+          ReqLLM.Context.user(handoff_message)
+        ])
+
+      state =
+        State.new(
+          id: new_id,
+          context: context,
+          model: built.model,
+          status: :idle,
+          bindings: [built.binding],
+          current_binding_id: built.binding.id,
+          policy: first.policy,
+          base_policy: first.base_policy,
+          provider_config: built.base_snapshot.providers,
+          mounts: first.profile.mounts || built.base_snapshot.mounts,
+          agent: built.agent,
+          base_prompt: built.base_prompt,
+          prompt_override: nil,
+          checkpoints: [],
+          max_tool_rounds: built.config.max_tool_rounds,
+          reasoning_effort: built.config.reasoning_effort,
+          context_window: built.config.context_window,
+          compaction_soft_limit: built.config.compaction_soft_limit,
+          compaction_hard_limit: built.config.compaction_hard_limit,
+          context_window_source: built.config.context_window_source,
+          subagents: built.config.subagents,
+          todos: [],
+          turn_agents: [],
+          title: artifact.title,
+          parent_session_id: artifact.source_session_id,
+          lineage_kind: :handoff,
+          forked_workspace: nil,
+          handoff_id: artifact.id,
+          handoff_source_workspace: artifact.source_workspace,
+          handoff_source_project: artifact.source_project,
+          usage: Usage.new(),
+          timing: Timing.new(),
+          depth: 0,
+          persist?: true,
+          test_mode: Keyword.get(opts, :test_mode, false)
+        )
+
+      meta = %{
+        operation: :handoff,
+        artifact_id: artifact.id,
+        session_id: new_id,
+        parent_session_id: artifact.source_session_id,
+        source_workspace: artifact.source_workspace,
+        source_project: artifact.source_project,
+        to_binding_id: built.binding.id,
+        workspace: workspace.name,
+        workspace_root: Workspace.root(workspace),
+        project: workspace.project,
+        active_sandbox: Sandbox.label(first)
+      }
+
+      {:ok, state, meta}
     end
   end
 
@@ -416,6 +506,61 @@ defmodule CodingAgent.Core.Session.Transition do
         {:error, {:target_not_found, root}}
     end
   end
+
+  defp validate_handoff_project(%Artifact{} = artifact, %Workspace{} = workspace) do
+    expected = artifact.target_project
+    actual = workspace.project
+
+    cond do
+      blank?(expected) ->
+        :ok
+
+      expected == actual ->
+        :ok
+
+      true ->
+        {:error, {:conflict, :target_project_mismatch, %{expected: expected, actual: actual}}}
+    end
+  end
+
+  defp validate_handoff_target(%Workspace{} = workspace, sandboxes) do
+    with :ok <- validate_workspace_root(workspace),
+         :ok <- validate_sandboxes_for_handoff(workspace, sandboxes),
+         :ok <- validate_sandbox_roots(sandboxes) do
+      :ok
+    end
+  end
+
+  defp validate_sandboxes_for_handoff(%Workspace{} = workspace, sandboxes) do
+    ws_root = Workspace.root(workspace)
+    shape = workspace.shape || []
+    members = if is_list(workspace.members), do: workspace.members, else: []
+
+    with :ok <- validate_sandbox_entries(sandboxes, ws_root) do
+      cond do
+        valid_shape?(shape) ->
+          with :ok <- validate_sandboxes_against_shape(workspace, sandboxes),
+               :ok <- validate_sandboxes_against_members(workspace, sandboxes) do
+            :ok
+          end
+
+        members != [] ->
+          validate_sandboxes_against_members(workspace, sandboxes)
+
+        fallback_handoff_sandbox?(sandboxes, ws_root) ->
+          :ok
+
+        true ->
+          {:error, {:invalid_target, :unknown_workspace_shape}}
+      end
+    end
+  end
+
+  defp fallback_handoff_sandbox?([sandbox], ws_root) do
+    Path.expand(Sandbox.root(sandbox) || "") == Path.expand(ws_root)
+  end
+
+  defp fallback_handoff_sandbox?(_sandboxes, _ws_root), do: false
 
   defp validate_sandboxes(%Workspace{} = workspace, sandboxes) do
     ws_root = Workspace.root(workspace)
@@ -725,6 +870,142 @@ defmodule CodingAgent.Core.Session.Transition do
   end
 
   # -- Binding building --------------------------------------------------------
+
+  defp safe_build_handoff(artifact, workspace, sandboxes, session_id, opts) do
+    try do
+      build_handoff(artifact, workspace, sandboxes, session_id, opts)
+    rescue
+      error ->
+        {:error, {:invalid_target, {:target_config_error, Exception.message(error)}}}
+    catch
+      kind, reason ->
+        {:error, {:invalid_target, {:target_config_error, {kind, reason}}}}
+    end
+  end
+
+  defp build_handoff(_artifact, workspace, raw_sandboxes, session_id, opts) do
+    binding_id = Keyword.get(opts, :binding_id) || CodingAgent.Core.ID.new("binding")
+
+    with :ok <- validate_id_segment(session_id, :session_id),
+         :ok <- validate_id_segment(binding_id, :binding_id) do
+      first_sandbox = hd(raw_sandboxes)
+      base_snapshot = Config.snapshot(workspace, first_sandbox)
+
+      with :ok <- validate_agents(base_snapshot.agents),
+           {:ok, agent} <- resolve_handoff_agent(Keyword.get(opts, :agent), base_snapshot.agents),
+           {:ok, model} <- resolve_handoff_model(opts, base_snapshot) do
+        base_prompt =
+          Prompt.base(
+            nil,
+            workspace,
+            model,
+            Keyword.put(store_row(), :sandboxes, raw_sandboxes)
+          )
+
+        active_base_policy = base_snapshot.permissions
+        primary_policy = Permissions.apply_agent(active_base_policy, agent)
+        single_sandbox? = length(raw_sandboxes) == 1
+
+        prepared =
+          Enum.map(raw_sandboxes, fn sandbox ->
+            snapshot =
+              if sandbox.id == first_sandbox.id,
+                do: base_snapshot,
+                else: Config.snapshot(workspace, sandbox)
+
+            base = snapshot.permissions
+            final = Permissions.apply_agent(base, agent)
+            read_only = Sandbox.read_only?(sandbox)
+
+            profile = %{
+              mounts: snapshot.mounts,
+              shell_mode: if(read_only, do: :ro, else: Permissions.shell_mode(final)),
+              workspace_root: Workspace.root(workspace),
+              ownership: sandbox.ownership,
+              role: sandbox.role,
+              read_only: read_only,
+              checkpoint_depth: Config.checkpoint_depth(snapshot)
+            }
+
+            %{
+              sandbox
+              | base_policy: base,
+                policy: final,
+                profile: profile,
+                scratch:
+                  Scratch.for_binding(session_id, binding_id, sandbox.id,
+                    first_binding: true,
+                    single_sandbox: single_sandbox?
+                  ),
+                checkpoints: []
+            }
+          end)
+
+        prepared =
+          case prepared do
+            [first | rest] -> [%{first | policy: primary_policy} | rest]
+            [] -> []
+          end
+
+        binding = Binding.new(workspace, prepared, id: binding_id)
+        system_prompt = compose_system_prompt(base_prompt, agent)
+        config = handoff_config_fields(model, base_snapshot, agent)
+
+        {:ok,
+         %{
+           binding: binding,
+           sandboxes: prepared,
+           base_snapshot: base_snapshot,
+           base_prompt: base_prompt,
+           system_prompt: system_prompt,
+           agent: agent,
+           model: model,
+           config: config
+         }}
+      end
+    end
+  end
+
+  defp resolve_handoff_agent(nil, _agents), do: {:ok, nil}
+  defp resolve_handoff_agent(%Agent{} = agent, _agents), do: {:ok, agent}
+
+  defp resolve_handoff_agent(name, {:ok, definitions}) when is_binary(name) do
+    case Agent.resolve_selectable(definitions, name) do
+      {:ok, agent} -> {:ok, agent}
+      {:error, reason} -> {:error, {:invalid_target, {:invalid_agent, reason}}}
+    end
+  end
+
+  defp resolve_handoff_agent(other, _agents),
+    do: {:error, {:invalid_target, {:invalid_agent, other}}}
+
+  defp resolve_handoff_model(opts, snapshot) do
+    case Keyword.get(opts, :model) || Config.model(snapshot) do
+      model when is_binary(model) and model != "" -> {:ok, model}
+      _ -> {:error, {:no_model, Config.no_model_message()}}
+    end
+  end
+
+  defp handoff_config_fields(model, base_snapshot, agent) do
+    effective_model =
+      case agent do
+        %{model: pinned} when is_binary(pinned) and pinned != "" -> pinned
+        _ -> model
+      end
+
+    {{window, soft, hard}, source} =
+      Config.compaction_limits_resolved(base_snapshot, effective_model)
+
+    %{
+      max_tool_rounds: Config.max_tool_rounds(base_snapshot),
+      reasoning_effort: Config.reasoning_effort(base_snapshot),
+      context_window: window,
+      compaction_soft_limit: soft,
+      compaction_hard_limit: hard,
+      context_window_source: source,
+      subagents: delegatable_names(base_snapshot.agents)
+    }
+  end
 
   defp safe_build_transition(state, workspace, sandboxes, opts, operation) do
     try do

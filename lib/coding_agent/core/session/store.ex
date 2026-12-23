@@ -33,6 +33,8 @@ defmodule CodingAgent.Core.Session.Store do
                                             -- context message; compaction
                                             -- mutates THIS
       display(session_id, seq, kind, text, agent, meta)  -- immutable record
+      handoffs(id, source_session_id, ..., title, content, status,
+               created_at, updated_at, reviewed_at, delivered_session_id)
 
   The v1 `CREATE TABLE` below still declares the legacy ``scope_root`` column;
   migration v3 adds ``workspace_root``/``workspace_name``/``project``/
@@ -89,6 +91,7 @@ defmodule CodingAgent.Core.Session.Store do
   same discipline as the permission loader.
   """
 
+  alias CodingAgent.Core.Handoff.Artifact
   alias CodingAgent.Core.Session.{Scratch, State}
   alias CodingAgent.Core.Workspace
   alias Exqlite.Sqlite3
@@ -115,11 +118,13 @@ defmodule CodingAgent.Core.Session.Store do
   # Columns read for a listing; deliberately no `state`.
   @summary_columns "id, saved_at, model, status, workspace_root, workspace_name, project, binding_id, size_bytes"
 
+  @handoff_columns "id, source_session_id, source_workspace, source_project, target_project, title, content, status, created_at, updated_at, reviewed_at, delivered_session_id"
+
   # The SQLite SCHEMA version (ADR 020, "Schema versioning"). Independent
   # of @format_version, which versions the agent-view BLOB's shape. This
   # one is stored in the DB header via `PRAGMA user_version` — the
   # idiomatic SQLite slot, no extra table.
-  @schema_version 3
+  @schema_version 4
 
   # -- Store location ---------------------------------------------------------
 
@@ -141,7 +146,8 @@ defmodule CodingAgent.Core.Session.Store do
     [
       {1, &migrate_v1/1},
       {2, &migrate_v2/1},
-      {3, &migrate_v3/1}
+      {3, &migrate_v3/1},
+      {4, &migrate_v4/1}
     ]
   end
 
@@ -190,6 +196,25 @@ defmodule CodingAgent.Core.Session.Store do
     data       BLOB NOT NULL,
     PRIMARY KEY (session_id, seq)
   );
+  """
+
+  @handoffs_schema """
+  CREATE TABLE IF NOT EXISTS handoffs (
+    id                   TEXT PRIMARY KEY,
+    source_session_id    TEXT NOT NULL,
+    source_workspace     TEXT,
+    source_project       TEXT,
+    target_project       TEXT,
+    title                TEXT NOT NULL,
+    content              TEXT NOT NULL,
+    status               TEXT NOT NULL, -- draft|reviewed
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
+    reviewed_at          INTEGER,
+    delivered_session_id TEXT
+  );
+  CREATE INDEX IF NOT EXISTS handoffs_source_session ON handoffs(source_session_id);
+  CREATE INDEX IF NOT EXISTS handoffs_created_at ON handoffs(created_at DESC);
   """
 
   # -- Persistence ------------------------------------------------------------
@@ -476,10 +501,166 @@ defmodule CodingAgent.Core.Session.Store do
     result
   end
 
+  # -- Handoff artifacts (ADR 054) --------------------------------------------
+
+  @doc "Creates or updates a handoff artifact."
+  @spec put_handoff(Artifact.t()) :: :ok | {:error, term()}
+  def put_handoff(%Artifact{} = artifact) do
+    result =
+      with_db(fn db ->
+        exec(
+          db,
+          """
+          INSERT INTO handoffs
+            (id, source_session_id, source_workspace, source_project, target_project,
+             title, content, status, created_at, updated_at, reviewed_at, delivered_session_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            source_session_id = excluded.source_session_id,
+            source_workspace = excluded.source_workspace,
+            source_project = excluded.source_project,
+            target_project = excluded.target_project,
+            title = excluded.title,
+            content = excluded.content,
+            status = excluded.status,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            reviewed_at = excluded.reviewed_at,
+            delivered_session_id = excluded.delivered_session_id
+          """,
+          [
+            artifact.id,
+            artifact.source_session_id,
+            artifact.source_workspace,
+            artifact.source_project,
+            artifact.target_project,
+            artifact.title,
+            artifact.content,
+            to_string(artifact.status),
+            to_ms(artifact.created_at),
+            to_ms(artifact.updated_at),
+            to_ms(artifact.reviewed_at),
+            artifact.delivered_session_id
+          ]
+        )
+      end)
+
+    case result do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("handoff store put failed: #{inspect(reason)}")
+        {:error, reason}
+    end
+  end
+
+  @doc "Loads one handoff artifact, fail-closed on missing/corrupt rows."
+  @spec get_handoff(String.t()) :: {:ok, Artifact.t()} | {:error, term()}
+  def get_handoff(id) when is_binary(id) do
+    case with_db(fn db ->
+           fetch_one(db, "SELECT #{@handoff_columns} FROM handoffs WHERE id = ?", [id])
+         end) do
+      {:ok, nil} ->
+        {:error, :enoent}
+
+      {:ok, row} ->
+        decode_handoff(row)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc "Lists handoff artifacts newest first; optional source/status filters."
+  @spec list_handoffs(keyword()) :: [Artifact.t()]
+  def list_handoffs(opts \\ []) do
+    source = Keyword.get(opts, :source_session_id)
+    status = Keyword.get(opts, :status)
+
+    case with_db(fn db ->
+           fetch_all(
+             db,
+             "SELECT #{@handoff_columns} FROM handoffs ORDER BY created_at DESC, id DESC",
+             []
+           )
+         end) do
+      {:ok, rows} ->
+        rows
+        |> Enum.flat_map(fn row ->
+          case decode_handoff(row) do
+            {:ok, artifact} -> [artifact]
+            {:error, _} -> []
+          end
+        end)
+        |> Enum.filter(fn artifact ->
+          (is_nil(source) or artifact.source_session_id == source) and
+            (is_nil(status) or artifact.status == status)
+        end)
+
+      _ ->
+        []
+    end
+  end
+
+  @doc "Deletes a handoff artifact."
+  @spec delete_handoff(String.t()) :: :ok | {:error, term()}
+  def delete_handoff(id) when is_binary(id) do
+    with_db(fn db -> exec(db, "DELETE FROM handoffs WHERE id = ?", [id]) end)
+  end
+
+  defp decode_handoff([
+         id,
+         source_session_id,
+         source_workspace,
+         source_project,
+         target_project,
+         title,
+         content,
+         status,
+         created_at,
+         updated_at,
+         reviewed_at,
+         delivered_session_id
+       ]) do
+    with {:ok, status} <- decode_handoff_status(status),
+         {:ok, created_at} <- from_ms(created_at),
+         {:ok, updated_at} <- from_ms(updated_at),
+         {:ok, reviewed_at} <- from_ms(reviewed_at) do
+      {:ok,
+       %Artifact{
+         id: id,
+         source_session_id: source_session_id,
+         source_workspace: source_workspace,
+         source_project: source_project,
+         target_project: target_project,
+         title: title,
+         content: content,
+         status: status,
+         created_at: created_at,
+         updated_at: updated_at,
+         reviewed_at: reviewed_at,
+         delivered_session_id: delivered_session_id
+       }}
+    end
+  end
+
+  defp decode_handoff(_row), do: {:error, :corrupt_handoff}
+
+  defp decode_handoff_status("draft"), do: {:ok, :draft}
+  defp decode_handoff_status("reviewed"), do: {:ok, :reviewed}
+  defp decode_handoff_status(other), do: {:error, {:corrupt_handoff_status, other}}
+
+  defp to_ms(nil), do: nil
+  defp to_ms(%DateTime{} = dt), do: DateTime.to_unix(dt, :millisecond)
+  defp from_ms(nil), do: {:ok, nil}
+  defp from_ms(ms) when is_integer(ms), do: {:ok, DateTime.from_unix!(ms, :millisecond)}
+  defp from_ms(other), do: {:error, {:corrupt_handoff_time, other}}
+
   # -- The display view (ADR 020) ---------------------------------------------
 
   @typedoc "A display-view kind. `text` is plain text (the rendered form)."
-  @type display_kind :: :user | :assistant | :reasoning | :tool | :info | :summary
+  @type display_kind :: :user | :assistant | :reasoning | :tool | :info | :summary | :handoff
 
   @doc """
   Appends one display event to a session, append-only (ADR 020). The
@@ -704,7 +885,7 @@ defmodule CodingAgent.Core.Session.Store do
 
   # an unknown kind must not mint an atom from stored text; degrade to
   # :info (the harmless display kind) instead
-  defp to_display_kind(kind) when kind in ~w(user assistant reasoning tool info summary),
+  defp to_display_kind(kind) when kind in ~w(user assistant reasoning tool info summary handoff),
     do: String.to_existing_atom(kind)
 
   defp to_display_kind(_), do: :info
@@ -1341,6 +1522,9 @@ defmodule CodingAgent.Core.Session.Store do
   # v2 adds the per-message agent-view table. Purely additive DDL; no
   # data move (there is no v1 reader — see @format_version).
   defp migrate_v2(db), do: Sqlite3.execute(db, @messages_schema)
+
+  # v4 adds reviewed handoff artifacts (ADR 054). Purely additive DDL.
+  defp migrate_v4(db), do: Sqlite3.execute(db, @handoffs_schema)
 
   # v3 adds the workspace/binding listing columns (ADR 049/050). Existing
   # rows get their legacy scope_root copied into workspace_root so the picker

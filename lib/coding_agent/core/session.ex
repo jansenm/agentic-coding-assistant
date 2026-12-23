@@ -275,11 +275,14 @@ defmodule CodingAgent.Core.Session do
       todos: state.todos,
       # per-user-turn agent attribution survives a resume (phase 04 step 4)
       turn_agents: state.turn_agents,
-      # lineage/session metadata survives a resume (phase 04 step 4)
+      # lineage/session metadata survives a resume (phase 04 steps 4/5)
       title: state.title,
       lineage_kind: state.lineage_kind,
       parent_session_id: state.parent_session_id,
       forked_workspace: state.forked_workspace,
+      handoff_id: state.handoff_id,
+      handoff_source_workspace: state.handoff_source_workspace,
+      handoff_source_project: state.handoff_source_project,
       test_mode: state.test_mode,
       # subagent seams (ADR 017/018): a resumed primary keeps depth 0;
       # a resumed child would too (children are ephemeral and not resumed)
@@ -924,6 +927,9 @@ defmodule CodingAgent.Core.Session do
         parent_session_id: Keyword.get(opts, :parent_session_id),
         lineage_kind: Keyword.get(opts, :lineage_kind, :root),
         forked_workspace: Keyword.get(opts, :forked_workspace),
+        handoff_id: Keyword.get(opts, :handoff_id),
+        handoff_source_workspace: Keyword.get(opts, :handoff_source_workspace),
+        handoff_source_project: Keyword.get(opts, :handoff_source_project),
         test_mode: test_mode,
         turn_runner: turn_runner,
         subagent_runner: subagent_runner,
@@ -2891,9 +2897,13 @@ defmodule CodingAgent.Core.Session do
     t_calls = task_calls(calls)
     d_calls = todo_calls(calls)
     c_calls = compact_calls(state, calls)
+    h_calls = handoff_calls(state, calls)
 
     answerable =
-      Enum.reject(calls, &(&1 in q_calls or &1 in t_calls or &1 in d_calls or &1 in c_calls))
+      Enum.reject(
+        calls,
+        &(&1 in q_calls or &1 in t_calls or &1 in d_calls or &1 in c_calls or &1 in h_calls)
+      )
 
     # A `todowrite` call mutates session state, not the filesystem, and
     # never parks (ADR 031). Apply it up front so the round's sibling
@@ -2907,6 +2917,10 @@ defmodule CodingAgent.Core.Session do
     # context. Like `todowrite` it never parks and has no filesystem
     # effect.
     {state, compact_results} = apply_compact(state, c_calls)
+
+    # A `handoff` call drafts/revises a store artifact for this session
+    # (ADR 054); it never touches the workspace and never parks.
+    {state, handoff_results} = apply_handoff(state, h_calls)
 
     plan = Gate.classify_round(state.id, state, answerable)
 
@@ -2941,6 +2955,7 @@ defmodule CodingAgent.Core.Session do
       answered ++
         todo_results ++
         compact_results ++
+        handoff_results ++
         redirected_results ++
         no_reason_results ++ Enum.map(plan.denied, &Gate.denied_result/1) ++ invalid_results
 
@@ -2965,7 +2980,8 @@ defmodule CodingAgent.Core.Session do
 
         broadcast_tools(
           state,
-          known_calls ++ t_calls ++ plan.auto ++ plan.pending ++ q_calls ++ d_calls ++ c_calls,
+          known_calls ++
+            t_calls ++ plan.auto ++ plan.pending ++ q_calls ++ d_calls ++ c_calls ++ h_calls,
           results
         )
 
@@ -2978,7 +2994,7 @@ defmodule CodingAgent.Core.Session do
 
         broadcast_tools(
           state,
-          known_calls ++ t_calls ++ plan.auto ++ q_calls ++ d_calls ++ c_calls,
+          known_calls ++ t_calls ++ plan.auto ++ q_calls ++ d_calls ++ c_calls ++ h_calls,
           results
         )
 
@@ -3003,7 +3019,7 @@ defmodule CodingAgent.Core.Session do
 
         broadcast_tools(
           state,
-          known_calls ++ t_calls ++ plan.auto ++ d_calls ++ c_calls,
+          known_calls ++ t_calls ++ plan.auto ++ d_calls ++ c_calls ++ h_calls,
           known_results ++ task_results ++ auto_results
         )
 
@@ -3021,6 +3037,63 @@ defmodule CodingAgent.Core.Session do
       {_id, name, _args} = ToolCall.normalize(call)
       name == CodingAgent.Core.Tools.TodoWrite.name()
     end)
+  end
+
+  # The `handoff` calls in a round (ADR 054). Intercepted before the gate
+  # like `compact`, and respecting the advertised toolset (a policy/agent
+  # that hides `handoff` must not be bypassed by an explicit call).
+  defp handoff_calls(state, calls) do
+    if handoff_exposed?(state) do
+      Enum.filter(calls, fn call ->
+        {_id, name, _args} = ToolCall.normalize(call)
+        name == CodingAgent.Core.Tools.Handoff.name()
+      end)
+    else
+      []
+    end
+  end
+
+  defp handoff_exposed?(state) do
+    Enum.any?(current_tools(state), &(&1.name == CodingAgent.Core.Tools.Handoff.name()))
+  end
+
+  defp apply_handoff(state, []), do: {state, []}
+
+  defp apply_handoff(state, h_calls) do
+    {state, results} =
+      Enum.reduce(h_calls, {state, []}, fn call, {state, acc} ->
+        {id, _name, args} = ToolCall.normalize(call)
+
+        content =
+          case CodingAgent.Core.Tools.Handoff.parse(args) do
+            {:ok, parsed} ->
+              opts =
+                [
+                  title: parsed.title,
+                  content: parsed.content,
+                  target_project: parsed.target_project,
+                  artifact_id: parsed.artifact_id
+                ]
+                |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+
+              case CodingAgent.Core.Handoff.draft_from_state(state, opts) do
+                {:ok, artifact} ->
+                  "Saved handoff draft #{artifact.id} (#{artifact.title}, status: #{artifact.status}). " <>
+                    "A human must review/approve it before delivery can start a new session."
+
+                {:error, reason} ->
+                  "error: handoff draft failed: #{inspect(reason)}"
+              end
+
+            {:error, reason} ->
+              "error: #{reason}"
+          end
+
+        result = %{id: id, name: CodingAgent.Core.Tools.Handoff.name(), content: content}
+        {state, [result | acc]}
+      end)
+
+    {state, Enum.reverse(results)}
   end
 
   # The `compact` calls in a round (ADR 040 OQ1). Intercepted before the
@@ -3684,6 +3757,7 @@ defmodule CodingAgent.Core.Session do
       Question.name(),
       CodingAgent.Core.Tools.TodoWrite.name(),
       CodingAgent.Core.Tools.Compact.name(),
+      CodingAgent.Core.Tools.Handoff.name(),
       CodingAgent.Core.Tools.Task.name()
     ]
   end

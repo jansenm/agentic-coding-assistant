@@ -55,6 +55,47 @@ defmodule CodingAgent.UI.TuiResumeTest do
     refute Enum.any?(transcript, fn e -> text_of_entry(e) =~ "framework prompt" end)
   end
 
+  test "a handoff artifact is visible in a resumed session" do
+    sid = "resume-handoff-#{System.unique_integer()}"
+
+    context =
+      ReqLLM.Context.new()
+      |> ReqLLM.Context.append(ReqLLM.Context.system("target framework prompt"))
+      |> ReqLLM.Context.append(
+        ReqLLM.Context.user(
+          "<handoff_artifact>\n# Handoff\n\nHANDOFF-VISIBLE\n</handoff_artifact>"
+        )
+      )
+
+    :ok =
+      Store.save(
+        CodingAgent.Core.Session.State.new(
+          id: sid,
+          context: context,
+          model: "ollama:test-model",
+          status: :idle,
+          lineage_kind: :handoff,
+          handoff_id: "handoff-test"
+        )
+      )
+
+    :ok =
+      Store.append_display(sid, :handoff, "# Handoff\n\nHANDOFF-VISIBLE",
+        meta: %{artifact_id: "handoff-test", title: "Handoff"}
+      )
+
+    pid =
+      start_supervised!(
+        {Tui, [name: nil, test_mode: {80, 24}, resume_id: sid, scope_root: File.cwd!()]}
+      )
+
+    transcript = sync(pid).transcript
+
+    assert Enum.any?(transcript, fn {role, text} ->
+             role == :summary and text =~ "HANDOFF-VISIBLE"
+           end)
+  end
+
   test "a compacted session surfaces the summary as an info line" do
     sid = "resume-compacted-#{System.unique_integer()}"
 

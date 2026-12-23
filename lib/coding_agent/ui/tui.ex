@@ -815,6 +815,7 @@ defmodule CodingAgent.UI.Tui do
   defp display_entry(%{kind: :reasoning, text: t}), do: {:reasoning, t}
   defp display_entry(%{kind: :info, text: t}), do: {:info, t}
   defp display_entry(%{kind: :summary, text: t}), do: {:summary, t}
+  defp display_entry(%{kind: :handoff, text: t}), do: {:summary, t}
 
   # tool rows: the meta now carries the call arguments too
   # ({:tool, name, args}); the old 2-tuple form stays for rows written

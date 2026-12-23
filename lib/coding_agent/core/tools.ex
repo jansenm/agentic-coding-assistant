@@ -29,6 +29,7 @@ defmodule CodingAgent.Core.Tools do
   alias CodingAgent.Core.Tools.Git
   alias CodingAgent.Core.Tools.Glob
   alias CodingAgent.Core.Tools.Grep
+  alias CodingAgent.Core.Tools.Handoff
   alias CodingAgent.Core.Tools.ListDir
   alias CodingAgent.Core.Tools.MoveFile
   alias CodingAgent.Core.Tools.MoveRegion
@@ -91,7 +92,10 @@ defmodule CodingAgent.Core.Tools do
     # the model's own compaction lever (ADR 040 OQ1): pure session state,
     # intercepted before execution, no filesystem effect and no human
     # prompt; available to every agent including plan
-    Compact
+    Compact,
+    # session-scoped handoff draft artifact (phase 04 step 5, ADR 054);
+    # intercepted before execution, writes only the store, never the repo
+    Handoff
   ]
 
   @gated [

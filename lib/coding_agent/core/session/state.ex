@@ -20,13 +20,17 @@ defmodule CodingAgent.Core.Session.State do
     :last_error,
     :current_binding_id,
     :policy,
-    # Session lineage (phase 04 step 4): root for a fresh session, :fork for
-    # a fork/copy; handoff later uses :handoff. parent_session_id and
-    # forked_workspace name the source session/workspace of a fork.
+    # Session lineage (phase 04 steps 4/5): root for a fresh session, :fork
+    # for a fork/copy, :handoff for a cross-project handoff. parent_session_id
+    # names the source session; forked_workspace/handoff_source_* record its
+    # workspace/project; handoff_id names the reviewed artifact.
     title: nil,
     parent_session_id: nil,
     lineage_kind: :root,
     forked_workspace: nil,
+    handoff_id: nil,
+    handoff_source_workspace: nil,
+    handoff_source_project: nil,
     # Workspace/sandbox context (ADR 049/050): every new session gets a
     # binding at init; old snapshots with `scope_root` are migrated lazily
     # at the persistence boundary (`restore/1`). The list is the binding
@@ -245,6 +249,9 @@ defmodule CodingAgent.Core.Session.State do
           parent_session_id: String.t() | nil,
           lineage_kind: :root | :fork | :handoff | nil,
           forked_workspace: String.t() | nil,
+          handoff_id: String.t() | nil,
+          handoff_source_workspace: String.t() | nil,
+          handoff_source_project: String.t() | nil,
           bindings: [CodingAgent.Core.Binding.t()],
           policy: CodingAgent.Core.Permissions.t() | nil,
           provider_config: %{String.t() => term()} | nil,
