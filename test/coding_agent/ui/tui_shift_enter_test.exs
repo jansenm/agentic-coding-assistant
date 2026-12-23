@@ -4,26 +4,20 @@
 
 defmodule CodingAgent.UI.TuiShiftEnterTest do
   @moduledoc """
-  Regression: shift+enter (B2) must be defined, not silently dropped.
-
-  Found live: "shift+enter does something strange; typed text
-  disappears." Root cause at the vocabulary level: `:shift` was not part
-  of the event model, so `Bridge.translate/2` dropped it and shift+enter
-  was indistinguishable from enter — while the RAW event (with the shift
-  modifier list) was still forwarded to the textarea, so the keymap and
-  the textarea disagreed about the same keypress.
+  Plain Enter NEVER sends — it always inserts a newline. Send is
+  Ctrl+Enter or Shift+Enter (both bound because terminal/shell support
+  varies); legacy terminals encode Shift+Enter as Alt+Enter (ESC CR),
+  so Alt+Enter remains a send alias.
 
   Wire encodings differ by terminal, so each is pinned here:
 
     * kitty / meta protocol reports `enter` with a `shift` modifier
-      (crossterm decodes it; the bridge now keeps `:shift`);
+      (crossterm decodes it; the bridge keeps `:shift`);
     * a shifted letter arrives as its UPPERCASE char, not as a modifier;
     * legacy terminals send shift+enter as the SAME bytes as alt+enter
-      (`ESC CR`), which crossterm reports as `enter` + `alt` — the wire
-      cannot tell them apart, so there shift+enter IS send.
+      (`ESC CR`), which crossterm reports as `enter` + `alt`.
 
-  ADR 011 is composition-first: where shift IS reported, shift+enter
-  inserts a newline (the common reflex), like plain enter.
+  Owner decision 2026-12-24: composition-first, no accidental Enter-send.
   """
   use CodingAgent.TuiCase, async: true
 
@@ -36,15 +30,26 @@ defmodule CodingAgent.UI.TuiShiftEnterTest do
     })
   end
 
-  test "kitty encoding: enter+shift inserts a newline, does not send" do
+  test "kitty encoding: enter+shift sends" do
     pid = start_tui()
 
     ExRatatui.textarea_insert_str(sync(pid).textarea, "hello")
     key(pid, "enter", ["shift"])
 
     st = sync(pid)
+    assert ExRatatui.textarea_get_value(st.textarea) == ""
+    assert st.status == :running
+    assert Enum.any?(st.transcript, &match?({:user, "hello"}, &1))
+  end
+
+  test "plain enter inserts a newline, never sends" do
+    pid = start_tui()
+
+    ExRatatui.textarea_insert_str(sync(pid).textarea, "hello")
+    key(pid, "enter")
+
+    st = sync(pid)
     assert ExRatatui.textarea_get_value(st.textarea) == "hello\n"
-    # NOT sent: no transcript entry, still idle
     assert st.transcript == []
     assert st.status == :idle
   end
@@ -63,7 +68,7 @@ defmodule CodingAgent.UI.TuiShiftEnterTest do
 
     ExRatatui.textarea_insert_str(sync(pid).textarea, "do it")
 
-    # the legacy shift+enter bytes decode to enter+alt — the send key
+    # the legacy shift+enter bytes decode to enter+alt — the send alias
     key(pid, "enter", ["alt"])
 
     st = sync(pid)
@@ -83,17 +88,14 @@ defmodule CodingAgent.UI.TuiShiftEnterTest do
   end
 
   test "the raw shift modifier is never forwarded to the textarea" do
-    # The two layers used to disagree: the keymap saw enter with no
-    # shift while the textarea got the raw event WITH shift. Now the
-    # keymap owns shift+enter; forwarding stays byte-identical to plain
-    # enter, so the textarea never sees a modifier the keymap dropped.
+    # Shift+Enter is owned by the keymap (send), not forwarded raw to the
+    # textarea; plain Enter still inserts exactly one newline per press.
     pid = start_tui()
 
     ExRatatui.textarea_insert_str(sync(pid).textarea, "x")
-    key(pid, "enter", ["shift"])
+    key(pid, "enter")
     key(pid, "enter")
 
-    # exactly two newlines, no third from a double-insert
     assert ExRatatui.textarea_get_value(sync(pid).textarea) == "x\n\n"
   end
 end

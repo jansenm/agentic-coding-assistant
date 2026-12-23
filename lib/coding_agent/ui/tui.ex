@@ -14,10 +14,11 @@ defmodule CodingAgent.UI.Tui do
   subagent tab — owner decision 2026-09-30), the composer's row names the
   ones the NEXT input will use — Tab switches the latter while a running
   turn keeps its own. Input is an ExRatatui
-  Textarea — enter inserts a newline (ADR 011 composition-first default);
-  alt-enter sends the buffer to the agent. The ADR 011 keymap is the
-  action table; UI.Bridge translates terminal events; UI.Keymap resolves
-  actions.
+  Textarea — plain enter ALWAYS inserts a newline (ADR 011
+  composition-first default); Ctrl+Enter or Shift+Enter sends the buffer
+  to the agent (Alt+Enter stays as the legacy ESC-CR alias). The ADR 011
+  keymap is the action table; UI.Bridge translates terminal events;
+  UI.Keymap resolves actions.
 
   Approval flow (ADR 010): when the gate interrupts, the pending calls
   render as a dialog; y approves, n rejects, e edits — per-key editing
@@ -4344,7 +4345,7 @@ defmodule CodingAgent.UI.Tui do
     # RUNNING turn lives in the live band above the field (see there).
     Composer.new(
       textarea: state.textarea,
-      placeholder: "Message the agent… (alt-enter sends)",
+      placeholder: "Message the agent… (Ctrl+Enter / Shift+Enter send · Enter adds a newline)",
       agent: Map.get(state, :next_agent),
       # the effective model: the next agent's own definition wins over the
       # session's (the row must name the model the NEXT input would use)

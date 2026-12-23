@@ -66,14 +66,14 @@ changing the defaults:
   (kitty-protocol terminals); silently absent elsewhere.
 
 .. note::
-   **Amended 2026-09-19.** This table originally read
-   ``ctrl-enter``/``shift-enter`` → **send**. The implementation now
-   binds ``shift-enter`` → ``insert_newline`` (composition-first: the
-   common "newline" reflex, matching plain enter), and ``Bridge``
-   carries ``:shift`` as a first-class modifier through to ``Keymap``.
-   The keymap is the data-of-record (this ADR's own claim), so the
-   table follows the code. ``ctrl-enter`` remains the kitty-protocol
-   send hook.
+   **Amended 2026-12-24 (owner decision).** Plain ``enter`` must NEVER
+   send — it always inserts a newline. Send is ``ctrl-enter`` OR
+   ``shift-enter``, both bound by default because terminal/shell
+   reliability differs (tmux/legacy terminals may drop one of them).
+   ``alt-enter`` remains a legacy alias (legacy shift-enter arrives as
+   the same ESC-CR bytes). ``Bridge`` keeps ``:shift`` as a first-class
+   modifier through to ``Keymap``. Everything stays configurable through
+   ``ui.toml``; the same default applies to the Breeze composer.
 
 **The keymap is data from the first commit**: a map
 ``action => [key_event_patterns]`` with the defaults in code, overridable

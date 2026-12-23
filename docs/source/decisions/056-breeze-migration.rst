@@ -1,0 +1,60 @@
+.. SPDX-FileCopyrightText: 2026 Michael Jansen <ferroclass@michael-jansen.biz>
+..
+.. SPDX-License-Identifier: MPL-2.0
+
+:orphan:
+
+Adopt Breeze and migrate the TUI before the server phase
+========================================================
+
+.. adr::
+   :id: 056
+   :status: Accepted
+   :date: 2026-12-24
+   :tags: ui, tui, breeze, releases, burrito, keymap
+
+Context
+-------
+
+The phase-01 spike (`spike/breeze`, commit `3a8229a`) evaluated
+`breeze 0.6.0`, `termite 0.4.5` and `back_breeze 0.4.5` in an isolated Mix
+project. It measured the inline-scrollback/command-deck shape and built an
+OTP release with ERTS and no NIFs. The existing TUI still uses ExRatatui
+(Rust NIF built through rustler) and the release still wraps Burrito.
+
+The owner decided to switch the product TUI to Breeze **before** phase 02
+(server/sessions), because removing the ratatui NIF/rustler toolchain and
+Burrito before the service phase materially simplifies the server/release
+platform.
+
+Decision
+--------
+
+**1. Breeze is the TUI direction.** Migrate as a Breeze-native UI:
+inline-first transcript in terminal scrollback, compact command deck and
+overlays/palettes, no permanent sidebar. Keep `CodingAgent.UI` as the
+containment boundary; session/store/binding logic stays renderer-independent.
+
+**2. Composer key semantics (owner decision).** Plain Enter is **always**
+a newline and never sends. Sending is bound to **Ctrl+Enter AND
+Shift+Enter**, because terminal/shell reliability varies and either one can
+be dropped. Alt+Enter stays as the legacy ESC-CR alias (legacy terminals
+encode Shift+Enter that way). The keymap remains data, configurable through
+`ui.toml` `[keys]`; the ExRatatui default keymap was updated immediately
+(ADR 011).
+
+**3. Order and packaging.** The Breeze migration, removal of
+`ex_ratatui`/`rustler`/Burrito, and the switch to `mix release` with
+`include_erts: true` happen before phase 02. ExRatatui remains in the tree
+only until Breeze reaches feature parity and the cutover gates pass.
+
+Consequences
+------------
+
+- Phase 02 builds on a NIF-free (except SQLite) Breeze client and OTP
+  release; no Burrito payload/extraction cache remains.
+- The migration is staged (deps/config → view shell → feature-parity wiring
+  → real-terminal gates → dependency/release removal) and covered by
+  `Breeze.Test` interaction/snapshot tests.
+- Enter-send muscle memory from other tools is deliberately not adopted;
+  multi-line composition is the default.

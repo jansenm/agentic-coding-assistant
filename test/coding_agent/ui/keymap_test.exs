@@ -13,12 +13,13 @@ defmodule CodingAgent.UI.KeymapTest do
     assert Keymap.resolve(@defaults, %{key: :enter, mod: :none}) == :insert_newline
   end
 
-  test "alt-enter sends" do
-    assert Keymap.resolve(@defaults, %{key: :enter, mod: :alt}) == :send_input
+  test "ctrl-enter and shift-enter both send" do
+    assert Keymap.resolve(@defaults, %{key: :enter, mod: :ctrl}) == :send_input
+    assert Keymap.resolve(@defaults, %{key: :enter, mod: :shift}) == :send_input
   end
 
-  test "ctrl-enter sends (when a terminal ever delivers it)" do
-    assert Keymap.resolve(@defaults, %{key: :enter, mod: :ctrl}) == :send_input
+  test "alt-enter remains the legacy ESC-CR send alias" do
+    assert Keymap.resolve(@defaults, %{key: :enter, mod: :alt}) == :send_input
   end
 
   test "unknown key resolves to :unbound" do
@@ -60,10 +61,14 @@ defmodule CodingAgent.UI.KeymapTest do
     test "an unknown key name in a spec is inert, not an atom" do
       # `zzz_not_a_key` is outside the bridge vocabulary, so its pattern
       # resolves to :unknown_key and matches nothing. The overridden
-      # action is therefore unbound (its default alt-enter is replaced).
+      # action is therefore unbound (its default send bindings are replaced).
       {km, _} = Keymap.merge(@defaults, %{"send_input" => "zzz_not_a_key"})
 
       assert Keymap.resolve(km, %{key: :unknown_key, mod: :none}) == :unbound
+      assert Keymap.resolve(km, %{key: :enter, mod: :ctrl}) == :unbound
+      # shift is the weak modifier: without its own send binding it falls
+      # back to plain enter (newline), never silently to another action.
+      assert Keymap.resolve(km, %{key: :enter, mod: :shift}) == :insert_newline
       assert Keymap.resolve(km, %{key: :enter, mod: :alt}) == :unbound
       # unrelated defaults are untouched
       assert Keymap.resolve(km, %{key: :enter, mod: :none}) == :insert_newline
@@ -92,13 +97,14 @@ defmodule CodingAgent.UI.KeymapTest do
       assert Keymap.resolve(@defaults, %{key: :page_down, mod: :shift}) == :scroll_down
     end
 
-    test "an explicit shift binding wins over the fallback (shift+enter)" do
+    test "an explicit shift binding wins over the fallback (shift+enter sends)" do
       # This is the whole reason the fallback is ordered
       # specific-before-generic: a blanket shift->none would make
       # shift+enter plain enter and never reach its own binding.
-      assert Keymap.resolve(@defaults, %{key: :enter, mod: :shift}) == :insert_newline
-      # and plain/alt stay as they were
+      assert Keymap.resolve(@defaults, %{key: :enter, mod: :shift}) == :send_input
+      # plain enter is always newline; ctrl/alt send as well
       assert Keymap.resolve(@defaults, %{key: :enter, mod: :none}) == :insert_newline
+      assert Keymap.resolve(@defaults, %{key: :enter, mod: :ctrl}) == :send_input
       assert Keymap.resolve(@defaults, %{key: :enter, mod: :alt}) == :send_input
     end
 

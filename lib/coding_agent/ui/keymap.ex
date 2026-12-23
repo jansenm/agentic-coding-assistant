@@ -62,17 +62,18 @@ defmodule CodingAgent.UI.Keymap do
   actions first so a user binding wins over a default on the same key."
   @type t :: %{action() => [pattern()], optional(:__overridden) => [action()]}
 
-  @doc "Default keymap per ADR 011: composition-first (enter=newline)."
+  @doc """
+  Default keymap per ADR 011: composition-first — plain Enter is ALWAYS a
+  newline; sending is deliberate via Ctrl+Enter or Shift+Enter (both are
+  bound because shell/tmux terminal support varies; Alt+Enter remains the
+  legacy ESC-CR alias for Shift+Enter on terminals without kitty/meta
+  modifier reporting). Everything is configurable through `ui.toml`.
+  """
   @spec defaults() :: t()
   def defaults do
     %{
-      send_input: [key(:enter, :alt), key(:enter, :ctrl)],
-      # shift+enter is the common "newline" reflex from other tools; it
-      # is explicit here so a terminal that REPORTS shift (kitty/meta
-      # protocol) gets newline, matching composition-first (ADR 011).
-      # Legacy terminals send the same bytes as alt+enter (ESC CR), so
-      # there shift+enter IS send — the wire cannot tell them apart.
-      insert_newline: [key(:enter), key(:enter, :shift), key(:ctrl_j)],
+      send_input: [key(:enter, :ctrl), key(:enter, :shift), key(:enter, :alt)],
+      insert_newline: [key(:enter), key(:ctrl_j)],
       # editing actions, performed by UI.Editor (ADR 021). Named (not
       # left unbound) so each has exactly one owner and the coverage
       # tripwire sees them.
@@ -190,7 +191,8 @@ defmodule CodingAgent.UI.Keymap do
   @doc """
   Merges user overrides (from ui.toml `[keys]`) over the defaults.
   Values are action-name => key-spec strings, e.g.:
-  `send_input = "alt-enter"` or `insert_newline = "ctrl-j,enter"`.
+  `send_input = "ctrl-enter,shift-enter"` or
+  `insert_newline = "ctrl-j,enter"`.
   Unknown actions are ignored with a warning list returned alongside.
   """
   @spec merge(t(), %{String.t() => String.t()}) :: {t(), [String.t()]}
