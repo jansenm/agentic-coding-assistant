@@ -124,7 +124,7 @@ defmodule CodingAgent.Core.Session.Store do
   # of @format_version, which versions the agent-view BLOB's shape. This
   # one is stored in the DB header via `PRAGMA user_version` — the
   # idiomatic SQLite slot, no extra table.
-  @schema_version 5
+  @schema_version 6
 
   # -- Store location ---------------------------------------------------------
 
@@ -148,7 +148,8 @@ defmodule CodingAgent.Core.Session.Store do
       {2, &migrate_v2/1},
       {3, &migrate_v3/1},
       {4, &migrate_v4/1},
-      {5, &migrate_v5/1}
+      {5, &migrate_v5/1},
+      {6, &migrate_v6/1}
     ]
   end
 
@@ -216,6 +217,14 @@ defmodule CodingAgent.Core.Session.Store do
   );
   CREATE INDEX IF NOT EXISTS handoffs_source_session ON handoffs(source_session_id);
   CREATE INDEX IF NOT EXISTS handoffs_created_at ON handoffs(created_at DESC);
+  """
+
+  @missing_workspaces_schema """
+  CREATE TABLE IF NOT EXISTS missing_workspaces (
+    root       TEXT PRIMARY KEY,
+    first_seen INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL
+  );
   """
 
   # -- Persistence ------------------------------------------------------------
@@ -687,6 +696,76 @@ defmodule CodingAgent.Core.Session.Store do
   defp from_ms(nil), do: {:ok, nil}
   defp from_ms(ms) when is_integer(ms), do: {:ok, DateTime.from_unix!(ms, :millisecond)}
   defp from_ms(other), do: {:error, {:corrupt_handoff_time, other}}
+
+  # -- Missing workspace tracking (grace period, ADR 055) ----------------------
+
+  @doc "Records that `root` is missing now, preserving the first-seen timestamp."
+  @spec mark_missing_workspace(String.t(), DateTime.t()) ::
+          {:ok, %{root: String.t(), first_seen: DateTime.t(), last_seen: DateTime.t()}}
+          | {:error, term()}
+  def mark_missing_workspace(root, now \\ DateTime.utc_now()) when is_binary(root) do
+    root = Path.expand(root)
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    with_db(fn db ->
+      with :ok <-
+             exec(
+               db,
+               """
+               INSERT INTO missing_workspaces (root, first_seen, last_seen)
+               VALUES (?, ?, ?)
+               ON CONFLICT(root) DO UPDATE SET last_seen = excluded.last_seen
+               """,
+               [root, now_ms, now_ms]
+             ),
+           {:ok, [first_seen, last_seen]} <-
+             fetch_one(
+               db,
+               "SELECT first_seen, last_seen FROM missing_workspaces WHERE root = ?",
+               [root]
+             ),
+           {:ok, first_seen} <- from_ms(first_seen),
+           {:ok, last_seen} <- from_ms(last_seen) do
+        {:ok, %{root: root, first_seen: first_seen, last_seen: last_seen}}
+      end
+    end)
+  end
+
+  @doc "All tracked missing workspaces."
+  @spec list_missing_workspaces() ::
+          {:ok, [%{root: String.t(), first_seen: DateTime.t(), last_seen: DateTime.t()}]}
+          | {:error, term()}
+  def list_missing_workspaces do
+    with_db(fn db ->
+      with {:ok, rows} <-
+             fetch_all(
+               db,
+               "SELECT root, first_seen, last_seen FROM missing_workspaces ORDER BY root",
+               []
+             ) do
+        Enum.reduce_while(rows, {:ok, []}, fn [root, first_seen, last_seen], {:ok, acc} ->
+          with {:ok, first_seen} <- from_ms(first_seen),
+               {:ok, last_seen} <- from_ms(last_seen) do
+            {:cont, {:ok, [%{root: root, first_seen: first_seen, last_seen: last_seen} | acc]}}
+          else
+            error -> {:halt, error}
+          end
+        end)
+        |> case do
+          {:ok, list} -> {:ok, Enum.reverse(list)}
+          error -> error
+        end
+      end
+    end)
+  end
+
+  @doc "Forgets a tracked missing workspace (it reappeared or has no data left)."
+  @spec clear_missing_workspace(String.t()) :: :ok | {:error, term()}
+  def clear_missing_workspace(root) when is_binary(root) do
+    with_db(fn db ->
+      exec(db, "DELETE FROM missing_workspaces WHERE root = ?", [Path.expand(root)])
+    end)
+  end
 
   # -- The display view (ADR 020) ---------------------------------------------
 
@@ -1575,6 +1654,9 @@ defmodule CodingAgent.Core.Session.Store do
 
   # v4 adds reviewed handoff artifacts (ADR 054). Purely additive DDL.
   defp migrate_v4(db), do: Sqlite3.execute(db, @handoffs_schema)
+
+  # v6 tracks workspaces seen missing across scans for the grace period.
+  defp migrate_v6(db), do: Sqlite3.execute(db, @missing_workspaces_schema)
 
   # v5 records the source/target workspace roots on handoffs so workspace
   # deletion can cascade to the stored artifacts.

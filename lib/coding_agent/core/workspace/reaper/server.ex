@@ -59,11 +59,16 @@ defmodule CodingAgent.Core.Workspace.Reaper.Server do
     if is_map(result) do
       sessions = Map.get(result, :sessions, 0)
       handoffs = Map.get(result, :handoffs, 0)
+      pending = Map.get(result, :pending, 0)
 
       if sessions + handoffs > 0 do
         Logger.info(
           "workspace reaper removed #{sessions} session(s) and #{handoffs} handoff artifact(s)"
         )
+      end
+
+      if pending > 0 do
+        Logger.info("workspace reaper: #{pending} missing workspace root(s) in grace period")
       end
     end
 

@@ -92,10 +92,11 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     File.rm_rf!(gone_dir)
     File.rm_rf!(ghost_dir)
 
-    result = Reaper.run()
+    result = Reaper.run(grace_ms: 0)
 
     assert result.sessions == 1
     assert result.handoffs == 2
+    assert result.pending == 0
     assert {:error, :enoent} = Store.load(stale_id)
     assert {:ok, _} = Store.load(keep_id)
     assert {:ok, _} = Handoff.get(keep_artifact.id)
@@ -117,7 +118,12 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
         content: "# Handoff\n\n## Goal / Task\nLIVE\n"
       )
 
-    result = Reaper.run(exists?: fn _ -> false end, live?: fn id -> id == live_id end)
+    result =
+      Reaper.run(
+        exists?: fn _ -> false end,
+        live?: fn id -> id == live_id end,
+        grace_ms: 0
+      )
 
     assert result.sessions == 1
     assert result.handoffs == 0
@@ -176,6 +182,55 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     end
 
     assert Process.alive?(pid)
+  end
+
+  test "waits for the grace period and clears tracking when the workspace reappears" do
+    dir = dir!("grace")
+    id = "reaper-grace-#{System.unique_integer([:positive])}"
+    st = state(id, dir)
+    :ok = Store.save(st)
+
+    {:ok, artifact} =
+      Handoff.draft_from_state(st,
+        title: "Grace",
+        content: "# Handoff\n\n## Goal / Task\nGRACE\n"
+      )
+
+    File.rm_rf!(dir)
+
+    t0 = ~U[2026-01-01 00:00:00Z]
+    week = 7 * 24 * 60 * 60 * 1000
+
+    first = Reaper.run(now: t0, grace_ms: week)
+    assert first == %{sessions: 0, handoffs: 0, pending: 1}
+    assert {:ok, _} = Store.load(id)
+    assert {:ok, _} = Handoff.get(artifact.id)
+
+    assert {:ok, [%{root: root, first_seen: first_seen}]} =
+             Store.list_missing_workspaces()
+
+    assert root == Path.expand(dir)
+    assert DateTime.compare(first_seen, t0) == :eq
+
+    six_days = DateTime.add(t0, 6 * 24 * 60 * 60, :second)
+    assert Reaper.run(now: six_days, grace_ms: week) == %{sessions: 0, handoffs: 0, pending: 1}
+
+    # Reappears in time: tracking clears, nothing is deleted.
+    File.mkdir_p!(dir)
+    assert Reaper.run(now: six_days, grace_ms: week) == %{sessions: 0, handoffs: 0, pending: 0}
+    assert {:ok, []} = Store.list_missing_workspaces()
+    assert {:ok, _} = Store.load(id)
+    assert {:ok, _} = Handoff.get(artifact.id)
+
+    # Missing again starts a fresh grace window; deletion only after it.
+    File.rm_rf!(dir)
+    t2 = DateTime.add(six_days, 1, :hour)
+    assert Reaper.run(now: t2, grace_ms: week) == %{sessions: 0, handoffs: 0, pending: 1}
+    t3 = DateTime.add(t2, 7 * 24 * 60 * 60, :second)
+    assert Reaper.run(now: t3, grace_ms: week) == %{sessions: 1, handoffs: 1, pending: 0}
+    assert {:error, :enoent} = Store.load(id)
+    assert {:error, :enoent} = Handoff.get(artifact.id)
+    assert {:ok, []} = Store.list_missing_workspaces()
   end
 
   test "explicit workspace deletion and the reaper agree on the same roots" do
