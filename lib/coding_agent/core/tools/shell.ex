@@ -214,9 +214,11 @@ defmodule CodingAgent.Core.Tools.Shell do
   defp workspace_root(%{} = scope), do: Map.get(scope, :workspace_root)
   defp workspace_root(_root), do: nil
 
-  # The session scratch (ADR 022): nil for a bare root scope, so the
-  # sandbox keeps its ephemeral tmpfs `/tmp`.
-  defp scratch(%{} = scope), do: CodingAgent.Core.Session.Scratch.from_scope(scope)
+  # The session scratch (ADR 022): prefer the sandbox's resolved binding
+  # scratch path; fall back to scope derivation for bare test scopes.
+  defp scratch(%{} = scope),
+    do: Map.get(scope, :scratch) || CodingAgent.Core.Session.Scratch.from_scope(scope)
+
   defp scratch(_root), do: nil
 
   # -- Execution --------------------------------------------------------------

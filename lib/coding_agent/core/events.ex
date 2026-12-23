@@ -72,6 +72,10 @@ defmodule CodingAgent.Core.Events do
       so the TUI can show the human what the model now starts from. The
       trigger is part of the event because every cause used to print the
       same line (owner report 2026-10-24).
+    * `{:binding_changed, meta}` — a Move replaced the active binding in
+      place (same session id, new binding id/workspace). Subscribers should
+      refresh workspace/sandbox displays; meta carries `from_binding_id`,
+      `to_binding_id`, `workspace`, `workspace_root`, `active_sandbox`.
     * `{:provider_status, :up}` / `{:provider_status, :down, reason}`
     * `{:context_window, window, soft, hard}` — the session re-resolved
       its compaction window/limits (ADR 039: the catalog finished

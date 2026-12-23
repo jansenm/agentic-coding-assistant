@@ -7,9 +7,10 @@ defmodule CodingAgent.Core.Binding do
   A session's binding to a workspace and its sandbox list (ADR 049/050).
 
   A binding is immutable history: a new binding is created when a session
-  starts or moves; the previous one is kept with `closed_at`/`reason`. Phase
-  04 step 1 stores the current binding and the list on the session state; the
-  move/fork verbs and multi-binding history arrive in step 4.
+  starts or moves; the previous one is kept with `closed_at`/`reason`.
+  `CodingAgent.Core.Session` stores the binding list and current id; Move
+  (step 4) archives the old entry and appends the target binding, while Fork
+  starts a new session with one fresh binding.
   """
 
   alias CodingAgent.Core.ID

@@ -20,6 +20,13 @@ defmodule CodingAgent.Core.Session.State do
     :last_error,
     :current_binding_id,
     :policy,
+    # Session lineage (phase 04 step 4): root for a fresh session, :fork for
+    # a fork/copy; handoff later uses :handoff. parent_session_id and
+    # forked_workspace name the source session/workspace of a fork.
+    title: nil,
+    parent_session_id: nil,
+    lineage_kind: :root,
+    forked_workspace: nil,
     # Workspace/sandbox context (ADR 049/050): every new session gets a
     # binding at init; old snapshots with `scope_root` are migrated lazily
     # at the persistence boundary (`restore/1`). The list is the binding
@@ -234,6 +241,10 @@ defmodule CodingAgent.Core.Session.State do
           status: status(),
           last_error: term() | nil,
           current_binding_id: String.t() | nil,
+          title: String.t() | nil,
+          parent_session_id: String.t() | nil,
+          lineage_kind: :root | :fork | :handoff | nil,
+          forked_workspace: String.t() | nil,
           bindings: [CodingAgent.Core.Binding.t()],
           policy: CodingAgent.Core.Permissions.t() | nil,
           provider_config: %{String.t() => term()} | nil,
@@ -411,6 +422,18 @@ defmodule CodingAgent.Core.Session.State do
   @spec workspace_root(t()) :: String.t() | nil
   def workspace_root(%__MODULE__{} = state), do: Workspace.root(workspace(state))
   def workspace_root(_), do: nil
+
+  @doc "The distinct roots of the active binding's sandboxes."
+  @spec sandbox_roots(t()) :: [String.t()]
+  def sandbox_roots(%__MODULE__{} = state) do
+    state
+    |> sandboxes()
+    |> Enum.map(&Sandbox.root/1)
+    |> Enum.filter(&is_binary/1)
+    |> Enum.uniq()
+  end
+
+  def sandbox_roots(_), do: []
 
   @doc """
   Updates the active sandbox with a function or a field map, preserving its

@@ -59,6 +59,7 @@ defmodule CodingAgent.Core.Session do
   alias CodingAgent.Core.ToolCall
   alias CodingAgent.Core.Tools
   alias CodingAgent.Core.Workspace
+  alias CodingAgent.Core.Workspace.WriterLock
   alias CodingAgent.Core.Workspace.Sandbox, as: MemberSandbox
 
   alias CodingAgent.Core.Session.{
@@ -72,6 +73,7 @@ defmodule CodingAgent.Core.Session do
     Store,
     Timing,
     ToolRunner,
+    Transition,
     Usage
   }
 
@@ -271,6 +273,12 @@ defmodule CodingAgent.Core.Session do
       question_pause: state.question_pause,
       # the model's todo list is durable (ADR 031)
       todos: state.todos,
+      # lineage/session metadata survives a resume (phase 04 step 4)
+      title: state.title,
+      lineage_kind: state.lineage_kind,
+      parent_session_id: state.parent_session_id,
+      forked_workspace: state.forked_workspace,
+      test_mode: state.test_mode,
       # subagent seams (ADR 017/018): a resumed primary keeps depth 0;
       # a resumed child would too (children are ephemeral and not resumed)
       depth: state.depth,
@@ -381,6 +389,79 @@ defmodule CodingAgent.Core.Session do
   """
   @spec undo(String.t(), keyword()) :: {:ok, non_neg_integer()} | {:error, term()}
   def undo(id, opts \\ []), do: safe_call(id, {:undo, opts}, "undo", @call_timeout)
+
+  @doc """
+  Moves the live session to another workspace (same project, identical
+  workspace shape). Same session id; archives the current binding and
+  creates a new one; reloads target config/AGENTS/permissions/prompt.
+  Requires a turn boundary and a clean source unless `on_dirty: :allow`.
+
+  Target options: `workspace:`/`sandboxes:`, `target:` map, or
+  `manifest:`/`manifest_path:`.
+  """
+  @spec move(String.t(), keyword()) :: {:ok, State.t()} | {:error, term()}
+  def move(id, opts \\ []) do
+    case safe_call(id, {:move, opts}, "move", @call_timeout) do
+      {:error, :not_found} -> offline_move(id, opts)
+      other -> other
+    end
+  end
+
+  @doc """
+  Forks the session into a new session id bound to the target workspace
+  (same project, identical shape). Copies conversation/TODOs/model/agent,
+  resets usage/timing, carries no checkpoints/scratch/open tools and leaves
+  the source session unchanged. The new session is persisted and started.
+  """
+  @spec fork(String.t(), keyword()) :: {:ok, State.t()} | {:error, term()}
+  def fork(id, opts \\ []) do
+    case safe_call(id, {:fork, opts}, "fork", @call_timeout) do
+      {:error, :not_found} -> offline_fork(id, opts)
+      other -> other
+    end
+  end
+
+  defp offline_move(id, opts) do
+    with {:ok, state} <- offline_load(id),
+         {:ok, moved, meta} <- Transition.move(state, opts),
+         :ok <- Store.save(moved) do
+      if moved.persist? do
+        note = "· moved to #{meta.workspace || meta.workspace_root} (#{meta.to_binding_id})"
+        _ = Store.append_display(moved.id, :info, note)
+      end
+
+      {:ok, moved}
+    else
+      {:error, :enoent} -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp offline_fork(id, opts) do
+    with {:ok, state} <- offline_load(id),
+         {:ok, fork_state, _meta} <- Transition.fork(state, opts),
+         :ok <- ensure_new_session_id(fork_state.id),
+         {:ok, live} <- persist_fork(fork_state, id) do
+      {:ok, live}
+    else
+      {:error, :enoent} -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp offline_load(id) do
+    case Store.load(id) do
+      {:ok, state} -> {:ok, state}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp ensure_new_session_id(id) do
+    case Store.load(id) do
+      {:ok, _existing} -> {:error, :exists}
+      _ -> :ok
+    end
+  end
 
   @doc """
   Manually compacts the context now (`/compact`, ctrl-x c): summarize the
@@ -798,6 +879,10 @@ defmodule CodingAgent.Core.Session do
         # the model's todo list survives a resume (ADR 031), fitted to what
         # one request may carry
         todos: todos,
+        title: Keyword.get(opts, :title),
+        parent_session_id: Keyword.get(opts, :parent_session_id),
+        lineage_kind: Keyword.get(opts, :lineage_kind, :root),
+        forked_workspace: Keyword.get(opts, :forked_workspace),
         test_mode: test_mode,
         turn_runner: turn_runner,
         subagent_runner: subagent_runner,
@@ -805,7 +890,9 @@ defmodule CodingAgent.Core.Session do
         cost_module: Keyword.get(opts, :cost_module)
       )
 
-    {:ok, note_dropped_todos(state, dropped_todos)}
+    state = note_dropped_todos(state, dropped_todos)
+    if state.depth == 0, do: WriterLock.set_owners(state.id, State.sandbox_roots(state), self())
+    {:ok, state}
   end
 
   # Builds the bindings/sandboxes before the model/config snapshot is resolved:
@@ -832,6 +919,12 @@ defmodule CodingAgent.Core.Session do
 
     single_sandbox? = length(sandboxes) == 1
 
+    first_binding? =
+      case bindings do
+        [first | _] -> binding && first.id == binding.id
+        _ -> true
+      end
+
     sandboxes =
       Enum.map(sandboxes, fn sandbox ->
         profile = if is_map(sandbox.profile), do: sandbox.profile, else: %{}
@@ -839,7 +932,13 @@ defmodule CodingAgent.Core.Session do
         %{
           sandbox
           | scratch:
-              CodingAgent.Core.Session.Scratch.path(id, sandbox.id, legacy: single_sandbox?),
+              CodingAgent.Core.Session.Scratch.for_binding(
+                id,
+                binding && binding.id,
+                sandbox.id,
+                first_binding: first_binding?,
+                single_sandbox: single_sandbox?
+              ),
             profile: Map.put_new(profile, :workspace_root, Workspace.root(workspace))
         }
       end)
@@ -885,6 +984,12 @@ defmodule CodingAgent.Core.Session do
       binding ->
         single_sandbox? = length(binding.sandboxes) == 1
 
+        first_binding? =
+          case bindings do
+            [first | _] -> first.id == binding.id
+            _ -> true
+          end
+
         updated =
           Enum.map(binding.sandboxes, fn sandbox ->
             snapshot = Config.snapshot(workspace, sandbox)
@@ -924,8 +1029,12 @@ defmodule CodingAgent.Core.Session do
                 policy: final,
                 profile: profile,
                 scratch:
-                  CodingAgent.Core.Session.Scratch.path(session_id, sandbox.id,
-                    legacy: single_sandbox?
+                  CodingAgent.Core.Session.Scratch.for_binding(
+                    session_id,
+                    binding.id,
+                    sandbox.id,
+                    first_binding: first_binding?,
+                    single_sandbox: single_sandbox?
                   ),
                 checkpoints: sandbox_checkpoints
             }
@@ -1169,6 +1278,50 @@ defmodule CodingAgent.Core.Session do
   @impl true
   def handle_call(:state, _from, state), do: {:reply, {:ok, state}, state}
 
+  # Move/Fork (phase 04 step 4): boundary verbs handled in the session
+  # process so a live session's state and writer lock update atomically.
+  def handle_call({:move, opts}, _from, state) do
+    case Transition.move(state, opts) do
+      {:ok, new_state, meta} ->
+        WriterLock.set_owners(state.id, State.sandbox_roots(new_state), self())
+        persist(new_state)
+
+        if new_state.persist? do
+          note = "· moved to #{meta.workspace || meta.workspace_root} (#{meta.to_binding_id})"
+          _ = Store.append_display(new_state.id, :info, note)
+        end
+
+        broadcast(new_state, {:binding_changed, meta})
+        {:reply, {:ok, new_state}, new_state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call({:fork, opts}, _from, state) do
+    case Transition.fork(state, opts) do
+      {:ok, fork_state, _meta} ->
+        case ensure_new_session_id(fork_state.id) do
+          :ok ->
+            case persist_fork(fork_state, state.id) do
+              {:ok, live} ->
+                {:reply, {:ok, live}, state}
+
+              {:error, reason} ->
+                _ = Store.delete(fork_state.id)
+                {:reply, {:error, reason}, state}
+            end
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+        end
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
   # /undo (ADR 036): a boundary verb. Multi-sandbox: per sandbox via
   # `repo:`, or every sandbox with a checkpoint. Partial success is
   # messaged per sandbox; cross-repo atomics are not pretended.
@@ -1223,6 +1376,7 @@ defmodule CodingAgent.Core.Session do
   end
 
   def handle_call({:set_id, new_id}, _from, state) do
+    WriterLock.rename(state.id, new_id)
     {:reply, :ok, struct!(state, id: new_id)}
   end
 
@@ -1750,6 +1904,14 @@ defmodule CodingAgent.Core.Session do
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, %State{} = state) do
+    WriterLock.release(state.id)
+    :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
 
   # Re-resolve the window/limits against the now-loaded catalog. A
   # configured window never listens (it always wins), but re-resolving is
@@ -4091,6 +4253,30 @@ defmodule CodingAgent.Core.Session do
   # the queue are process-local, and the test seam is a closure that
   # must never be serialized (Store.restore clears them too, belt and
   # braces for snapshots written by an older build).
+  defp persist_fork(fork_state, source_id) do
+    with :ok <- Store.save(fork_state),
+         {:ok, _pid} <-
+           resume(fork_state,
+             test_mode: fork_state.test_mode,
+             interactive: fork_state.interactive
+           ) do
+      live =
+        case state(fork_state.id) do
+          {:ok, live} -> live
+          _ -> fork_state
+        end
+
+      _ = Store.save(live)
+      _ = Store.copy_display(source_id, fork_state.id)
+      {:ok, live}
+    else
+      {:error, reason} -> {:error, reason}
+      other -> {:error, other}
+    end
+  rescue
+    error -> {:error, {:fork_failed, Exception.message(error)}}
+  end
+
   defp persist(%{persist?: false} = state), do: state
 
   defp persist(state) do

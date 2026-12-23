@@ -65,6 +65,45 @@ defmodule CodingAgent.Core.Session.Scratch do
   end
 
   @doc """
+  The scratch directory for one session + binding + sandbox.
+
+  The first binding keeps the historical single-sandbox/per-sandbox layout
+  (compatibility); every later binding (a Move) gets its own binding segment
+  so a moved session does not inherit the old scratch tree. Bindings are
+  per-session history: `<base>/<session-id>/<binding-id>/<sandbox-id>`.
+  """
+  @spec for_binding(
+          String.t(),
+          String.t() | nil,
+          String.t() | nil,
+          keyword()
+        ) :: String.t()
+  def for_binding(id, binding_id, sandbox_id, opts \\ []) when is_binary(id) do
+    cond do
+      Keyword.get(opts, :first_binding, true) ->
+        path(id, sandbox_id, legacy: Keyword.get(opts, :single_sandbox, false))
+
+      is_binary(binding_id) ->
+        binding_path(id, binding_id, sandbox_id || "local")
+
+      true ->
+        path(id, sandbox_id, legacy: Keyword.get(opts, :single_sandbox, false))
+    end
+  end
+
+  @doc "The per-binding scratch directory used after a Move (or a later binding)."
+  @spec binding_path(String.t(), String.t(), String.t()) :: String.t()
+  def binding_path(id, binding_id, sandbox_id)
+      when is_binary(id) and is_binary(binding_id) and is_binary(sandbox_id) do
+    Path.join([
+      base_dir(),
+      validate_segment!(id, "session id"),
+      validate_segment!(binding_id, "binding id"),
+      validate_segment!(sandbox_id, "sandbox id")
+    ])
+  end
+
+  @doc """
   The scratch directory implied by a tool scope, or `nil` when the sandbox
   carries no session id (the no-op default and bare test scopes) — in which
   case the sandbox keeps its ephemeral tmpfs `/tmp`.

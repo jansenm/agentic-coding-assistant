@@ -60,6 +60,7 @@ defmodule CodingAgent.Core.Tools do
           optional(:policy) => CodingAgent.Core.Permissions.t() | nil,
           optional(:mounts) => CodingAgent.Core.Sandbox.Mounts.t(),
           optional(:session_id) => String.t() | nil,
+          optional(:scratch) => String.t() | nil,
           optional(:shell_mode) => CodingAgent.Core.Permissions.shell_mode(),
           optional(:depth) => non_neg_integer(),
           optional(:subagents) => [%{name: String.t(), description: String.t() | nil}]
@@ -373,7 +374,7 @@ defmodule CodingAgent.Core.Tools do
       # user presses esc (Core.Exec's cancellation note). A scope without
       # one (a bare test) simply keeps the deadline.
       session_id: Map.get(scope, :session_id),
-      scratch: CodingAgent.Core.Session.Scratch.from_scope(scope),
+      scratch: Map.get(scope, :scratch) || CodingAgent.Core.Session.Scratch.from_scope(scope),
       rw: Map.get(mounts, :rw, []),
       ro: Map.get(mounts, :ro, []),
       hide: Map.get(mounts, :hide, [])

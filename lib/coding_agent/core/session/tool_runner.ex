@@ -128,6 +128,7 @@ defmodule CodingAgent.Core.Session.ToolRunner do
       policy: Keyword.get(extras, :policy),
       mounts: mounts || Sandbox.Mounts.empty(),
       session_id: session_id,
+      scratch: Keyword.get(extras, :scratch),
       shell_mode: shell_mode,
       depth: Keyword.get(extras, :depth, 0),
       subagents: Keyword.get(extras, :subagents, [])
@@ -160,6 +161,7 @@ defmodule CodingAgent.Core.Session.ToolRunner do
           ownership: sandbox && sandbox.ownership,
           role: sandbox && sandbox.role,
           policy: (sandbox && sandbox.policy) || state.policy,
+          scratch: sandbox && sandbox.scratch,
           depth: state.depth,
           subagents: state.subagents
         ],
@@ -184,7 +186,8 @@ defmodule CodingAgent.Core.Session.ToolRunner do
       repo: MemberSandbox.label(sandbox),
       ownership: sandbox.ownership,
       role: sandbox.role,
-      policy: sandbox.policy || state.policy
+      policy: sandbox.policy || state.policy,
+      scratch: sandbox.scratch
     )
   end
 end

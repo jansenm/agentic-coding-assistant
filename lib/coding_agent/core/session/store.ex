@@ -520,6 +520,27 @@ defmodule CodingAgent.Core.Session.Store do
   end
 
   @doc """
+  Copies the immutable display view from one session to another (used by
+  Fork so the copied conversation is visible in the picker/export without
+  modifying the source session). Best effort like other display writes.
+  """
+  @spec copy_display(String.t(), String.t()) :: :ok | {:error, term()}
+  def copy_display(source_id, target_id)
+      when is_binary(source_id) and is_binary(target_id) do
+    with_db(fn db ->
+      exec(
+        db,
+        """
+        INSERT OR REPLACE INTO display (session_id, seq, kind, text, agent, meta)
+        SELECT ?, seq, kind, text, agent, meta
+        FROM display WHERE session_id = ?
+        """,
+        [target_id, source_id]
+      )
+    end)
+  end
+
+  @doc """
   The display view for a session, oldest first. The `text` is plain
   text; `meta` is decoded back to a term. Reads the immutable record —
   used to render a resumed transcript.
@@ -1001,14 +1022,20 @@ defmodule CodingAgent.Core.Session.Store do
 
   defp rename_state_scratch(%State{} = state, new_id) do
     bindings =
-      Enum.map(state.bindings, fn binding ->
+      state.bindings
+      |> Enum.with_index()
+      |> Enum.map(fn {binding, index} ->
         single_sandbox? = length(binding.sandboxes) == 1
 
         sandboxes =
           Enum.map(binding.sandboxes, fn sandbox ->
             %{
               sandbox
-              | scratch: Scratch.path(new_id, sandbox.id, legacy: single_sandbox?)
+              | scratch:
+                  Scratch.for_binding(new_id, binding.id, sandbox.id,
+                    first_binding: index == 0,
+                    single_sandbox: single_sandbox?
+                  )
             }
           end)
 

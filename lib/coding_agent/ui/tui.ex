@@ -3429,6 +3429,23 @@ defmodule CodingAgent.UI.Tui do
     {:noreply, %{touch(state) | todos: todos}}
   end
 
+  # A Move (phase 04 step 4) changed the active binding in place: mirror
+  # the new workspace heading/sandbox and show the visible change line.
+  def handle_info({:agent, {:binding_changed, meta}}, state) when is_map(meta) do
+    root = Map.get(meta, :workspace_root) || state.workspace_root
+    label = Map.get(meta, :active_sandbox) || session_active_sandbox(state.session_id)
+    note = "· moved to #{Map.get(meta, :workspace) || root}"
+
+    {:noreply,
+     %{
+       touch(state)
+       | workspace_root: root,
+         sandbox_label: label || state.sandbox_label,
+         sandboxes: session_sandboxes(state.session_id),
+         transcript: state.transcript ++ [{:info, note}]
+     }}
+  end
+
   # A `task` call started a child session (ADR 017/018). The child's own
   # events arrive on the child's channel; the parent event just tells the
   # UI a delegation is live, so the live band and sidebar can name the
