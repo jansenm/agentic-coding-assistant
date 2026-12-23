@@ -71,24 +71,30 @@ defmodule CodingAgent.Core.Tools.DeleteFile do
           "to remove it with its contents; `dir: true` is refused for a path " <>
           "that is not a real directory. Auto-approved by policy unless a " <>
           "permissions file tightens it.",
-      parameter_schema: [
-        path: [type: :string, required: true, doc: "Path to delete"],
-        dir: [
-          type: :boolean,
-          required: false,
-          doc: "Pass `--dir`: delete an empty directory (refused for a file or a symlink)"
-        ],
-        recursive: [
-          type: :boolean,
-          required: false,
-          doc: "Pass `--recursive`: delete a directory and its contents"
-        ]
-      ],
+      parameter_schema:
+        Tools.repo_parameter(scope) ++
+          [
+            path: [type: :string, required: true, doc: "Path to delete"],
+            dir: [
+              type: :boolean,
+              required: false,
+              doc: "Pass `--dir`: delete an empty directory (refused for a file or a symlink)"
+            ],
+            recursive: [
+              type: :boolean,
+              required: false,
+              doc: "Pass `--recursive`: delete a directory and its contents"
+            ]
+          ],
       callback: fn args -> execute(scope, args) end
     )
   end
 
   defp execute(scope, args) do
+    with {:ok, scope} <- Tools.for_repo(scope, args), do: do_execute(scope, args)
+  end
+
+  defp do_execute(scope, args) do
     path = Map.get(args, :path) || Map.get(args, "path")
 
     if is_binary(path) and path != "" do

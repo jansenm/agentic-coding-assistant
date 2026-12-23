@@ -40,30 +40,36 @@ defmodule CodingAgent.Core.Tools.ReadFile do
           "output named in a truncation note), pass `offset` and `limit` " <>
           "to read a line window instead — the whole-file cap does not " <>
           "apply to a window.",
-      parameter_schema: [
-        path: [
-          type: :string,
-          required: true,
-          doc: "Path to read (relative paths resolve against the session sandbox root)"
-        ],
-        offset: [
-          type: :integer,
-          required: false,
-          doc:
-            "1-based first line to read (default 1; requires `limit` when given; omit both for the whole file)"
-        ],
-        limit: [
-          type: :integer,
-          required: false,
-          doc:
-            "Number of lines to read from `offset` (or the first `limit` lines when `offset` is omitted; default 200)"
-        ]
-      ],
+      parameter_schema:
+        Tools.repo_parameter(scope) ++
+          [
+            path: [
+              type: :string,
+              required: true,
+              doc: "Path to read (relative paths resolve against the session sandbox root)"
+            ],
+            offset: [
+              type: :integer,
+              required: false,
+              doc:
+                "1-based first line to read (default 1; requires `limit` when given; omit both for the whole file)"
+            ],
+            limit: [
+              type: :integer,
+              required: false,
+              doc:
+                "Number of lines to read from `offset` (or the first `limit` lines when `offset` is omitted; default 200)"
+            ]
+          ],
       callback: fn args -> execute(scope, args) end
     )
   end
 
   defp execute(scope, args) do
+    with {:ok, scope} <- Tools.for_repo(scope, args), do: do_execute(scope, args)
+  end
+
+  defp do_execute(scope, args) do
     path = Map.get(args, :path) || Map.get(args, "path")
     offset = Map.get(args, :offset) || Map.get(args, "offset")
     limit = Map.get(args, :limit) || Map.get(args, "limit")

@@ -35,9 +35,13 @@ File locations
      - user
      - Model, providers, runtime knobs, stores, sandbox.
    * - ``<workspace_root>/.coding-agent/config.toml``
-     - project
-     - Same shape as the user file; overlays it. ``rw`` mounts are ignored
-       here (non-elevation).
+     - workspace
+     - Same shape as the user file; overlays the user layer. ``rw`` mounts
+       are ignored here (non-elevation).
+   * - ``<sandbox_root>/.coding-agent/config.toml``
+     - sandbox
+     - Same shape; overlays the workspace layer per repo sandbox. ``rw``
+       mounts are ignored here too.
    * - ``~/.config/coding-agent/ui.toml``
      - user
      - Keymap overrides.
@@ -45,16 +49,21 @@ File locations
      - user
      - Tool enablement and per-path decisions.
    * - ``<workspace_root>/.coding-agent/permissions.toml``
-     - project
+     - workspace
      - Same shape; may only tighten the user layer.
+   * - ``<sandbox_root>/.coding-agent/permissions.toml``
+     - sandbox
+     - Same shape; merged most-restrictive-wins per sandbox.
    * - ``~/.local/share/coding-agent/auth.toml``
      - user only
      - API keys (``[<provider>] api_key``). Never read from a project.
 
 Layer order, weakest to strongest: shipped ``priv`` defaults, global
-``~/.config/coding-agent``, project ``<workspace_root>/.coding-agent``,
-environment / CLI. Missing files are fine; malformed TOML is a hard error
-naming the file (ADR 014).
+``~/.config/coding-agent``, workspace ``<workspace_root>/.coding-agent``,
+sandbox ``<sandbox_root>/.coding-agent``, environment / CLI. Permissions
+across workspace and sandbox layers merge most-restrictive-wins; ``AGENTS.md``
+is composed workspace first, then the sandboxes. Missing files are fine;
+malformed TOML is a hard error naming the file (ADR 014/051).
 
 ``config.toml`` keys
 --------------------

@@ -84,7 +84,7 @@ defmodule CodingAgent.Core.Checkpoint do
     # ref carries), never from a possibly-different `scope.session_id`.
     profile = Git.profile(Map.put(sandbox, :session_id, session_id))
 
-    case scratch_paths(session_id, profile) do
+    case scratch_paths(profile) do
       nil ->
         :skip
 
@@ -366,14 +366,14 @@ defmodule CodingAgent.Core.Checkpoint do
   # path, and a future platform sandbox can bind differently. `{host_file,
   # sandbox_file}`, or nil when there is no session scratch (then `/tmp` is
   # a per-call tmpfs and the index could not survive between calls).
-  defp scratch_paths(session_id, profile) do
-    case CodingAgent.Core.Session.Scratch.from_scope(%{session_id: session_id}) do
-      nil ->
-        nil
-
-      base ->
+  defp scratch_paths(profile) do
+    case Map.get(profile, :scratch) do
+      base when is_binary(base) and base != "" ->
         host = Path.join(base, "checkpoint-index")
         {host, CodingAgent.Core.Sandbox.visible_path(host, profile)}
+
+      _ ->
+        nil
     end
   end
 

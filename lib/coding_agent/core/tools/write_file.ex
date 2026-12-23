@@ -51,24 +51,30 @@ defmodule CodingAgent.Core.Tools.WriteFile do
           "The parent directory must exist; pass `parents: true` to create " <>
           "it (and any missing chain) first. " <>
           "Auto-approved by policy unless a permissions file tightens it.",
-      parameter_schema: [
-        path: [
-          type: :string,
-          required: true,
-          doc: "Path to write (relative paths resolve against the session sandbox root)"
-        ],
-        content: [type: :string, required: true, doc: "Full file content to write"],
-        parents: [
-          type: :boolean,
-          required: false,
-          doc: "Pass `--parents` to mkdir: create a missing parent directory first"
-        ]
-      ],
+      parameter_schema:
+        Tools.repo_parameter(scope) ++
+          [
+            path: [
+              type: :string,
+              required: true,
+              doc: "Path to write (relative paths resolve against the session sandbox root)"
+            ],
+            content: [type: :string, required: true, doc: "Full file content to write"],
+            parents: [
+              type: :boolean,
+              required: false,
+              doc: "Pass `--parents` to mkdir: create a missing parent directory first"
+            ]
+          ],
       callback: fn args -> execute(scope, args) end
     )
   end
 
   defp execute(scope, args) do
+    with {:ok, scope} <- Tools.for_repo(scope, args), do: do_execute(scope, args)
+  end
+
+  defp do_execute(scope, args) do
     path = Map.get(args, :path) || Map.get(args, "path")
     content = Map.get(args, :content) || Map.get(args, "content") || ""
     parents = Map.get(args, :parents) || Map.get(args, "parents") || false

@@ -97,19 +97,19 @@ defmodule CodingAgent.Core.Permissions do
   # -- Loading -----------------------------------------------------------------
 
   @doc """
-  Loads the layered policy for a workspace. Fails closed: any
-  malformed layer raises with the file named (never degrades to
-  defaults). Missing files are fine.
+  Loads the layered policy for a workspace/sandbox. The layers are user,
+  workspace and sandbox project policy files, all merged with
+  most-restrictive-wins (a workspace or sandbox file can only tighten a
+  user decision). Missing files are fine; malformed layers raise.
   """
-  @spec load(String.t() | nil, String.t() | nil) :: t()
-  def load(user_file \\ nil, repo_file \\ nil) do
-    user_layer = load_layer(user_file)
-    repo_layer = load_layer(repo_file)
+  @spec load(String.t() | nil, String.t() | nil, String.t() | nil) :: t()
+  def load(user_file \\ nil, repo_file \\ nil, sandbox_file \\ nil) do
+    layers = [load_layer(user_file), load_layer(repo_file), load_layer(sandbox_file)]
 
     %__MODULE__{
-      entries: merge_layers([user_layer, repo_layer]),
-      enabled: enabled_tools([user_layer, repo_layer]),
-      shell_mode: merge_shell_mode([user_layer, repo_layer])
+      entries: merge_layers(layers),
+      enabled: enabled_tools(layers),
+      shell_mode: merge_shell_mode(layers)
     }
   end
 

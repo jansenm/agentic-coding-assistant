@@ -66,12 +66,14 @@ defmodule CodingAgent.Core.Sandbox.Mounts do
   def resolve(layers) when is_list(layers) do
     shipped = Enum.at(layers, 0, %{})
     global = Enum.at(layers, 1, %{})
-    project = Enum.at(layers, 2, %{})
+    # Every layer after shipped+global is a project layer (workspace, then
+    # sandbox): it may add ro/hide but never rw (ADR 015 non-elevation).
+    projects = Enum.drop(layers, 2)
 
     %{
       rw: dedup([shipped, global], :rw),
-      ro: dedup([shipped, global, project], :ro),
-      hide: prune_descendants(dedup([shipped, global, project], :hide))
+      ro: dedup([shipped, global | projects], :ro),
+      hide: prune_descendants(dedup([shipped, global | projects], :hide))
     }
   end
 

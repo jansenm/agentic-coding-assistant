@@ -39,6 +39,7 @@ defmodule CodingAgent.Core.Tools do
   alias CodingAgent.Core.Tools.TodoWrite
   alias CodingAgent.Core.Tools.WebFetch
   alias CodingAgent.Core.Tools.WriteFile
+  alias CodingAgent.Core.Workspace.Sandbox
 
   @typedoc """
   A tool scope: the root directory the tool may operate in, the resolved
@@ -48,6 +49,15 @@ defmodule CodingAgent.Core.Tools do
   """
   @type scope :: %{
           required(:root) => String.t(),
+          optional(:workspace_root) => String.t() | nil,
+          optional(:workspace) => CodingAgent.Core.Workspace.t() | nil,
+          optional(:sandboxes) => [Sandbox.t()],
+          optional(:sandbox_id) => String.t() | nil,
+          optional(:repo) => String.t() | nil,
+          optional(:ownership) => String.t() | nil,
+          optional(:role) => String.t() | nil,
+          optional(:sandbox) => Sandbox.t() | nil,
+          optional(:policy) => CodingAgent.Core.Permissions.t() | nil,
           optional(:mounts) => CodingAgent.Core.Sandbox.Mounts.t(),
           optional(:session_id) => String.t() | nil,
           optional(:shell_mode) => CodingAgent.Core.Permissions.shell_mode(),
@@ -101,6 +111,153 @@ defmodule CodingAgent.Core.Tools do
   @doc "Every tool module this build knows, in registry order."
   @spec modules() :: [module()]
   def modules, do: @modules
+
+  @sandbox_bound ~w(read_file write_file edit delete_file move_file move_region
+                    list_dir grep glob shell git)
+
+  @doc "The tool names that must resolve an explicit sandbox/repo target."
+  @spec sandbox_bound?(String.t()) :: boolean()
+  def sandbox_bound?(name), do: name in @sandbox_bound
+
+  @doc "The sandboxes carried by a tool scope, or the legacy single-sandbox fallback."
+  @spec sandboxes(scope()) :: [Sandbox.t()]
+  def sandboxes(scope) when is_map(scope) do
+    case Map.get(scope, :sandboxes) do
+      list when is_list(list) and list != [] ->
+        Enum.map(list, &Sandbox.from_map/1)
+
+      _ ->
+        [legacy_sandbox(scope)]
+    end
+  end
+
+  @doc """
+  Resolves a call's `repo` to a sandbox-specific scope. In a multi-sandbox
+  workspace `repo` is required and must name a known sandbox; in the
+  single-sandbox compatibility bridge an omitted `repo` resolves to that
+  one sandbox, while an unknown explicit `repo` is still an error. No
+  fallback to another sandbox exists.
+  """
+  @spec for_repo(scope(), map() | keyword() | term()) :: {:ok, scope()} | {:error, String.t()}
+  def for_repo(scope, args) when is_map(scope) do
+    case resolve_repo(scope, args) do
+      {:ok, _sandbox, scope} -> {:ok, scope}
+      {:error, message} -> error(message)
+    end
+  end
+
+  def for_repo(_scope, _args), do: error("tool scope is invalid")
+
+  @doc "Resolves the target sandbox and its scoped tool map, or explains why not."
+  @spec resolve_repo(scope(), term()) ::
+          {:ok, Sandbox.t(), scope()} | {:error, String.t()}
+  def resolve_repo(scope, args) when is_map(scope) do
+    sboxes = sandboxes(scope)
+    repo = repo_arg(args)
+
+    cond do
+      is_binary(repo) and repo != "" ->
+        case Enum.find(sboxes, &Sandbox.matches_repo?(&1, repo)) do
+          nil -> {:error, unknown_repo_message(repo, sboxes)}
+          sandbox -> {:ok, sandbox, scope_for_sandbox(scope, sandbox)}
+        end
+
+      repo != nil and repo != "" ->
+        {:error, "repo must be a non-empty string. " <> available_message(sboxes)}
+
+      length(sboxes) == 1 ->
+        sandbox = hd(sboxes)
+        {:ok, sandbox, scope_for_sandbox(scope, sandbox)}
+
+      true ->
+        {:error,
+         "missing `repo`: a sandbox-bound tool needs the target repository. " <>
+           available_message(sboxes)}
+    end
+  end
+
+  def resolve_repo(_scope, _args),
+    do: {:error, "tool scope is invalid"}
+
+  @doc "The `repo` parameter schema fragment for a sandbox-bound tool."
+  @spec repo_parameter(scope()) :: keyword()
+  def repo_parameter(scope) do
+    doc =
+      case sandboxes(scope) do
+        [one] ->
+          "Repository/sandbox name (optional in this single-sandbox session: " <>
+            "#{Sandbox.label(one)})."
+
+        many ->
+          "Repository/sandbox name (required in a multi-repo workspace). One of: " <>
+            Enum.map_join(many, ", ", &Sandbox.label/1)
+      end
+
+    [repo: [type: :string, required: false, doc: doc]]
+  end
+
+  defp repo_arg(args) when is_map(args), do: Map.get(args, :repo) || Map.get(args, "repo")
+  defp repo_arg(args) when is_list(args), do: Keyword.get(args, :repo)
+
+  defp legacy_sandbox(scope) do
+    root = Map.get(scope, :root) || File.cwd!()
+    repo = Map.get(scope, :repo) || Path.basename(root)
+
+    %Sandbox{
+      id: Map.get(scope, :sandbox_id) || "local",
+      repo: repo,
+      member: repo,
+      name: repo,
+      root: Path.expand(root),
+      ownership: Map.get(scope, :ownership) || "owned",
+      role: Map.get(scope, :role),
+      profile: %{
+        mounts: Map.get(scope, :mounts) || CodingAgent.Core.Sandbox.Mounts.empty(),
+        shell_mode: Map.get(scope, :shell_mode, :rw)
+      },
+      policy: Map.get(scope, :policy)
+    }
+  end
+
+  defp scope_for_sandbox(scope, %Sandbox{} = sandbox) do
+    profile = if is_map(sandbox.profile), do: sandbox.profile, else: %{}
+    mounts = Sandbox.mounts(sandbox)
+
+    mounts =
+      if mounts == CodingAgent.Core.Sandbox.Mounts.empty(),
+        do: Map.get(scope, :mounts) || mounts,
+        else: mounts
+
+    %{
+      root: Sandbox.root(sandbox) || Map.fetch!(scope, :root),
+      workspace_root: Map.get(scope, :workspace_root),
+      workspace: Map.get(scope, :workspace),
+      sandboxes: Map.get(scope, :sandboxes),
+      sandbox_id: sandbox.id,
+      repo: Sandbox.label(sandbox),
+      ownership: sandbox.ownership,
+      role: sandbox.role,
+      sandbox: sandbox,
+      policy: sandbox.policy || Map.get(scope, :policy),
+      mounts: mounts,
+      session_id: Map.get(scope, :session_id),
+      shell_mode: Sandbox.shell_mode(sandbox),
+      depth: Map.get(scope, :depth, 0),
+      subagents: Map.get(scope, :subagents, []),
+      read_only: Sandbox.read_only?(sandbox) or profile[:read_only] == true
+    }
+  end
+
+  defp available_message(sboxes) do
+    "available sandboxes: " <>
+      Enum.map_join(sboxes, ", ", fn sandbox ->
+        "#{Sandbox.label(sandbox)} (#{Sandbox.root(sandbox)})"
+      end)
+  end
+
+  defp unknown_repo_message(repo, sboxes) do
+    "unknown repo #{inspect(repo)}. " <> available_message(sboxes)
+  end
 
   @doc """
   The path arguments of a tool by name.
@@ -193,9 +350,10 @@ defmodule CodingAgent.Core.Tools do
 
     %{
       root: Map.fetch!(scope, :root),
+      workspace_root: Map.get(scope, :workspace_root),
       network: false,
       change_vcs: false,
-      root_ro: Map.get(scope, :shell_mode) == :ro,
+      root_ro: Map.get(scope, :shell_mode) == :ro or Map.get(scope, :read_only) == true,
       # The owning session, so `Exec` can abort a running command when the
       # user presses esc (Core.Exec's cancellation note). A scope without
       # one (a bare test) simply keeps the deadline.

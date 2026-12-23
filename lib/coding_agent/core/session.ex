@@ -57,6 +57,7 @@ defmodule CodingAgent.Core.Session do
   alias CodingAgent.Core.Interrupt
   alias CodingAgent.Core.Permissions
   alias CodingAgent.Core.ToolCall
+  alias CodingAgent.Core.Tools
   alias CodingAgent.Core.Workspace
   alias CodingAgent.Core.Workspace.Sandbox, as: MemberSandbox
 
@@ -250,8 +251,9 @@ defmodule CodingAgent.Core.Session do
       model: state.model,
       bindings: state.bindings,
       current_binding_id: state.current_binding_id,
-      checkpoints: state.checkpoints,
       policy: state.base_policy || state.policy,
+      base_policies:
+        Map.new(State.sandboxes(state), &{&1.id, &1.base_policy || &1.policy || state.policy}),
       agent: resumable_agent_name(state),
       # carry the caller's prompt override so a model switch after resume
       # recomposes from it rather than falling back to the model file
@@ -337,7 +339,7 @@ defmodule CodingAgent.Core.Session do
   defp resumable_agent_name(%State{agent: nil}), do: nil
 
   defp resumable_agent_name(%State{agent: %{name: name}} = state) do
-    case Config.agents(State.root(state)) do
+    case agents_of(state) do
       {:ok, agents} ->
         if Enum.any?(agents, &(&1.name == name and Agent.selectable?(&1))),
           do: name,
@@ -388,8 +390,8 @@ defmodule CodingAgent.Core.Session do
   `{:error, :nothing_to_undo}` when the session has none. Refused while a
   turn is in flight (`{:error, :busy}`) — undo is a boundary verb.
   """
-  @spec undo(String.t()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def undo(id), do: safe_call(id, :undo, "undo", @call_timeout)
+  @spec undo(String.t(), keyword()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def undo(id, opts \\ []), do: safe_call(id, {:undo, opts}, "undo", @call_timeout)
 
   @doc """
   Manually compacts the context now (`/compact`, ctrl-x c): summarize the
@@ -515,26 +517,29 @@ defmodule CodingAgent.Core.Session do
   @spec debug_complete_turn(State.t(), String.t(), [{atom(), String.t()}]) :: State.t()
   def debug_complete_turn(state, text, blocks), do: complete_turn(state, text, blocks)
 
+  # Test-only seam for the tool execution path (checkpoints/tool isolation)
+  # without a provider: execute one round's calls directly on a state.
+  @doc false
+  @spec debug_execute_tools(State.t(), [term()]) :: {State.t(), [map()]}
+  def debug_execute_tools(%State{} = state, calls), do: execute_tools(state, calls)
+
   # -- Server -----------------------------------------------------------------
 
   @impl true
   def init(opts) do
     id = Keyword.fetch!(opts, :id)
-    {root, bindings, current_binding_id} = initial_context(opts)
+    {workspace, root, bindings, current_binding_id} = initial_context(opts)
 
-    # ONE typed read of the layered file config (Core.Config): merged
-    # config/ui, permissions, mounts, providers and agent definitions.
-    # `load/1` already merged permissions and (with cached layers)
-    # mounts; the old code read the same files three times through
-    # three paths (init and load_policy).
-    snapshot = Config.snapshot(root)
+    {bindings, current_binding_id, sandboxes, base_snapshot} =
+      prepare_bindings(id, workspace, root, bindings, current_binding_id)
 
-    # no model in code (user decision): a fresh session needs the
-    # configured default; nil fails loudly here (the TUI guard usually
-    # catches this first)
+    # No model in code (user decision): a fresh session needs the configured
+    # default; nil fails loudly here (the TUI guard usually catches this
+    # first). The first active sandbox's layered snapshot wins for the
+    # single-sandbox compatibility path.
     model =
       Keyword.get(opts, :model) ||
-        Config.model(snapshot) ||
+        Config.model(base_snapshot) ||
         raise(Config.no_model_message())
 
     # ADR 030: a usable confining sandbox is a precondition for EVERY
@@ -547,7 +552,6 @@ defmodule CodingAgent.Core.Session do
     end
 
     test_mode = Keyword.get(opts, :test_mode, false)
-    policy = Keyword.get(opts, :policy) || snapshot.permissions
 
     # Drop checkpoint refs of sessions that are GONE (review N54): a killed
     # TUI leaves refs behind, and (before N53) each pinned its whole tree.
@@ -610,24 +614,60 @@ defmodule CodingAgent.Core.Session do
       end
 
     # The system prompt is framework + project memory (4c, AGENTS.md) +
-    # the agent definition's prompt (ADR 017), composed by Session.Prompt.
+    # the workspace/sandbox list + the agent definition's prompt (ADR 017).
     # base_policy/base_prompt are the values BEFORE the agent layer, kept
     # so a later set_agent/2 (Tab switch) recomputes from scratch:
     # apply_agent narrows, so stacking a second definition would compound
     # the first's restrictions.
-    base_policy = policy
-    # The framework prompt is selected for the model (ADR 024), so
-    # `base_prompt` depends on it; a model switch recomposes (set_model /
-    # apply_pending_switches). A caller-supplied override wins over the
-    # model file and is kept for that recomposition.
-    prompt_override = Keyword.get(opts, :system_prompt)
-    base_prompt = Prompt.base(prompt_override, root, model, store_row())
+    active_base_policy =
+      Keyword.get(opts, :policy) || base_snapshot.permissions
 
-    {agent, policy, system_prompt} =
-      case resolve_agent(Keyword.get(opts, :agent), policy, base_prompt, snapshot.agents) do
+    prompt_override = Keyword.get(opts, :system_prompt)
+    prompt_context = workspace || root
+
+    base_prompt =
+      Prompt.base(
+        prompt_override,
+        prompt_context,
+        model,
+        Keyword.put(store_row(), :sandboxes, sandboxes)
+      )
+
+    {agent, primary_policy, system_prompt} =
+      case resolve_agent(
+             Keyword.get(opts, :agent),
+             active_base_policy,
+             base_prompt,
+             base_snapshot.agents
+           ) do
         {:ok, agent, policy, prompt} -> {agent, policy, prompt}
         {:error, reason} -> raise ArgumentError, format_agent_error(reason)
       end
+
+    # Per-sandbox policy/profile/scratch (phase 04 step 2): each sandbox
+    # gets its own merged policy (user < workspace < sandbox + agent),
+    # mounts, shell mode, read-only ownership rules, scratch and checkpoint
+    # stack. The first/active sandbox mirrors the legacy top-level state
+    # fields for single-sandbox compatibility.
+    checkpoints = Keyword.get(opts, :checkpoints)
+
+    {bindings, active_sandbox} =
+      put_sandbox_context(
+        bindings,
+        current_binding_id,
+        workspace,
+        agent,
+        Keyword.get(opts, :policy),
+        Keyword.get(opts, :base_policies),
+        id,
+        checkpoints,
+        primary_policy
+      )
+
+    base_policy = (active_sandbox && active_sandbox.base_policy) || active_base_policy
+    policy = (active_sandbox && active_sandbox.policy) || primary_policy
+    active_snapshot = active_snapshot(base_snapshot, workspace, active_sandbox)
+    active_mounts = MemberSandbox.mounts(active_sandbox) || active_snapshot.mounts
 
     # The compaction window and its two limits (ADR 037), resolved from the
     # layered config / catalog / fallback and stored on the state, so the
@@ -649,9 +689,9 @@ defmodule CodingAgent.Core.Session do
       end
 
     {{window, soft_limit, hard_limit}, window_source} =
-      Config.compaction_limits_resolved(snapshot, effective_model)
+      Config.compaction_limits_resolved(active_snapshot, effective_model)
 
-    unless Config.context_window_configured?(snapshot) do
+    unless Config.context_window_configured?(active_snapshot) do
       CodingAgent.Core.Providers.Catalog.subscribe()
     end
 
@@ -679,6 +719,9 @@ defmodule CodingAgent.Core.Session do
     # request would be refused before the model could write a shorter one.
     {todos, dropped_todos} = Prompt.fit_todos(Keyword.get(opts, :todos, []))
 
+    effective_checkpoints =
+      checkpoints || (active_sandbox && active_sandbox.checkpoints) || []
+
     state =
       State.new(
         id: id,
@@ -687,7 +730,7 @@ defmodule CodingAgent.Core.Session do
         status: status,
         bindings: bindings,
         current_binding_id: current_binding_id,
-        checkpoints: Keyword.get(opts, :checkpoints, []),
+        checkpoints: effective_checkpoints,
         policy: policy,
         pending_tool_calls: pending_tool_calls,
         pending_round_calls: pending_round_calls,
@@ -699,11 +742,10 @@ defmodule CodingAgent.Core.Session do
         # providers (ollama_cloud via provider = "openai") failed closed
         # with :bad_entry and the model menu showed only the current
         # model.
-        provider_config: snapshot.providers,
-        # Sandbox mount schema (ADR 015): rw/ro/hide from the config
-        # layers. `rw` may only come from shipped + global, so a repo
-        # cannot widen its own sandbox.
-        mounts: snapshot.mounts,
+        provider_config: active_snapshot.providers,
+        # Active sandbox mount schema (ADR 015) for legacy single-sandbox
+        # state consumers; per-sandbox mounts live in sandbox.profile.
+        mounts: active_mounts,
         # the resolved agent definition (ADR 017), or nil. The UI reads its
         # name/model for the two slots (ADR 018); the gate uses its policy
         # layer via state.policy.
@@ -722,11 +764,11 @@ defmodule CodingAgent.Core.Session do
         compaction_backoff: compaction_backoff,
         # the per-turn round budget resolved from config.toml (ADR 025);
         # an agent's max_turns overrides it per turn (State.tool_budget/1)
-        max_tool_rounds: Config.max_tool_rounds(snapshot),
+        max_tool_rounds: Config.max_tool_rounds(active_snapshot),
         # the session's reasoning effort (ADR 029), resolved from the same
         # layered config.toml; rides every request via wire_request/2.
         # A malformed value raises inside Config (loud, never a no-op).
-        reasoning_effort: Config.reasoning_effort(snapshot),
+        reasoning_effort: Config.reasoning_effort(active_snapshot),
         # the model window and the two compaction limits (ADR 037)
         context_window: window,
         compaction_soft_limit: soft_limit,
@@ -739,7 +781,7 @@ defmodule CodingAgent.Core.Session do
         # child is depth 1 (no further delegation). The names a `task` call
         # may delegate to are resolved here so the tool can advertise them.
         depth: Keyword.get(opts, :depth, 0),
-        subagents: delegatable_names(Config.agents(root)),
+        subagents: delegatable_names(active_snapshot.agents),
         persist?: Keyword.get(opts, :persist?, true),
         # a resumed budget pause re-offers its dialog (the held round and
         # the question are durable)
@@ -757,14 +799,143 @@ defmodule CodingAgent.Core.Session do
         idle_compaction_runner: idle_compaction_runner,
         cost_module: Keyword.get(opts, :cost_module)
       )
-      |> State.update_active_sandbox(%{
-        policy: policy,
-        profile: snapshot.mounts,
-        scratch: CodingAgent.Core.Session.Scratch.path(id),
-        checkpoints: Keyword.get(opts, :checkpoints, [])
-      })
 
     {:ok, note_dropped_todos(state, dropped_todos)}
+  end
+
+  # Builds the bindings/sandboxes before the model/config snapshot is resolved:
+  # a fresh legacy/single-sandbox context gets a scratch path and the
+  # persisted checkpoints; a resumed binding keeps its history.
+  defp prepare_bindings(_id, _workspace, root, [], nil) do
+    {[], nil, [], Config.snapshot(root)}
+  end
+
+  defp prepare_bindings(id, workspace, root, bindings, current_binding_id) do
+    binding = Binding.active(bindings, current_binding_id)
+    sandboxes = if binding, do: binding.sandboxes, else: []
+
+    snapshots =
+      Map.new(sandboxes, fn sandbox ->
+        {sandbox.id, Config.snapshot(workspace, sandbox)}
+      end)
+
+    base_snapshot =
+      case sandboxes do
+        [first | _] -> Map.get(snapshots, first.id) || Config.snapshot(workspace, first)
+        [] -> Config.snapshot(workspace || root)
+      end
+
+    sandboxes =
+      Enum.map(sandboxes, fn sandbox ->
+        profile = if is_map(sandbox.profile), do: sandbox.profile, else: %{}
+
+        %{
+          sandbox
+          | scratch: CodingAgent.Core.Session.Scratch.path(id, sandbox.id),
+            profile: Map.put_new(profile, :workspace_root, Workspace.root(workspace))
+        }
+      end)
+
+    bindings =
+      case binding do
+        nil ->
+          bindings
+
+        binding ->
+          updated = %{binding | sandboxes: sandboxes}
+          Enum.map(bindings, &if(&1.id == binding.id, do: updated, else: &1))
+      end
+
+    {bindings, binding && binding.id, sandboxes, base_snapshot}
+  end
+
+  defp active_snapshot(base_snapshot, workspace, active_sandbox) do
+    if active_sandbox do
+      Config.snapshot(workspace, active_sandbox)
+    else
+      base_snapshot
+    end
+  end
+
+  defp put_sandbox_context(
+         bindings,
+         current_binding_id,
+         workspace,
+         agent,
+         explicit_policy,
+         base_policies,
+         session_id,
+         checkpoints,
+         primary_policy
+       ) do
+    binding = Binding.active(bindings, current_binding_id)
+
+    case binding do
+      nil ->
+        {bindings, nil}
+
+      binding ->
+        updated =
+          Enum.map(binding.sandboxes, fn sandbox ->
+            snapshot = Config.snapshot(workspace, sandbox)
+
+            base =
+              Map.get(base_policies || %{}, sandbox.id) || explicit_policy || snapshot.permissions
+
+            final =
+              if agent do
+                Permissions.apply_agent(base, agent)
+              else
+                base
+              end
+
+            read_only = MemberSandbox.read_only?(sandbox)
+
+            profile = %{
+              mounts: snapshot.mounts,
+              shell_mode: if(read_only, do: :ro, else: Permissions.shell_mode(final)),
+              workspace_root: Workspace.root(workspace),
+              ownership: sandbox.ownership,
+              role: sandbox.role,
+              read_only: read_only,
+              checkpoint_depth: Config.checkpoint_depth(snapshot)
+            }
+
+            sandbox_checkpoints =
+              if checkpoints != nil and length(binding.sandboxes) == 1 do
+                checkpoints
+              else
+                sandbox.checkpoints
+              end
+
+            %{
+              sandbox
+              | base_policy: base,
+                policy: final,
+                profile: profile,
+                scratch: CodingAgent.Core.Session.Scratch.path(session_id, sandbox.id),
+                checkpoints: sandbox_checkpoints
+            }
+          end)
+
+        updated =
+          case updated do
+            [first | _] ->
+              # keep the first/active policy identical to the one the agent
+              # resolver produced (it is the same base + agent computation)
+              [%{first | policy: primary_policy} | tl(updated)]
+
+            [] ->
+              []
+          end
+
+        updated_binding = %{binding | sandboxes: updated}
+
+        bindings =
+          Enum.map(bindings, &if(&1.id == binding.id, do: updated_binding, else: &1))
+
+        {bindings, List.first(updated)}
+    end
   end
 
   # Resolves the session's workspace context. A fresh session accepts either
@@ -775,22 +946,24 @@ defmodule CodingAgent.Core.Session do
       Keyword.has_key?(opts, :bindings) ->
         case Enum.map(Keyword.get(opts, :bindings) || [], &Binding.from_map/1) do
           [] ->
-            {Keyword.get(opts, :scope_root), [], nil}
+            root = Keyword.get(opts, :scope_root)
+            workspace = if is_binary(root), do: Workspace.from_root(root), else: nil
+            {workspace, root, [], nil}
 
           bindings ->
             binding = Binding.active(bindings, Keyword.get(opts, :current_binding_id))
-            {context_root(binding), bindings, binding && binding.id}
+            {binding.workspace, context_root(binding), bindings, binding.id}
         end
 
       match?(%Binding{}, Keyword.get(opts, :binding)) ->
         binding = Binding.from_map(Keyword.get(opts, :binding))
-        {context_root(binding), [binding], binding.id}
+        {binding.workspace, context_root(binding), [binding], binding.id}
 
       true ->
         {workspace, root} = opts_workspace(opts)
         sandboxes = opts_sandboxes(opts, root)
         binding = Binding.new(workspace, sandboxes)
-        {context_root(binding) || root, [binding], binding.id}
+        {workspace, context_root(binding) || root, [binding], binding.id}
     end
   end
 
@@ -820,8 +993,6 @@ defmodule CodingAgent.Core.Session do
         end
     end
   end
-
-  defp context_root(nil), do: nil
 
   defp context_root(%Binding{} = binding),
     do: Binding.sandbox_root(binding) || Binding.root(binding)
@@ -933,7 +1104,7 @@ defmodule CodingAgent.Core.Session do
   # Agent switches (Tab) are rare, so a fresh load per switch is fine
   # and keeps definitions live for the current process. (Only the
   # definitions are needed — not the whole config snapshot.)
-  defp agents_of(state), do: Config.agents(State.root(state))
+  defp agents_of(state), do: Config.agents(State.workspace(state), State.sandbox(state))
 
   # The agent layer of the system prompt (ADR 017): the definition's
   # policy narrows the base, its prompt is appended. `agent` is the
@@ -990,31 +1161,29 @@ defmodule CodingAgent.Core.Session do
   @impl true
   def handle_call(:state, _from, state), do: {:reply, {:ok, state}, state}
 
-  # /undo (ADR 036): a boundary verb. Refused mid-turn (the worker would
-  # race the restore); otherwise restore the newest checkpoint, drop it,
-  # and persist.
-  def handle_call(:undo, _from, %{worker_ref: ref} = state) when is_reference(ref),
-    do: {:reply, {:error, :busy}, state}
+  # /undo (ADR 036): a boundary verb. Multi-sandbox: per sandbox via
+  # `repo:`, or every sandbox with a checkpoint. Partial success is
+  # messaged per sandbox; cross-repo atomics are not pretended.
+  def handle_call(:undo, from, state), do: handle_call({:undo, []}, from, state)
 
-  def handle_call(:undo, _from, %{checkpoints: []} = state),
-    do: {:reply, {:error, :nothing_to_undo}, state}
+  def handle_call({:undo, _opts}, _from, %{worker_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, {:error, :busy}, state}
 
-  def handle_call(:undo, _from, state) do
-    [cp | rest] = Enum.reverse(state.checkpoints)
-
-    case Checkpoint.restore(tool_scope(state), cp) do
-      :ok ->
-        kept = Enum.reverse(rest)
-
-        state =
-          %{state | checkpoints: kept}
-          |> State.update_active_sandbox(%{checkpoints: kept})
-
+  def handle_call({:undo, opts}, _from, state) do
+    case undo_sandboxes(state, opts) do
+      {{:ok_count, n}, state} ->
         persist(state)
-        broadcast(state, {:info, "· undid the last checkpoint (files restored)"})
-        {:reply, {:ok, length(state.checkpoints)}, state}
+        {:reply, {:ok, n}, state}
 
-      {:error, reason} ->
+      {{:undo_partial, report}, state} ->
+        persist(state)
+        {:reply, {:error, {:undo_partial, report}}, state}
+
+      {{:error, reason}, state} ->
+        {:reply, {:error, reason}, state}
+
+      {reason, state} ->
         {:reply, {:error, reason}, state}
     end
   end
@@ -1101,7 +1270,9 @@ defmodule CodingAgent.Core.Session do
         context = Prompt.replace_in_context(state.context, prompt)
 
         new_state =
-          %{state | agent: agent, policy: policy, context: context} |> recompute_window()
+          %{state | agent: agent, policy: policy, context: context}
+          |> apply_agent_to_sandboxes(agent)
+          |> recompute_window()
 
         persist(new_state)
         {:reply, {:ok, new_state}, new_state}
@@ -1371,7 +1542,7 @@ defmodule CodingAgent.Core.Session do
     to_run = Enum.reverse(to_run)
     decided_results = Enum.reverse(decided_results)
 
-    executed_results = execute_tools(state, to_run)
+    {state, executed_results} = execute_tools(state, to_run)
 
     Enum.each(executed_results, fn r ->
       broadcast(state, {:tool_executed, r.name, r.content, Map.get(r, :arguments, %{})})
@@ -1453,7 +1624,12 @@ defmodule CodingAgent.Core.Session do
   # Apply a new model and, with it, the model-selected framework prompt.
   defp apply_model(state, model) do
     base_prompt =
-      Prompt.base(system_prompt_override(state), State.root(state), model, store_row())
+      Prompt.base(
+        system_prompt_override(state),
+        State.workspace(state) || State.root(state),
+        model,
+        Keyword.put(store_row(), :sandboxes, State.sandboxes(state))
+      )
 
     # A different model has a different window (ADR 037 OQ1, review N9):
     # re-resolve the compaction limits for the NEW effective model, so the
@@ -1591,7 +1767,11 @@ defmodule CodingAgent.Core.Session do
   # from the session on every `{:context_window, …}` and mirrors it beside
   # the numbers.
   defp recompute_window(state) do
-    snapshot = Config.snapshot(State.root(state))
+    snapshot =
+      case State.sandbox(state) do
+        nil -> Config.snapshot(State.root(state))
+        sandbox -> Config.snapshot(State.workspace(state), sandbox)
+      end
 
     {{window, soft, hard}, source} =
       Config.compaction_limits_resolved(snapshot, State.effective_model(state))
@@ -1711,11 +1891,11 @@ defmodule CodingAgent.Core.Session do
     # aligned with real turns, one entry per user prompt.
     agent = if state.agent, do: state.agent.name, else: nil
 
-    # Checkpoint the worktree before the turn can write anything (ADR
-    # 036). Runs in the SESSION process (synchronous), before the worker
-    # starts: a snapshot taken any later could already contain the turn's
-    # own edits. A read-only or non-git scope is a no-op.
-    state = take_checkpoint(state)
+    # Single-sandbox compatibility: snapshot the one worktree before the
+    # turn can write anything (ADR 036). Multi-sandbox turns checkpoint
+    # lazily, per sandbox, before the first mutating call in the worker.
+    state = %{state | checkpointed_sandboxes: []}
+    state = if length(State.sandboxes(state)) <= 1, do: take_checkpoint(state), else: state
 
     # A new turn invalidates any in-flight background compaction (idle
     # soft pass or manual /compact): its result would be for a context
@@ -1767,11 +1947,19 @@ defmodule CodingAgent.Core.Session do
 
   # -- File checkpoints (ADR 036) ---------------------------------------------
 
-  # Snapshot the worktree before a turn and keep the newest
-  # `checkpoint_depth` checkpoints. Best effort: a snapshot failure must
-  # never block the turn (the human can always fall back to git); it is
-  # logged, not raised.
+  # Single-sandbox eager compatibility path; multi-sandbox turns use
+  # `maybe_checkpoint_calls/2` lazily before a mutating tool call.
   defp take_checkpoint(state) do
+    case State.sandbox(state) do
+      nil ->
+        legacy_take_checkpoint(state)
+
+      sandbox ->
+        take_sandbox_checkpoint(state, sandbox)
+    end
+  end
+
+  defp legacy_take_checkpoint(state) do
     depth = Config.checkpoint_depth(State.root(state))
 
     cond do
@@ -1784,9 +1972,7 @@ defmodule CodingAgent.Core.Session do
             kept = Enum.take(state.checkpoints ++ [cp], -depth)
             dropped = (state.checkpoints ++ [cp]) |> Enum.drop(-depth)
             Enum.each(dropped, &Checkpoint.drop(tool_scope(state), &1))
-
             %{state | checkpoints: kept}
-            |> State.update_active_sandbox(%{checkpoints: kept})
 
           :skip ->
             state
@@ -1795,6 +1981,165 @@ defmodule CodingAgent.Core.Session do
             Logger.warning("checkpoint failed for #{state.id}: #{inspect(reason)}")
             warn_checkpoint_failure(state, reason)
         end
+    end
+  end
+
+  # Snapshot one sandbox's worktree and keep its newest `checkpoint_depth`
+  # checkpoints. Best effort: a snapshot failure never blocks the turn.
+  defp take_sandbox_checkpoint(state, sandbox) do
+    depth =
+      case sandbox.profile do
+        %{checkpoint_depth: n} when is_integer(n) -> n
+        _ -> Config.checkpoint_depth(sandbox)
+      end
+
+    cond do
+      depth == 0 or state.test_mode or state.depth > 0 ->
+        state
+
+      MemberSandbox.read_only?(sandbox) ->
+        state
+
+      sandbox.id in state.checkpointed_sandboxes ->
+        state
+
+      true ->
+        scope = tool_scope(state, sandbox)
+
+        case Checkpoint.snapshot(scope, state.id) do
+          {:ok, cp} ->
+            kept = Enum.take(sandbox.checkpoints ++ [cp], -depth)
+            dropped = (sandbox.checkpoints ++ [cp]) |> Enum.drop(-depth)
+            Enum.each(dropped, &Checkpoint.drop(scope, &1))
+
+            state
+            |> State.put_sandbox(%{sandbox | checkpoints: kept})
+            |> Map.update!(:checkpointed_sandboxes, &[sandbox.id | &1])
+
+          :skip ->
+            state
+
+          {:error, reason} ->
+            Logger.warning("checkpoint failed for #{state.id}/#{sandbox.id}: #{inspect(reason)}")
+            warn_checkpoint_failure(state, reason)
+        end
+    end
+  end
+
+  # Lazy checkpoint before the first mutating tool call in a turn. Only
+  # sandboxes actually targeted by a mutating call are snapshotted; an
+  # untouched sandbox gets no checkpoint. Single-sandbox compatibility is
+  # handled eagerly in begin_run (legacy behaviour).
+  defp maybe_checkpoint_calls(state, calls) do
+    cond do
+      state.test_mode or state.depth > 0 ->
+        state
+
+      length(State.sandboxes(state)) <= 1 ->
+        state
+
+      true ->
+        Enum.reduce(calls, state, &maybe_checkpoint_call(&2, &1))
+    end
+  end
+
+  defp maybe_checkpoint_call(state, call) do
+    {_id, name, args} = ToolCall.normalize(call)
+
+    if mutating_tool?(name) do
+      case Tools.resolve_repo(tool_scope(state), args) do
+        {:ok, sandbox, _scope} ->
+          # Re-fetch the current sandbox (an earlier call may have changed it).
+          current = State.sandbox(state, sandbox.id) || sandbox
+          take_sandbox_checkpoint(state, current)
+
+        {:error, _message} ->
+          state
+      end
+    else
+      state
+    end
+  end
+
+  defp mutating_tool?(name) do
+    name in ~w(write_file edit delete_file move_file move_region shell git)
+  end
+
+  # Multi-sandbox undo: one sandbox via `repo:`, or every sandbox with a
+  # checkpoint (the sandboxes changed in this turn). Partial success is
+  # reported per sandbox; there is no cross-repo atomicity pretence.
+  defp undo_sandboxes(state, opts) do
+    sandboxes = State.sandboxes(state)
+
+    targets =
+      case Keyword.get(opts, :repo) do
+        nil ->
+          Enum.filter(sandboxes, &(&1.checkpoints != []))
+
+        repo ->
+          case Enum.find(sandboxes, &MemberSandbox.matches_repo?(&1, repo)) do
+            nil -> []
+            sandbox -> [sandbox]
+          end
+      end
+
+    if targets == [] do
+      {{:error, :nothing_to_undo}, state}
+    else
+      results =
+        Enum.map(targets, fn sandbox ->
+          [cp | rest] = Enum.reverse(sandbox.checkpoints)
+          scope = tool_scope(state, sandbox)
+
+          case Checkpoint.restore(scope, cp) do
+            :ok ->
+              {:ok, sandbox, %{sandbox | checkpoints: Enum.reverse(rest)}}
+
+            {:error, reason} ->
+              {:error, sandbox, reason}
+
+            other ->
+              {:error, sandbox, other}
+          end
+        end)
+
+      {state, restored, failed} =
+        Enum.reduce(results, {state, [], []}, fn
+          {:ok, sandbox, updated}, {state, restored, failed} ->
+            state = State.put_sandbox(state, updated)
+            {state, [MemberSandbox.label(sandbox) | restored], failed}
+
+          {:error, sandbox, reason}, {state, restored, failed} ->
+            {state, restored, [{MemberSandbox.label(sandbox), reason} | failed]}
+        end)
+
+      Enum.each(Enum.reverse(restored), fn label ->
+        broadcast(state, {:info, "· undid the last checkpoint for #{label} (files restored)"})
+      end)
+
+      Enum.each(Enum.reverse(failed), fn {label, reason} ->
+        broadcast(
+          state,
+          {:info, "· undo failed for #{label}: #{checkpoint_reason(reason)}"}
+        )
+      end)
+
+      cond do
+        failed != [] and restored == [] ->
+          {elem(hd(Enum.reverse(failed)), 1), state}
+
+        failed != [] ->
+          {{:undo_partial, %{restored: Enum.reverse(restored), failed: Enum.reverse(failed)}},
+           state}
+
+        true ->
+          remaining =
+            state
+            |> State.sandboxes()
+            |> Enum.reduce(0, fn sandbox, acc -> acc + length(sandbox.checkpoints) end)
+
+          {{:ok_count, remaining}, state}
+      end
     end
   end
 
@@ -1930,7 +2275,9 @@ defmodule CodingAgent.Core.Session do
 
         {:set, agent, policy, prompt} ->
           context = Prompt.replace_in_context(state.context, prompt)
+
           %{state | agent: agent, policy: policy, context: context}
+          |> apply_agent_to_sandboxes(agent)
       end
 
     # Then the model: a model switch swaps the model-selected framework
@@ -1945,6 +2292,34 @@ defmodule CodingAgent.Core.Session do
     # the effective model — and with it the window (review N9). Re-resolve
     # once, after both are applied, for the state that will actually run.
     recompute_window(state)
+  end
+
+  # Recompute every active sandbox's final policy from its base policy + the
+  # agent layer (most-restrictive-wins); the active/first sandbox mirrors
+  # `state.policy` for the single-sandbox compatibility paths.
+  defp apply_agent_to_sandboxes(state, agent) do
+    case State.active_binding(state) do
+      %Binding{} = binding ->
+        sandboxes =
+          Enum.map(binding.sandboxes, fn sandbox ->
+            base = sandbox.base_policy || sandbox.policy || state.base_policy
+            final = if agent, do: Permissions.apply_agent(base, agent), else: base
+            %{sandbox | policy: final}
+          end)
+
+        updated = %{binding | sandboxes: sandboxes}
+        bindings = Enum.map(state.bindings, &if(&1.id == binding.id, do: updated, else: &1))
+
+        state = %{state | bindings: bindings}
+
+        case sandboxes do
+          [first | _] -> %{state | policy: first.policy}
+          [] -> state
+        end
+
+      nil ->
+        state
+    end
   end
 
   # One turn at a time, in arrival order: after a worker finishes, run
@@ -2297,7 +2672,7 @@ defmodule CodingAgent.Core.Session do
     # effect.
     {state, compact_results} = apply_compact(state, c_calls)
 
-    plan = Gate.classify(state.id, state.policy, State.root(state), answerable)
+    plan = Gate.classify_round(state.id, state, answerable)
 
     redirected_results =
       Enum.map(plan.redirected, fn call ->
@@ -2311,16 +2686,27 @@ defmodule CodingAgent.Core.Session do
         Gate.no_reason_result(call)
       end)
 
+    invalid_results =
+      Enum.map(plan.invalid, fn call ->
+        {id, name, _args} = ToolCall.normalize(call)
+
+        %{
+          id: id,
+          name: name,
+          content: "error: " <> Map.get(plan.target_errors, id, "invalid sandbox target")
+        }
+      end)
+
     # Results already decided for this round, before any human input, plus
     # the question answers and the todo updates.
-    known_calls = plan.redirected ++ plan.no_reason ++ plan.denied
+    known_calls = plan.redirected ++ plan.no_reason ++ plan.denied ++ plan.invalid
 
     known_results =
       answered ++
         todo_results ++
         compact_results ++
         redirected_results ++
-        no_reason_results ++ Enum.map(plan.denied, &Gate.denied_result/1)
+        no_reason_results ++ Enum.map(plan.denied, &Gate.denied_result/1) ++ invalid_results
 
     # A `task` call runs its child session inline (ADR 017/018): its only
     # trace in the parent context is the returned summary. Computed here
@@ -2336,7 +2722,7 @@ defmodule CodingAgent.Core.Session do
       # subagent's definition, never requested at runtime. A depth-0
       # headless driver keeps the usual park/decide contract.
       plan.pending != [] and state.depth > 0 ->
-        auto_results = execute_tools(state, plan.auto)
+        {state, auto_results} = execute_tools(state, plan.auto)
         denied = Enum.map(plan.pending, &subagent_no_human_result/1)
 
         results = known_results ++ task_results ++ auto_results ++ denied
@@ -2351,7 +2737,7 @@ defmodule CodingAgent.Core.Session do
         finish_round(state)
 
       plan.pending == [] ->
-        auto_results = execute_tools(state, plan.auto)
+        {state, auto_results} = execute_tools(state, plan.auto)
         results = known_results ++ task_results ++ auto_results
 
         broadcast_tools(
@@ -2369,7 +2755,7 @@ defmodule CodingAgent.Core.Session do
         # ever reaches the wire. The auto/denied/question/task/todo
         # results computed now are carried in state across the pause (and
         # a resume).
-        auto_results = execute_tools(state, plan.auto)
+        {state, auto_results} = execute_tools(state, plan.auto)
 
         state = %{
           state
@@ -2813,10 +3199,11 @@ defmodule CodingAgent.Core.Session do
   end
 
   defp execute_tools(state, calls) do
+    state = maybe_checkpoint_calls(state, calls)
     tools = ToolRunner.tools(state.policy, tool_scope(state))
     # {:tool_started, name} is published per call by ToolRunner, just
     # before that call runs (start/result interleave correctly).
-    ToolRunner.execute(state.id, tools, calls)
+    {state, ToolRunner.execute(state.id, tools, calls)}
   end
 
   defp broadcast_tools(state, calls, results) do
@@ -2833,16 +3220,9 @@ defmodule CodingAgent.Core.Session do
   # disallowedTools) — see Session.ToolRunner.
   defp current_tools(state), do: ToolRunner.tools(state.policy, tool_scope(state))
 
-  defp tool_scope(state) do
-    ToolRunner.scope(
-      State.root(state),
-      state.mounts,
-      state.id,
-      state.policy.shell_mode,
-      depth: state.depth,
-      subagents: state.subagents
-    )
-  end
+  defp tool_scope(state), do: ToolRunner.session_scope(state)
+
+  defp tool_scope(state, sandbox), do: ToolRunner.scope_for_sandbox(state, sandbox)
 
   # Tool output is arbitrary bytes; scrub is the PREVENT side of the
   # poisoned-context guard (`Core.Text`). `sanitize_context/1` is the
@@ -2924,7 +3304,7 @@ defmodule CodingAgent.Core.Session do
     tools = Keyword.get(overrides, :tools, current_tools(state))
 
     with {:ok, model_input, base_opts} <-
-           Request.build(model, state.provider_config, State.root(state)) do
+           Request.build(model, state.provider_config, State.sandbox(state) || State.root(state)) do
       opts =
         base_opts
         |> Keyword.put(:tools, tools)
@@ -2934,7 +3314,12 @@ defmodule CodingAgent.Core.Session do
         |> Keyword.put(:req_http_options, Request.affinity_http_options(state.id))
 
       context =
-        Prompt.with_environment(context, model, State.root(state), environment_opts(state))
+        Prompt.with_environment(
+          context,
+          model,
+          State.sandbox(state) || State.root(state),
+          environment_opts(state)
+        )
 
       context = Prompt.with_todos(context, state.todos)
       context = Prompt.with_budget(context, budget_info(state))
@@ -3071,8 +3456,8 @@ defmodule CodingAgent.Core.Session do
   # between attempts; every other failure ends the turn immediately, as
   # before.
   defp call_llm(state, overrides \\ []) do
-    retries = Config.provider_retries(State.root(state))
-    delay = Config.provider_retry_delay_ms(State.root(state))
+    retries = Config.provider_retries(State.sandbox(state) || State.root(state))
+    delay = Config.provider_retry_delay_ms(State.sandbox(state) || State.root(state))
     retry_llm(state, retries, delay, fn -> stream_attempt(state, overrides) end)
   end
 

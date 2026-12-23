@@ -56,11 +56,13 @@ defmodule CodingAgent.Core.Tools.Edit do
           "file if unsure. Use old_string \"\" only to create a new file " <>
           "with new_string as its content. Auto-approved by policy unless " <>
           "a permissions file tightens it.",
-      parameter_schema: [
-        path: [type: :string, required: true, doc: "File to edit"],
-        old_string: [type: :string, required: true, doc: "Exact text to replace"],
-        new_string: [type: :string, required: true, doc: "Replacement text"]
-      ],
+      parameter_schema:
+        Tools.repo_parameter(scope) ++
+          [
+            path: [type: :string, required: true, doc: "File to edit"],
+            old_string: [type: :string, required: true, doc: "Exact text to replace"],
+            new_string: [type: :string, required: true, doc: "Replacement text"]
+          ],
       callback: fn args -> execute(scope, args) end
     )
   end
@@ -68,6 +70,10 @@ defmodule CodingAgent.Core.Tools.Edit do
   # -- Execution --------------------------------------------------------------
 
   defp execute(scope, args) do
+    with {:ok, scope} <- Tools.for_repo(scope, args), do: do_execute(scope, args)
+  end
+
+  defp do_execute(scope, args) do
     path = Map.get(args, :path) || Map.get(args, "path")
     old = Map.get(args, :old_string) || Map.get(args, "old_string")
     new = Map.get(args, :new_string) || Map.get(args, "new_string")

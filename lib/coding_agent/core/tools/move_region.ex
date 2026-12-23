@@ -75,31 +75,37 @@ defmodule CodingAgent.Core.Tools.MoveRegion do
           "imports or attributes with the region — run `mix format` and " <>
           "`mix compile` afterwards. Auto-approved by policy unless a " <>
           "permissions file tightens it.",
-      parameter_schema: [
-        from_path: [type: :string, required: true, doc: "File the region comes out of"],
-        to_path: [
-          type: :string,
-          required: true,
-          doc: "File the region goes into (the same path for a reorder)"
-        ],
-        from: [type: :string, required: true, doc: "First line of the region (unique)"],
-        to: [type: :string, required: true, doc: "Last line of the region"],
-        position: [
-          type: :string,
-          required: true,
-          doc: ":begin | :end | {:before, anchor} | {:after, anchor}"
-        ],
-        dry_run: [
-          type: :boolean,
-          required: false,
-          doc: "Report the line numbers without writing (default false)"
-        ]
-      ],
+      parameter_schema:
+        Tools.repo_parameter(scope) ++
+          [
+            from_path: [type: :string, required: true, doc: "File the region comes out of"],
+            to_path: [
+              type: :string,
+              required: true,
+              doc: "File the region goes into (the same path for a reorder)"
+            ],
+            from: [type: :string, required: true, doc: "First line of the region (unique)"],
+            to: [type: :string, required: true, doc: "Last line of the region"],
+            position: [
+              type: :string,
+              required: true,
+              doc: ":begin | :end | {:before, anchor} | {:after, anchor}"
+            ],
+            dry_run: [
+              type: :boolean,
+              required: false,
+              doc: "Report the line numbers without writing (default false)"
+            ]
+          ],
       callback: fn args -> execute(scope, args) end
     )
   end
 
   defp execute(scope, args) do
+    with {:ok, scope} <- Tools.for_repo(scope, args), do: do_execute(scope, args)
+  end
+
+  defp do_execute(scope, args) do
     from_path = arg(args, :from_path)
     to_path = arg(args, :to_path)
     from = arg(args, :from)

@@ -47,6 +47,24 @@ defmodule CodingAgent.UI.DialogsTest do
     assert widget.text =~ "network: true"
   end
 
+  test "the approval gate names the target sandbox and its policy" do
+    call = %{
+      id: "c1",
+      name: "write_file",
+      arguments: %{"repo" => "beta", "path" => "lib/x.ex", "content" => "x"}
+    }
+
+    sandbox = %{
+      id: "repo-b",
+      repo: "beta",
+      path: "/work/beta",
+      policy_short: "read-only"
+    }
+
+    [_, {widget, _}] = widgets(pending: [call], sandboxes: [sandbox])
+    assert widget.text =~ "target: beta · policy: read-only"
+  end
+
   test "the budget and doom prompts name the numbers the human is deciding about" do
     [_, {budget, _}] = widgets(budget: 25)
     assert budget.block.title == " TOOL BUDGET "

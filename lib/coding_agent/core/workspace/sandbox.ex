@@ -39,6 +39,7 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
           git_common_dir: String.t() | nil,
           profile: term(),
           policy: CodingAgent.Core.Permissions.t() | nil,
+          base_policy: CodingAgent.Core.Permissions.t() | nil,
           scratch: String.t() | nil,
           checkpoints: [CodingAgent.Core.Checkpoint.t()]
         }
@@ -58,6 +59,7 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
             git_common_dir: nil,
             profile: nil,
             policy: nil,
+            base_policy: nil,
             scratch: nil,
             checkpoints: []
 
@@ -84,6 +86,7 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
       git_common_dir: Map.get(opts, :git_common_dir) || git_common_dir,
       profile: Map.get(opts, :profile),
       policy: Map.get(opts, :policy),
+      base_policy: Map.get(opts, :base_policy),
       scratch: Map.get(opts, :scratch),
       checkpoints: List.wrap(Map.get(opts, :checkpoints))
     }
@@ -175,6 +178,127 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
   @doc "Whether the sandbox ownership is one the model knows."
   @spec valid_ownership?(term()) :: boolean()
   def valid_ownership?(ownership), do: ownership in @ownership
+
+  @doc """
+  The identifiers a tool call's `repo` argument may name (id, repo,
+  member, name, deduplicated).
+  """
+  @spec target_names(t() | nil) :: [String.t()]
+  def target_names(nil), do: []
+
+  def target_names(%__MODULE__{} = sandbox) do
+    [sandbox.id, sandbox.repo, sandbox.member, sandbox.name]
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+  end
+
+  @doc "Whether `repo` names this sandbox."
+  @spec matches_repo?(t() | nil, term()) :: boolean()
+  def matches_repo?(sandbox, repo) when is_binary(repo), do: repo in target_names(sandbox)
+  def matches_repo?(_sandbox, _repo), do: false
+
+  @doc "The canonical human/model-facing label for a sandbox."
+  @spec label(t() | map() | nil) :: String.t()
+  def label(nil), do: "unknown"
+  def label(path) when is_binary(path), do: Path.basename(path)
+
+  def label(%__MODULE__{} = sandbox) do
+    sandbox.name || sandbox.member || sandbox.repo || sandbox.id || "sandbox"
+  end
+
+  def label(%{} = sandbox) do
+    Map.get(sandbox, :name) || Map.get(sandbox, :member) || Map.get(sandbox, :repo) ||
+      Map.get(sandbox, :id) || "sandbox"
+  end
+
+  @doc """
+  Whether the sandbox policy makes the checkout read-only for the agent:
+  borrowed member checkouts, research/detached sessions and role/config
+  checkouts are never written by the agent.
+  """
+  @spec read_only?(t() | nil) :: boolean()
+  def read_only?(nil), do: false
+
+  def read_only?(%__MODULE__{ownership: ownership, role: role}) do
+    ownership != "owned" or role in ~w(research detached config role hooks tasks)
+  end
+
+  @doc "The mount schema stored in the sandbox profile (empty when absent)."
+  @spec mounts(t() | nil) :: CodingAgent.Core.Sandbox.Mounts.t()
+  def mounts(nil), do: CodingAgent.Core.Sandbox.Mounts.empty()
+
+  def mounts(%__MODULE__{profile: %{mounts: %{} = mounts}}), do: mounts
+  def mounts(%__MODULE__{profile: %{mounts: nil}}), do: CodingAgent.Core.Sandbox.Mounts.empty()
+  def mounts(%__MODULE__{}), do: CodingAgent.Core.Sandbox.Mounts.empty()
+
+  @doc "A compact policy description for the approval dialog."
+  @spec policy_short(t() | nil) :: String.t()
+  def policy_short(nil), do: "read-only"
+
+  def policy_short(%__MODULE__{} = sandbox) do
+    if read_only?(sandbox) or shell_mode(sandbox) == :ro do
+      "read-only"
+    else
+      "writable; git writes require approval"
+    end
+  end
+
+  @doc "A short policy description for prompts, approvals and the sidebar."
+  @spec policy_summary(t() | nil) :: String.t()
+  def policy_summary(nil), do: "read-only"
+
+  def policy_summary(%__MODULE__{} = sandbox) do
+    if read_only?(sandbox) do
+      "read-only (shell ro)"
+    else
+      mode = shell_mode(sandbox)
+
+      if mode == :ro do
+        "read-only (shell ro)"
+      else
+        "writable worktree; git writes require approval (shell #{mode})"
+      end
+    end
+  end
+
+  @doc "A plain-data summary mirrored into the UI (no policy tables copied)."
+  @spec summary(t() | nil) :: map() | nil
+  def summary(nil), do: nil
+
+  def summary(%__MODULE__{} = sandbox) do
+    %{
+      id: sandbox.id,
+      repo: label(sandbox),
+      path: root(sandbox),
+      branch: sandbox.branch,
+      base: sandbox.base,
+      ownership: sandbox.ownership,
+      role: sandbox.role,
+      policy: policy_summary(sandbox),
+      policy_short: policy_short(sandbox),
+      read_only: read_only?(sandbox)
+    }
+  end
+
+  @doc "The effective shell mode of a sandbox."
+  @spec shell_mode(t() | nil) :: CodingAgent.Core.Permissions.shell_mode()
+  def shell_mode(nil), do: :rw
+
+  def shell_mode(%__MODULE__{} = sandbox) do
+    if read_only?(sandbox) do
+      :ro
+    else
+      case sandbox.profile do
+        %{shell_mode: mode} when mode in [:rw, :ro] ->
+          mode
+
+        _ ->
+          if sandbox.policy,
+            do: CodingAgent.Core.Permissions.shell_mode(sandbox.policy),
+            else: :rw
+      end
+    end
+  end
 
   @doc "The sandbox's filesystem root, expanded."
   @spec root(t() | String.t() | nil) :: String.t() | nil

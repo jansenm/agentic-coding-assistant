@@ -111,6 +111,19 @@ defmodule CodingAgent.Core.Workspace do
   @spec root!(context()) :: String.t()
   def root!(context), do: root(context) || File.cwd!()
 
+  @doc """
+  The distinct roots of a workspace context plus optional sandbox/list:
+  workspace root first, then each sandbox root in order. Used by the config,
+  definitions and memory layers to avoid reading the same directory twice.
+  """
+  @spec roots(context(), context() | [context()]) :: [String.t()]
+  def roots(context, sandboxes \\ []) do
+    [context | List.wrap(sandboxes)]
+    |> Enum.map(&root/1)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+  end
+
   @doc "Heals a persisted/map shape into a workspace struct (defaults filled)."
   @spec from_map(t() | map() | nil) :: t()
   def from_map(nil), do: %__MODULE__{}

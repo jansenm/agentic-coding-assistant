@@ -39,10 +39,10 @@ file tools run their operation as a *confined child process* (a
 ``cat``/``dd``/``ls`` under the session's profile), so what they can
 reach is exactly what the profile exposes — a ``hide``\ d path reads as
 the notice the sandbox binds over it (ADR 015), read-only binds fail a
-write, and the scope root's read-write bind is the only writable tree.
+write, and the sandbox root's read-write bind is the only writable tree.
 Two properties are worth keeping in mind:
 
-- **Scope**: every tool receives a scope root (the session's working
+- **Scope**: every tool receives a sandbox root (the session's working
   directory); relative paths resolve against it, and the process's
   working directory is pinned there.
 - **Physical path resolution** is the discovery filter on every

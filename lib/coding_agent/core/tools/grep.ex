@@ -103,26 +103,28 @@ defmodule CodingAgent.Core.Tools.Grep do
           "the result (\"skipped: ...\"), so a bare \"no matches\" never hides an " <>
           "unsearched file; if the size listing itself fails, the answer says so " <>
           "(\"could not check...\"). Name one with `path` to search it in full.",
-      parameter_schema: [
-        pattern: [
-          type: :string,
-          required: true,
-          doc: "Regular expression to search for"
-        ],
-        path: [
-          type: :string,
-          required: false,
-          default: ".",
-          doc:
-            "File or directory to search (default: the sandbox root). " <>
-              "Files outside the sandbox are rejected."
-        ],
-        glob: [
-          type: :string,
-          required: false,
-          doc: "Only search files whose name matches this glob, e.g. \"*.ex\" or \"*.exs\""
-        ]
-      ],
+      parameter_schema:
+        Tools.repo_parameter(scope) ++
+          [
+            pattern: [
+              type: :string,
+              required: true,
+              doc: "Regular expression to search for"
+            ],
+            path: [
+              type: :string,
+              required: false,
+              default: ".",
+              doc:
+                "File or directory to search (default: the sandbox root). " <>
+                  "Files outside the sandbox are rejected."
+            ],
+            glob: [
+              type: :string,
+              required: false,
+              doc: "Only search files whose name matches this glob, e.g. \"*.ex\" or \"*.exs\""
+            ]
+          ],
       callback: fn args -> execute(scope, args) end
     )
   end
@@ -130,6 +132,10 @@ defmodule CodingAgent.Core.Tools.Grep do
   def max_results, do: @max_results
 
   defp execute(scope, args) do
+    with {:ok, scope} <- Tools.for_repo(scope, args), do: do_execute(scope, args)
+  end
+
+  defp do_execute(scope, args) do
     pattern = Map.get(args, :pattern) || Map.get(args, "pattern")
     path = Map.get(args, :path) || Map.get(args, "path") || "."
     glob = Map.get(args, :glob) || Map.get(args, "glob")

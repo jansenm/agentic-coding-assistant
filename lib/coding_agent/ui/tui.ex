@@ -493,6 +493,8 @@ defmodule CodingAgent.UI.Tui do
         # heading (read once per mount, like the model and the effort — the
         # render path must not call into the session per frame)
         workspace_root: session_root(effective_id),
+        sandbox_label: session_active_sandbox(effective_id),
+        sandboxes: session_sandboxes(effective_id),
         # ADR 018 two slots:
         #   running_agent  — what is executing the ACTIVE turn (the
         #                    session's resolved definition; a subagent
@@ -2251,10 +2253,7 @@ defmodule CodingAgent.UI.Tui do
   defp file_scope_for(sid) do
     case Session.state(sid) do
       {:ok, st} ->
-        context =
-          CodingAgent.Core.Session.State.sandbox(st) || CodingAgent.Core.Session.State.root(st)
-
-        ToolRunner.scope(context, st.mounts, st.id, st.policy.shell_mode)
+        ToolRunner.session_scope(st)
 
       _ ->
         %{root: session_root(sid)}
@@ -3814,6 +3813,7 @@ defmodule CodingAgent.UI.Tui do
   defp dialogs(state) do
     Dialogs.new(
       pending: Map.get(state, :pending, []),
+      sandboxes: Map.get(state, :sandboxes, []),
       deciding?: Map.get(state, :deciding?, false),
       budget: budget_prompt_value(state),
       doom: doom_prompt_value(state),
@@ -4476,6 +4476,7 @@ defmodule CodingAgent.UI.Tui do
   defp sidebar_panel(state) do
     Sidebar.new(
       workspace_root: Map.get(state, :workspace_root),
+      sandbox_label: Map.get(state, :sandbox_label),
       session_id: state.session_id,
       running_agent: Map.get(state, :running_agent),
       next_agent: Map.get(state, :next_agent),
@@ -4545,6 +4546,31 @@ defmodule CodingAgent.UI.Tui do
     case Session.state(id) do
       {:ok, st} -> CodingAgent.Core.Session.State.root(st) || File.cwd!()
       _ -> File.cwd!()
+    end
+  end
+
+  defp session_sandboxes(id) do
+    case Session.state(id) do
+      {:ok, st} ->
+        st
+        |> CodingAgent.Core.Session.State.sandboxes()
+        |> Enum.map(&CodingAgent.Core.Workspace.Sandbox.summary/1)
+
+      _ ->
+        []
+    end
+  end
+
+  defp session_active_sandbox(id) do
+    case Session.state(id) do
+      {:ok, st} ->
+        case CodingAgent.Core.Session.State.sandbox(st) do
+          nil -> nil
+          sandbox -> CodingAgent.Core.Workspace.Sandbox.label(sandbox)
+        end
+
+      _ ->
+        nil
     end
   end
 

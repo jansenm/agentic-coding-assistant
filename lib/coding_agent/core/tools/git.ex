@@ -93,7 +93,7 @@ defmodule CodingAgent.Core.Tools.Git do
           "change the repository (add/commit/tag/reset). No network unless you request it " <>
           "(network: true + reason) — `fetch` and `clone` need that. For git " <>
           "inside a script, use shell with change_vcs.",
-      parameter_schema: parameter_schema(),
+      parameter_schema: Tools.repo_parameter(scope) ++ parameter_schema(),
       callback: fn args -> execute(scope, args) end
     )
   end
@@ -154,6 +154,26 @@ defmodule CodingAgent.Core.Tools.Git do
   # declared escalation and the sandbox enforces it.
   @network_subcommands ~w(fetch clone push pull ls-remote)
 
+  # Subcommands that only read repository state. Everything else is treated
+  # as a write operation and asks for approval in an owned sandbox (phase 04
+  # step 2); an unknown subcommand is safer to ask about than to assume.
+  @read_only_subcommands ~w(
+    status log diff show rev-parse ls-files ls-tree ls-remote cat-file
+    describe show-ref for-each-ref merge-base diff-tree diff-index name-rev
+    shortlog blame grep reflog
+  )
+
+  @doc "Whether a git call may change repository state (conservative)."
+  @spec write_operation?(term()) :: boolean()
+  def write_operation?(args) when is_map(args) do
+    case argv(args) do
+      {:ok, [sub | _]} -> sub not in @read_only_subcommands
+      _ -> true
+    end
+  end
+
+  def write_operation?(_args), do: true
+
   @doc """
   Whether this `git` call needs the network and did not ask for it. Returns
   `nil` when it is fine, a message for the model otherwise.
@@ -179,15 +199,17 @@ defmodule CodingAgent.Core.Tools.Git do
   # -- Execution --------------------------------------------------------------
 
   defp execute(scope, args) do
-    case network_verdict(args) do
-      nil ->
-        with {:ok, git_args} <- argv(args),
-             {:ok, secs} <- effective_timeout(args) do
-          run(scope, git_args, secs, args)
-        end
+    with {:ok, scope} <- Tools.for_repo(scope, args) do
+      case network_verdict(args) do
+        nil ->
+          with {:ok, git_args} <- argv(args),
+               {:ok, secs} <- effective_timeout(args) do
+            run(scope, git_args, secs, args)
+          end
 
-      message ->
-        Tools.error(message)
+        message ->
+          Tools.error(message)
+      end
     end
   end
 
@@ -237,11 +259,14 @@ defmodule CodingAgent.Core.Tools.Git do
   @spec profile(map(), term()) :: CodingAgent.Core.Sandbox.profile()
   def profile(scope, args \\ %{}) do
     mounts = Map.get(scope, :mounts) || CodingAgent.Core.Sandbox.Mounts.empty()
+    read_only = Map.get(scope, :shell_mode) == :ro or Map.get(scope, :read_only) == true
 
     %{
       root: scope.root,
+      workspace_root: Map.get(scope, :workspace_root),
       network: Escalation.granted?(args, :network),
-      change_vcs: true,
+      change_vcs: not read_only,
+      root_ro: read_only,
       session_id: Map.get(scope, :session_id),
       scratch: CodingAgent.Core.Session.Scratch.from_scope(scope),
       rw: Map.get(mounts, :rw, []),

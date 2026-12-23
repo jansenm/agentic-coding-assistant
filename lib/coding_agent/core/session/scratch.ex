@@ -33,6 +33,23 @@ defmodule CodingAgent.Core.Session.Scratch do
   def path(id) when is_binary(id), do: Path.join(base_dir(), id)
 
   @doc """
+  The scratch directory for one session and member sandbox. The legacy
+  single-sandbox id (`nil`, empty or `"local"`) keeps the historical
+  `<base>/<session-id>` path so migrated single-repo sessions keep their
+  scratch; real multi-sandbox ids get their own directory below the session.
+  """
+  @spec path(String.t(), String.t() | nil) :: String.t()
+  def path(id, sandbox_id) when is_binary(id) do
+    case sandbox_id do
+      sid when sid in [nil, "", "local"] ->
+        path(id)
+
+      sid ->
+        Path.join([base_dir(), id, to_string(sid)])
+    end
+  end
+
+  @doc """
   The scratch directory implied by a tool scope, or `nil` when the sandbox
   carries no session id (the no-op default and bare test scopes) — in
   which case the sandbox keeps its ephemeral tmpfs `/tmp`.
@@ -40,7 +57,10 @@ defmodule CodingAgent.Core.Session.Scratch do
   One rule for the three profile builders (`Shell`, `Git`, `Tools`).
   """
   @spec from_scope(map()) :: String.t() | nil
-  def from_scope(%{session_id: id}) when is_binary(id) and id != "", do: path(id)
+  def from_scope(%{session_id: id} = scope) when is_binary(id) and id != "" do
+    path(id, Map.get(scope, :sandbox_id))
+  end
+
   def from_scope(_scope), do: nil
 
   @doc """

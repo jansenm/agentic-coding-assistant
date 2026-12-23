@@ -45,20 +45,26 @@ defmodule CodingAgent.Core.Tools.MoveFile do
           "destination is NOT overwritten (mv --no-clobber); set `force: true` " <>
           "to overwrite. A symlink moves as the LINK, never its target. " <>
           "Auto-approved by policy unless a permissions file tightens it.",
-      parameter_schema: [
-        from: [type: :string, required: true, doc: "Path to move"],
-        to: [type: :string, required: true, doc: "Exact destination path"],
-        force: [
-          type: :boolean,
-          required: false,
-          doc: "Pass `--force`: overwrite an existing destination (default false)"
-        ]
-      ],
+      parameter_schema:
+        Tools.repo_parameter(scope) ++
+          [
+            from: [type: :string, required: true, doc: "Path to move"],
+            to: [type: :string, required: true, doc: "Exact destination path"],
+            force: [
+              type: :boolean,
+              required: false,
+              doc: "Pass `--force`: overwrite an existing destination (default false)"
+            ]
+          ],
       callback: fn args -> execute(scope, args) end
     )
   end
 
   defp execute(scope, args) do
+    with {:ok, scope} <- Tools.for_repo(scope, args), do: do_execute(scope, args)
+  end
+
+  defp do_execute(scope, args) do
     from = Map.get(args, :from) || Map.get(args, "from")
     to = Map.get(args, :to) || Map.get(args, "to")
     force = Map.get(args, :force) || Map.get(args, "force") || false

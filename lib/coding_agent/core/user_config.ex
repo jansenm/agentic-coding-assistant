@@ -31,6 +31,9 @@ defmodule CodingAgent.Core.UserConfig do
   TOML raises with the file named.
   """
 
+  alias CodingAgent.Core.Permissions
+  alias CodingAgent.Core.Workspace
+
   @config_dir "coding-agent"
   @data_dir "coding-agent"
   @project_dir ".coding-agent"
@@ -92,28 +95,31 @@ defmodule CodingAgent.Core.UserConfig do
   globals only). Returns the merged struct. A broken TOML raises — use
   `load_safe/1` where a bad user file must only degrade (keymaps).
   """
-  @spec load(CodingAgent.Core.Workspace.context()) :: t()
-  def load(workspace) do
-    # Read each file's three layers ONCE: the merged view and the
-    # per-layer view (needed by the sandbox mount schema, which must
-    # keep `rw` out of the project layer) come from the same read.
-    layers = Map.new(@files, &{&1, layers(workspace, &1)})
+  @spec load(Workspace.context(), Workspace.context() | nil) :: t()
+  def load(workspace, sandbox \\ nil) do
+    # Read each file's layers ONCE: shipped, global, workspace project
+    # and sandbox project (deduplicated when both are the same directory).
+    # The merged view and the per-layer view (needed by the sandbox mount
+    # schema, which must keep `rw` out of the project layers) come from the
+    # same read.
+    layers = Map.new(@files, &{&1, layers(workspace, sandbox, &1)})
 
     %__MODULE__{
       config: merged(layers["config"]),
       ui: merged(layers["ui"]),
-      permissions: load_permissions(workspace),
+      permissions: load_permissions(workspace, sandbox),
       layers: layers
     }
   end
 
   @doc """
-  Like `load/1` but a broken TOML returns `{:error, message}` instead
+  Like `load/2` but a broken TOML returns `{:error, message}` instead
   of raising — for paths that must degrade (keymaps mid-session).
   """
-  @spec load_safe(CodingAgent.Core.Workspace.context()) :: {:ok, t()} | {:error, String.t()}
-  def load_safe(workspace) do
-    {:ok, load(workspace)}
+  @spec load_safe(Workspace.context(), Workspace.context() | nil) ::
+          {:ok, t()} | {:error, String.t()}
+  def load_safe(workspace, sandbox \\ nil) do
+    {:ok, load(workspace, sandbox)}
   rescue
     e -> {:error, Exception.message(e)}
   end
@@ -122,19 +128,24 @@ defmodule CodingAgent.Core.UserConfig do
   # is the single model resolver; see Core.Config.)
 
   @doc """
-  The three layers of one config file *separately*, weakest first:
-  `[shipped, global, project]`. Unlike `load/1` these are not merged —
-  the sandbox mount schema needs them apart, because `rw` may only come
-  from the shipped defaults and the user layer, never from a repo config
+  The layers of one config file *separately*, weakest first:
+  `[shipped, global, project, ...]` (workspace then sandbox project root,
+  deduplicated). Unlike `load/2` these are not merged — the sandbox mount
+  schema needs them apart, because `rw` may only come from the shipped
+  defaults and the user layer, never from a project/sandbox config
   (ADR 015 non-elevation). A missing file yields `%{}`.
   """
-  @spec layers(CodingAgent.Core.Workspace.context(), String.t()) :: [map()]
-  def layers(workspace, name) do
-    [
-      read_toml(shipped_path(name)),
-      read_toml(global_path(name)),
-      read_toml(project_path(workspace, name))
-    ]
+  @spec layers(Workspace.context(), String.t()) :: [map()]
+  def layers(workspace, name), do: layers(workspace, nil, name)
+
+  @spec layers(Workspace.context(), Workspace.context() | nil, String.t()) :: [map()]
+  def layers(workspace, sandbox, name) do
+    project_layers =
+      workspace
+      |> Workspace.roots(sandbox)
+      |> Enum.map(&read_toml(project_path(&1, name)))
+
+    [read_toml(shipped_path(name)), read_toml(global_path(name)) | project_layers]
   end
 
   # layer 0: shipped defaults, versioned with the app
@@ -190,15 +201,23 @@ defmodule CodingAgent.Core.UserConfig do
   # The project policy file is `.coding-agent/permissions.toml` (ADR 014).
   # The pre-ADR-014 `agent-permissions.toml` is NOT read — unreleased
   # software does not carry legacy (AGENTS.md: no backwards compatibility).
-  defp load_permissions(nil) do
-    CodingAgent.Core.Permissions.load(global_path("permissions"), nil)
-  end
+  defp load_permissions(workspace, sandbox) do
+    global = global_path("permissions")
 
-  defp load_permissions(workspace) do
-    CodingAgent.Core.Permissions.load(
-      global_path("permissions"),
-      project_path(workspace, "permissions")
-    )
+    case Workspace.roots(workspace, sandbox) do
+      [] ->
+        Permissions.load(global, nil, nil)
+
+      [root] ->
+        Permissions.load(global, project_path(root, "permissions"), nil)
+
+      [workspace_root, sandbox_root | _] ->
+        Permissions.load(
+          global,
+          project_path(workspace_root, "permissions"),
+          project_path(sandbox_root, "permissions")
+        )
+    end
   end
 
   # -- Credentials (auth.toml, global only) --------------------------------------

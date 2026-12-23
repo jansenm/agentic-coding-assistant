@@ -65,6 +65,7 @@ defmodule CodingAgent.UI.Sidebar do
 
   @type t :: %__MODULE__{
           workspace_root: String.t() | nil,
+          sandbox_label: String.t() | nil,
           session_id: String.t(),
           running_agent: String.t() | nil,
           next_agent: String.t() | nil,
@@ -84,6 +85,7 @@ defmodule CodingAgent.UI.Sidebar do
         }
 
   defstruct workspace_root: nil,
+            sandbox_label: nil,
             session_id: "",
             running_agent: nil,
             next_agent: nil,
@@ -143,7 +145,7 @@ defmodule CodingAgent.UI.Sidebar do
   """
   @spec lines(t()) :: [ExRatatui.Text.Line.t()]
   def lines(%__MODULE__{} = panel) do
-    [Styles.heading(workspace_name(panel.workspace_root), :sidebar), Styles.gap()] ++
+    [Styles.heading(workspace_heading(panel), :sidebar), Styles.gap()] ++
       Styles.definition_list(identity(panel), :sidebar) ++
       subagent_section(panel) ++
       todo_section(panel) ++
@@ -359,6 +361,16 @@ defmodule CodingAgent.UI.Sidebar do
   end
 
   # -- the heading and the hints ---------------------------------------------
+
+  defp workspace_heading(%__MODULE__{workspace_root: root, sandbox_label: nil}),
+    do: workspace_name(root)
+
+  defp workspace_heading(%__MODULE__{workspace_root: root, sandbox_label: sandbox}) do
+    case workspace_name(root) do
+      "—" -> sandbox
+      workspace -> workspace <> " / " <> sandbox
+    end
+  end
 
   # The repo this session is scoped to, as its last path segment (the full
   # path is far wider than the panel). A scope with no basename ("/") or no

@@ -42,44 +42,93 @@ defmodule CodingAgent.Core.ProjectMemory do
   @max_bytes 64 * 1024
 
   @doc """
-  Appends the project-memory section to `prompt`. A nil/empty workspace
-  context, no readable file on the walk, or only unreadable files leave
-  `prompt` unchanged.
+  Appends the project-memory section to `prompt`. User < workspace < sandbox
+  layers are read in that order; a nil/empty context, no readable file or
+  only unreadable files leave `prompt` unchanged.
   """
-  @spec append(String.t(), CodingAgent.Core.Workspace.context()) :: String.t()
-  def append(prompt, workspace) do
-    case load(workspace) do
+  @spec append(
+          String.t(),
+          CodingAgent.Core.Workspace.context(),
+          CodingAgent.Core.Workspace.context() | [CodingAgent.Core.Workspace.context()] | nil
+        ) :: String.t()
+  def append(prompt, workspace, sandboxes \\ []) do
+    case load(workspace, sandboxes) do
       nil -> prompt
       section -> prompt <> "\n\n" <> section
     end
   end
 
   @doc """
-  The project-memory section for the workspace context, or `nil` when
-  there is no readable memory to add.
+  The project-memory section for the workspace context (plus optional
+  sandbox/list), or `nil` when there is no readable memory to add. The
+  workspace AGENTS.md is the middle layer; each sandbox's AGENTS.md follows
+  it. A directory shared by both layers is read once.
   """
-  @spec load(CodingAgent.Core.Workspace.context()) :: String.t() | nil
-  def load(workspace) do
-    case CodingAgent.Core.Workspace.root(workspace) do
-      nil ->
-        nil
+  @spec load(
+          CodingAgent.Core.Workspace.context(),
+          CodingAgent.Core.Workspace.context() | [CodingAgent.Core.Workspace.context()] | nil
+        ) :: String.t() | nil
+  def load(workspace, sandboxes \\ []) do
+    contexts = [workspace | List.wrap(sandboxes)]
+    roots = CodingAgent.Core.Workspace.roots(workspace, List.wrap(sandboxes))
 
-      root ->
-        root
-        |> dirs()
-        |> Enum.flat_map(&read/1)
-        |> case do
-          [] -> nil
-          files -> section(files, root)
+    entries =
+      contexts
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {context, index} ->
+        case CodingAgent.Core.Workspace.root(context) do
+          nil ->
+            []
+
+          root ->
+            root = Path.expand(root)
+
+            root
+            |> read()
+            |> Enum.map(fn {path, text} ->
+              {layer_label(root, index, contexts), path, text}
+            end)
         end
+      end)
+      |> dedup_by_path(roots)
+
+    case entries do
+      [] -> nil
+      files -> section(files, roots)
     end
   end
 
-  # The directories to read: the active workspace/sandbox root alone. A file
-  # in a parent (outside the workspace) is not ours to read.
+  # The directories to read: one per distinct context root (workspace first,
+  # then sandboxes). A file in a parent (outside the workspace) is not ours.
   @doc false
   @spec dirs(String.t()) :: [String.t()]
   def dirs(root), do: [Path.expand(root)]
+
+  defp dedup_by_path(entries, roots) do
+    {kept, _seen} =
+      Enum.reduce(entries, {[], MapSet.new()}, fn {label, path, text}, {acc, seen} ->
+        if MapSet.member?(seen, path) do
+          {acc, seen}
+        else
+          {acc ++ [{label, path, text}], MapSet.put(seen, path)}
+        end
+      end)
+
+    # one distinct root keeps the historical single-file label
+    if length(roots) <= 1 do
+      Enum.map(kept, fn {_label, path, text} -> {Path.basename(path), path, text} end)
+    else
+      kept
+    end
+  end
+
+  defp layer_label(root, 0, _contexts), do: "workspace/" <> Path.basename(root)
+
+  defp layer_label(_root, index, contexts) do
+    context = Enum.at(contexts, index)
+    label = CodingAgent.Core.Workspace.Sandbox.label(context)
+    label <> "/AGENTS.md"
+  end
 
   # One readable AGENTS.md as `[{path, text}]`, or `[]` when absent /
   # unreadable / oversized beyond the cap.
@@ -107,10 +156,10 @@ defmodule CodingAgent.Core.ProjectMemory do
   # The section: an intro, one labelled sub-section per file (labelled by
   # its path relative to the git root, so the model sees the sandbox), and a
   # pointer to deeper files it must read itself.
-  defp section(files, root) do
+  defp section(files, _roots) do
     body =
-      Enum.map_join(files, "\n\n", fn {path, text} ->
-        "## #{label(path, root)}\n\n#{String.trim_trailing(text)}"
+      Enum.map_join(files, "\n\n", fn {label, _path, text} ->
+        "## #{label}\n\n#{String.trim_trailing(text)}"
       end)
 
     """
@@ -128,8 +177,6 @@ defmodule CodingAgent.Core.ProjectMemory do
     """
   end
 
-  # A file's label: its path relative to the sandbox root — always `AGENTS.md`,
-  # since only that one file is read. Relative so no absolute host path is
-  # leaked into the prompt.
-  defp label(path, root), do: Path.relative_to(path, root)
+  # A file's label is relative (workspace/<name> or <sandbox>/<name>), so no
+  # absolute host path is leaked into the prompt.
 end

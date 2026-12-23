@@ -160,9 +160,14 @@ defmodule CodingAgent.Core.Agent do
   Returns `{:ok, [t()]}` (sorted by name) or `{:error, [String.t()]}`
   with **every** problem found. Callers refuse to start on error.
   """
-  @spec load(String.t() | nil) :: {:ok, [t()]} | {:error, [String.t()]}
-  def load(workspace \\ nil) do
-    layers = [shipped_dir(), user_dir(), project_dir(workspace)]
+  @spec load(String.t() | nil, String.t() | nil) :: {:ok, [t()]} | {:error, [String.t()]}
+  def load(workspace \\ nil, sandbox \\ nil) do
+    project_layers =
+      workspace
+      |> CodingAgent.Core.Workspace.roots(sandbox)
+      |> Enum.map(&project_dir/1)
+
+    layers = [shipped_dir(), user_dir() | project_layers]
 
     {defs, errors} =
       Enum.reduce(layers, {%{}, []}, fn dir, {acc, errs} ->

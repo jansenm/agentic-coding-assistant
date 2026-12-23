@@ -249,8 +249,9 @@ defmodule CodingAgent.Core.WorkspaceTest do
       assert active.id == "repo-a"
       assert active.root == Path.expand(root)
       assert active.policy == state.policy
-      assert active.profile == state.mounts
-      assert active.scratch == Session.Scratch.path(id)
+      assert active.profile.mounts == state.mounts
+      assert active.profile.shell_mode == :rw
+      assert active.scratch == Session.Scratch.path(id, "repo-a")
       assert State.root(state) == Path.expand(root)
     end
   end

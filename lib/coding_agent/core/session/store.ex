@@ -833,17 +833,31 @@ defmodule CodingAgent.Core.Session.Store do
     :ok
   end
 
-  # The (sandbox root, checkpoint) pairs a session's refs need to be dropped.
+  # The (sandbox root, checkpoint) pairs a session's refs need to be dropped:
+  # every sandbox of every binding, with the legacy top-level mirror as a
+  # fallback for states predating bindings.
   defp checkpoints_for_cleanup(id) do
     case load(id) do
       {:ok, %State{} = state} ->
-        root = State.root(state)
-        cps = state.checkpoints
+        from_sandboxes =
+          state.bindings
+          |> Enum.flat_map(fn binding -> binding.sandboxes end)
+          |> Enum.filter(fn sandbox ->
+            is_binary(sandbox.root) and sandbox.checkpoints != []
+          end)
+          |> Enum.map(fn sandbox ->
+            %{root: sandbox.root, checkpoints: sandbox.checkpoints}
+          end)
 
-        if is_binary(root) and cps != [] do
-          %{root: root, checkpoints: cps}
-        else
-          nil
+        cond do
+          from_sandboxes != [] ->
+            from_sandboxes
+
+          is_binary(State.root(state)) and state.checkpoints != [] ->
+            [%{root: State.root(state), checkpoints: state.checkpoints}]
+
+          true ->
+            nil
         end
 
       # Never persisted (a `persist?: false` session, e.g. a subagent):
@@ -871,9 +885,15 @@ defmodule CodingAgent.Core.Session.Store do
   # deleting a session fail.
   defp drop_checkpoints(nil), do: :ok
 
-  defp drop_checkpoints(%{root: root, checkpoints: cps}) do
-    scope = %{root: root}
-    Enum.each(cps, &CodingAgent.Core.Checkpoint.drop(scope, &1))
+  defp drop_checkpoints(%{root: root, checkpoints: cps}),
+    do: drop_checkpoints([%{root: root, checkpoints: cps}])
+
+  defp drop_checkpoints(list) when is_list(list) do
+    Enum.each(list, fn %{root: root, checkpoints: cps} ->
+      scope = %{root: root}
+      Enum.each(cps, &CodingAgent.Core.Checkpoint.drop(scope, &1))
+    end)
+
     :ok
   end
 
@@ -941,9 +961,7 @@ defmodule CodingAgent.Core.Session.Store do
   defp rename_row(db, id, new_id) do
     case decode_row_with_context(db, id) do
       {:ok, state} ->
-        new_state =
-          struct!(state, id: new_id)
-          |> State.update_active_sandbox(%{scratch: Scratch.path(new_id)})
+        new_state = rename_state_scratch(struct!(state, id: new_id), new_id)
 
         encoded =
           new_state.context |> Context.to_list() |> Enum.map(&:erlang.term_to_binary/1)
@@ -969,6 +987,20 @@ defmodule CodingAgent.Core.Session.Store do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  defp rename_state_scratch(%State{} = state, new_id) do
+    bindings =
+      Enum.map(state.bindings, fn binding ->
+        sandboxes =
+          Enum.map(binding.sandboxes, fn sandbox ->
+            %{sandbox | scratch: Scratch.path(new_id, sandbox.id)}
+          end)
+
+        %{binding | sandboxes: sandboxes}
+      end)
+
+    %{state | bindings: bindings}
   end
 
   defp decode_row(db, id) do

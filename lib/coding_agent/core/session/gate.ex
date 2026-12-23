@@ -38,6 +38,7 @@ defmodule CodingAgent.Core.Session.Gate do
   """
 
   alias CodingAgent.Core.Permissions
+  alias CodingAgent.Core.Session.{State, ToolRunner}
   alias CodingAgent.Core.ToolCall
   alias CodingAgent.Core.Tools
   alias CodingAgent.Core.Tools.Escalation
@@ -51,6 +52,8 @@ defmodule CodingAgent.Core.Session.Gate do
           redirected: [term()],
           no_reason: [term()],
           denied: [term()],
+          invalid: [term()],
+          target_errors: %{String.t() => String.t()},
           auto: [term()],
           pending: [term()]
         }
@@ -87,9 +90,92 @@ defmodule CodingAgent.Core.Session.Gate do
       redirected: redirected,
       no_reason: Enum.reverse(no_reason),
       denied: Enum.reverse(denied),
+      invalid: [],
+      target_errors: %{},
       auto: Enum.reverse(auto),
       pending: Enum.reverse(pending)
     }
+  end
+
+  @doc """
+  Classifies a round for a live session: each sandbox-bound call resolves
+  its explicit `repo` to one sandbox and is evaluated against that
+  sandbox's policy and root. A missing or unknown repo is an invalid target
+  (never executed, with the available sandbox list in the result).
+  """
+  @spec classify_round(String.t(), State.t(), [term()]) :: plan()
+  def classify_round(session_id, %State{} = state, calls) do
+    {redirected, rest} =
+      Enum.split_with(calls, fn call ->
+        {_id, name, args} = ToolCall.normalize(call)
+
+        name == "shell" and match?({:hint, _}, Shell.redirect(args)) and
+          valid_target?(state, name, args)
+      end)
+
+    initial = {[], [], [], [], %{}}
+
+    {auto, pending, denied, no_reason, target_errors} =
+      Enum.reduce(rest, initial, fn call, {auto, pending, denied, no_reason, errors} ->
+        {id, name, args} = ToolCall.normalize(call)
+
+        case classify_state_call(state, name, args) do
+          {:invalid, message} ->
+            {auto, pending, denied, no_reason, Map.put(errors, id, message)}
+
+          {:decision, decision} ->
+            log(session_id, id, decision)
+
+            case {decision, unanswerable_escalation?(name, args)} do
+              {:allow, _} -> {[call | auto], pending, denied, no_reason, errors}
+              {:ask, true} -> {auto, pending, denied, [call | no_reason], errors}
+              {:ask, false} -> {auto, [call | pending], denied, no_reason, errors}
+              {:deny, _} -> {auto, pending, [call | denied], no_reason, errors}
+            end
+        end
+      end)
+
+    invalid =
+      calls
+      |> Enum.filter(fn call ->
+        {id, _, _} = ToolCall.normalize(call)
+        Map.has_key?(target_errors, id)
+      end)
+
+    %{
+      redirected: redirected,
+      no_reason: Enum.reverse(no_reason),
+      denied: Enum.reverse(denied),
+      invalid: invalid,
+      target_errors: target_errors,
+      auto: Enum.reverse(auto),
+      pending: Enum.reverse(pending)
+    }
+  end
+
+  defp valid_target?(state, name, args) do
+    if Tools.sandbox_bound?(name) do
+      match?({:ok, _, _}, Tools.resolve_repo(ToolRunner.session_scope(state), args))
+    else
+      true
+    end
+  end
+
+  defp classify_state_call(state, name, args) do
+    if Tools.sandbox_bound?(name) do
+      case Tools.resolve_repo(ToolRunner.session_scope(state), args) do
+        {:ok, sandbox, _scope} ->
+          decision =
+            decision(sandbox.policy || state.policy, sandbox, name, args, sandbox: sandbox)
+
+          {:decision, decision}
+
+        {:error, message} ->
+          {:invalid, message}
+      end
+    else
+      {:decision, decision(state.policy, State.root(state), name, args)}
+    end
   end
 
   @doc """
@@ -97,14 +183,19 @@ defmodule CodingAgent.Core.Session.Gate do
   `Permissions.effective/4`, supplying the confinement fallback for the
   no-explicit-entry case (ADR 015/030).
   """
-  @spec decision(Permissions.t(), CodingAgent.Core.Workspace.context(), String.t(), term()) ::
-          Permissions.decision()
-  def decision(policy, workspace, name, args) do
+  @spec decision(
+          Permissions.t(),
+          CodingAgent.Core.Workspace.context(),
+          String.t(),
+          term(),
+          keyword()
+        ) :: Permissions.decision()
+  def decision(policy, workspace, name, args, opts \\ []) do
     tool = tool_name(name)
 
     case call_rel_paths(workspace, tool, args) do
       {:ok, rel_paths} ->
-        fallback = fallback_for(tool, args)
+        fallback = fallback_for(tool, args, opts)
 
         # A call may name more than one path (move_file: `from` and `to`).
         # Every one is evaluated and the MOST RESTRICTIVE wins — otherwise
@@ -257,17 +348,48 @@ defmodule CodingAgent.Core.Session.Gate do
   # (network / change_vcs) widens the profile and therefore re-enables the
   # prompt. An explicit policy entry always wins over this fallback
   # (`Permissions.effective/4`).
-  defp fallback_for("shell", args) do
+  defp fallback_for("shell", args, _opts) do
     if Shell.escalated?(args), do: :ask, else: :allow
   end
 
-  # git grants `change_vcs` unconditionally (ADR 015 decision 4), so the
-  # only escalation left to ask about is the network one (`fetch`/`clone`).
-  defp fallback_for("git", args) do
-    if Escalation.requested?(args, Git.parameter_schema()), do: :ask, else: :allow
+  # git grants `change_vcs` in an owned writable sandbox, so a write
+  # operation asks for approval there; a read-only sandbox refuses writes.
+  # Network is still the per-call escalation and always asks.
+  defp fallback_for("git", args, opts) do
+    sandbox = Keyword.get(opts, :sandbox)
+
+    cond do
+      Escalation.requested?(args, Git.parameter_schema()) ->
+        :ask
+
+      sandbox && CodingAgent.Core.Workspace.Sandbox.read_only?(sandbox) &&
+          Git.write_operation?(args) ->
+        :deny
+
+      sandbox && Git.write_operation?(args) ->
+        :ask
+
+      true ->
+        :allow
+    end
   end
 
-  defp fallback_for(tool, _args), do: Permissions.default_for(tool)
+  defp fallback_for(tool, args, opts) do
+    sandbox = Keyword.get(opts, :sandbox)
+
+    if sandbox && CodingAgent.Core.Workspace.Sandbox.read_only?(sandbox) &&
+         tool in ~w(write_file edit delete_file move_file move_region) do
+      :deny
+    else
+      if tool == "shell" do
+        fallback_for("shell", args, opts)
+      else
+        fallback_for_default(tool)
+      end
+    end
+  end
+
+  defp fallback_for_default(tool), do: Permissions.default_for(tool)
 
   defp tool_name(name) when is_binary(name), do: name
   defp tool_name(other), do: to_string(other)

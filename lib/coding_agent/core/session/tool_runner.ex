@@ -14,8 +14,11 @@ defmodule CodingAgent.Core.Session.ToolRunner do
   """
 
   alias CodingAgent.Core.{Interrupt, Permissions, Sandbox}
+  alias CodingAgent.Core.Session.State
   alias CodingAgent.Core.Text
   alias CodingAgent.Core.ToolCall
+  alias CodingAgent.Core.Workspace
+  alias CodingAgent.Core.Workspace.Sandbox, as: MemberSandbox
 
   @doc """
   The tools a session exposes: the full registry, narrowed by
@@ -114,12 +117,74 @@ defmodule CodingAgent.Core.Session.ToolRunner do
         ) :: CodingAgent.Core.Tools.scope()
   def scope(workspace, mounts, session_id \\ nil, shell_mode \\ :rw, extras \\ []) do
     %{
-      root: CodingAgent.Core.Workspace.root!(workspace),
+      root: Workspace.root!(workspace),
+      workspace_root: Keyword.get(extras, :workspace_root),
+      workspace: Keyword.get(extras, :workspace),
+      sandboxes: Keyword.get(extras, :sandboxes, []),
+      sandbox_id: Keyword.get(extras, :sandbox_id),
+      repo: Keyword.get(extras, :repo),
+      ownership: Keyword.get(extras, :ownership),
+      role: Keyword.get(extras, :role),
+      policy: Keyword.get(extras, :policy),
       mounts: mounts || Sandbox.Mounts.empty(),
       session_id: session_id,
       shell_mode: shell_mode,
       depth: Keyword.get(extras, :depth, 0),
       subagents: Keyword.get(extras, :subagents, [])
     }
+  end
+
+  @doc """
+  The full multi-sandbox scope for a session state. The active/first sandbox
+  is the default root for compatibility; every sandbox-bound tool resolves
+  its explicit `repo` against `:sandboxes`.
+  """
+  @spec session_scope(State.t(), keyword()) :: CodingAgent.Core.Tools.scope()
+  def session_scope(%State{} = state, overrides \\ []) do
+    binding = State.active_binding(state)
+    workspace = State.workspace(state)
+    sandbox = State.sandbox(state)
+
+    scope(
+      sandbox || State.root(state) || File.cwd!(),
+      if(sandbox, do: MemberSandbox.mounts(sandbox), else: state.mounts),
+      state.id,
+      if(sandbox, do: MemberSandbox.shell_mode(sandbox), else: state.policy.shell_mode),
+      Keyword.merge(
+        [
+          workspace_root: Workspace.root(workspace),
+          workspace: workspace,
+          sandboxes: State.sandboxes(state),
+          sandbox_id: sandbox && sandbox.id,
+          repo: sandbox && MemberSandbox.label(sandbox),
+          ownership: sandbox && sandbox.ownership,
+          role: sandbox && sandbox.role,
+          policy: (sandbox && sandbox.policy) || state.policy,
+          depth: state.depth,
+          subagents: state.subagents
+        ],
+        overrides
+      )
+    )
+    |> Map.put(:binding, binding)
+    |> Map.merge(Map.new(overrides))
+  end
+
+  @doc """
+  The tool scope for one explicit member sandbox of a session state. Used by
+  the gate, checkpoints and per-sandbox undo.
+  """
+  @spec scope_for_sandbox(State.t(), MemberSandbox.t()) :: CodingAgent.Core.Tools.scope()
+  def scope_for_sandbox(%State{} = state, %MemberSandbox{} = sandbox) do
+    session_scope(state,
+      root: MemberSandbox.root(sandbox) || State.root(state),
+      mounts: MemberSandbox.mounts(sandbox),
+      shell_mode: MemberSandbox.shell_mode(sandbox),
+      sandbox_id: sandbox.id,
+      repo: MemberSandbox.label(sandbox),
+      ownership: sandbox.ownership,
+      role: sandbox.role,
+      policy: sandbox.policy || state.policy
+    )
   end
 end

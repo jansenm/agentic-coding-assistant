@@ -133,7 +133,7 @@ defmodule CodingAgent.Core.Binding do
   def sandbox(%__MODULE__{} = binding, nil), do: List.first(binding.sandboxes)
 
   def sandbox(%__MODULE__{} = binding, id) do
-    Enum.find(binding.sandboxes, &(&1.id == id)) || List.first(binding.sandboxes)
+    Enum.find(binding.sandboxes, &Sandbox.matches_repo?(&1, id))
   end
 
   @doc "The workspace root of a binding."

@@ -252,6 +252,7 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
     # grant wins (a read-only agent cannot change the repository, period).
     base ++
       scratch_args(profile) ++
+      workspace_args(profile, root) ++
       rw_args(profile) ++
       [root_bind(root_ro), root, root] ++
       git_args(root, change_vcs and not root_ro) ++
@@ -261,6 +262,27 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
       namespace_args(network) ++
       ["--new-session", "--die-with-parent", "--chdir", root] ++
       inner(spec)
+  end
+
+  # The workspace root is visible READ-ONLY to every member sandbox; the
+  # target member root is bound read-write (or read-only) OVER it below, so
+  # a sibling checkout or workspace-level file can never be written through
+  # this sandbox. When the fallback workspace and sandbox share a root there
+  # is nothing extra to bind.
+  defp workspace_args(profile, root) do
+    case Map.get(profile, :workspace_root) do
+      workspace when is_binary(workspace) and workspace != "" ->
+        workspace = Path.expand(workspace)
+
+        if workspace != root and File.dir?(workspace) do
+          ["--ro-bind", workspace, workspace]
+        else
+          []
+        end
+
+      _ ->
+        []
+    end
   end
 
   # The command launched inside the namespace. Both forms go through
@@ -439,7 +461,7 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
     notice = Path.dirname(notice_path())
 
     profile
-    |> Map.get(:hide, [])
+    |> CodingAgent.Core.Sandbox.hidden_paths()
     |> Enum.map(&Path.expand/1)
     |> Enum.flat_map(fn path ->
       cond do

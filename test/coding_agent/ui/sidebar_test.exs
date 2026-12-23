@@ -47,6 +47,12 @@ defmodule CodingAgent.UI.SidebarTest do
     assert List.last(lines) =~ "ctrl-x p hides panel"
   end
 
+  test "the active sandbox is shown beside the workspace in the heading" do
+    lines = labels(panel(sandbox_label: "alpha"))
+
+    assert hd(lines) =~ "my-repo / alpha"
+  end
+
   test "identity comes before the figures" do
     lines = labels(panel())
     agent = Enum.find_index(lines, &(&1 =~ "agent:"))

@@ -98,6 +98,10 @@ defmodule CodingAgent.Core.Session.State do
     # doom-loop guard looks at (ADR 026). Runtime-only: reset per turn
     # and never persisted.
     recent_calls: [],
+    # Sandbox ids already lazily checkpointed in the CURRENT turn. Runtime-only
+    # (reset at begin_run and restore); phase 04 step 2 snapshots only the
+    # sandboxes a turn actually mutates.
+    checkpointed_sandboxes: [],
     # Whether a driver (the TUI) can answer a mid-turn question at all. A
     # non-interactive driver (future headless mode, a test) gets the
     # automatic wrap-up instead of a pause nobody can resolve.
@@ -249,6 +253,7 @@ defmodule CodingAgent.Core.Session.State do
           subagents: [%{name: String.t(), description: String.t() | nil}],
           persist?: boolean(),
           recent_calls: [[{String.t(), map()}]],
+          checkpointed_sandboxes: [String.t()],
           interactive: boolean(),
           subscribers: [reference()],
           tool_rounds: non_neg_integer(),
@@ -376,7 +381,17 @@ defmodule CodingAgent.Core.Session.State do
   def sandbox(state, id \\ nil)
 
   def sandbox(%__MODULE__{} = state, id) do
-    Binding.sandbox(active_binding(state), id)
+    case active_binding(state) do
+      nil ->
+        nil
+
+      binding ->
+        if is_nil(id) do
+          List.first(binding.sandboxes)
+        else
+          Enum.find(binding.sandboxes, &Sandbox.matches_repo?(&1, id))
+        end
+    end
   end
 
   def sandbox(_, _), do: nil
@@ -417,6 +432,80 @@ defmodule CodingAgent.Core.Session.State do
 
   def update_active_sandbox(%__MODULE__{} = state, attrs) when is_map(attrs) do
     update_active_sandbox(state, fn sandbox -> struct(sandbox, attrs) end)
+  end
+
+  @doc """
+  Updates one sandbox (matched by id) in the active binding, preserving its
+  position. When the updated sandbox is the active/first one, the legacy
+  top-level `checkpoints` mirror follows it.
+  """
+  @spec update_sandbox(t(), Sandbox.t() | (Sandbox.t() -> Sandbox.t())) :: t()
+  def update_sandbox(%__MODULE__{} = state, fun) when is_function(fun, 1) do
+    case active_binding(state) do
+      %Binding{sandboxes: [active | rest]} = binding ->
+        updated = fun.(active)
+        sandboxes = [updated | Enum.map(rest, &if(&1.id == updated.id, do: updated, else: &1))]
+        binding = %{binding | sandboxes: sandboxes}
+        bindings = Enum.map(state.bindings, &if(&1.id == binding.id, do: binding, else: &1))
+
+        state
+        |> Map.put(:bindings, bindings)
+        |> maybe_mirror_active_checkpoints(updated)
+
+      _ ->
+        state
+    end
+  end
+
+  def update_sandbox(%__MODULE__{} = state, attrs) when is_map(attrs) do
+    update_sandbox(state, fn sandbox -> struct(sandbox, attrs) end)
+  end
+
+  @doc "Replaces or updates a specific sandbox in the active binding."
+  @spec put_sandbox(t(), Sandbox.t()) :: t()
+  def put_sandbox(%__MODULE__{} = state, %Sandbox{} = sandbox) do
+    case active_binding(state) do
+      %Binding{sandboxes: [active | rest]} = binding ->
+        others = Enum.map(rest, &if(&1.id == sandbox.id, do: sandbox, else: &1))
+
+        sandboxes =
+          if active.id == sandbox.id do
+            [sandbox | others]
+          else
+            [active | Enum.map(others, &if(&1.id == sandbox.id, do: sandbox, else: &1))]
+          end
+
+        binding = %{binding | sandboxes: sandboxes}
+        bindings = Enum.map(state.bindings, &if(&1.id == binding.id, do: binding, else: &1))
+
+        state
+        |> Map.put(:bindings, bindings)
+        |> maybe_mirror_active_checkpoints(sandbox)
+
+      %Binding{sandboxes: []} = binding ->
+        binding = %{binding | sandboxes: [sandbox]}
+        bindings = Enum.map(state.bindings, &if(&1.id == binding.id, do: binding, else: &1))
+        Map.put(state, :bindings, bindings)
+
+      _ ->
+        state
+    end
+  end
+
+  defp maybe_mirror_active_checkpoints(state, sandbox) do
+    case sandbox(state) do
+      %Sandbox{id: id} when id == sandbox.id -> Map.put(state, :checkpoints, sandbox.checkpoints)
+      _ -> state
+    end
+  end
+
+  @doc "Resolves a sandbox by repo/id/name/member in the active binding."
+  @spec sandbox_by_repo(t(), String.t() | nil) :: Sandbox.t() | nil
+  def sandbox_by_repo(%__MODULE__{} = state, repo) do
+    case sandboxes(state) do
+      [one] when repo in [nil, ""] -> one
+      sandboxes -> Enum.find(sandboxes, &Sandbox.matches_repo?(&1, repo))
+    end
   end
 
   @doc """
@@ -609,6 +698,7 @@ defmodule CodingAgent.Core.Session.State do
       question_pause: Map.get(state, :question_pause),
       # the detection window is per-turn runtime state, never persisted
       recent_calls: [],
+      checkpointed_sandboxes: [],
       # the interactivity of a live driver is not persisted state
       interactive: false,
       # per-turn agent attribution (old snapshots lack it)

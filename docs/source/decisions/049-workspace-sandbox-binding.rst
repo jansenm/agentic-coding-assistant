@@ -47,7 +47,7 @@ Decision
 
 ``Core.Workspace.Sandbox``
   ``id, repo, member, name, root, ownership, role, branch, ref, base,
-  head_sha, git_dir, git_common_dir, profile, policy, scratch,
+  head_sha, git_dir, git_common_dir, profile, policy, base_policy, scratch,
   checkpoints``. It is the member-checkout record that a confinement profile
   is built for. The existing process-confinement module stays
   ``Core.Sandbox`` (ADR 015/030/046); the member record lives under
@@ -93,9 +93,9 @@ sandbox of the active binding, and the existing ``State.policy``,
 the per-sandbox tool/policy/checkpoint steps. Sandbox fields exist and are
 filled at session start (policy, profile/mounts, scratch) and mirrored for
 checkpoints. Explicit tool ``repo`` arguments, workspace/sandbox config
-layering, per-sandbox Bwrap profiles and checkpoint isolation are phase 04
-steps 2+; keeping one derived root here makes that change additive rather
-than a second rewrite of every caller.
+layering, per-sandbox Bwrap profiles and checkpoint isolation are added by
+step 2 (ADR 051); keeping one derived root here makes that change additive
+rather than a second rewrite of every caller.
 
 Consequences
 ------------

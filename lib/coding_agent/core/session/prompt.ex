@@ -162,10 +162,72 @@ defmodule CodingAgent.Core.Session.Prompt do
         ) :: String.t()
   def base(override, workspace, model \\ nil, opts \\ []) do
     root = CodingAgent.Core.Workspace.root(workspace)
+    sandboxes = Keyword.get(opts, :sandboxes, [])
     override = override || framework(model)
-    base = CodingAgent.Core.ProjectMemory.append(override, root)
-    base <> "\n\n" <> session_header(root, opts)
+    base = CodingAgent.Core.ProjectMemory.append(override, workspace, sandboxes)
+    base <> "\n\n" <> session_header(root, opts) <> workspace_section(workspace, sandboxes)
   end
+
+  # The stable workspace/sandbox context (phase 04 step 2): the model has to
+  # know which repositories exist and which `repo` value every sandbox-bound
+  # tool call must carry. It is part of the base prompt because the binding
+  # does not change during a turn/session; a move/fork recomposes a new base.
+  defp workspace_section(workspace, sandboxes) do
+    if sandboxes == [] and not match?(%CodingAgent.Core.Workspace{}, workspace) do
+      ""
+    else
+      workspace_lines =
+        case workspace do
+          %CodingAgent.Core.Workspace{} = ws ->
+            name = ws.name || "workspace"
+
+            [
+              {"Workspace", name},
+              {"Project", ws.project || "-"},
+              {"Topic", ws.topic || "-"},
+              {"Workspace root", CodingAgent.Core.Workspace.root(ws) || "-"}
+            ]
+
+          _ ->
+            []
+        end
+
+      sandbox_lines =
+        Enum.map(sandboxes, fn sandbox ->
+          """
+          - repo: #{CodingAgent.Core.Workspace.Sandbox.label(sandbox)}
+            path: #{CodingAgent.Core.Workspace.Sandbox.root(sandbox) || "-"}
+            branch: #{Map.get(sandbox, :branch) || "-"}
+            base: #{Map.get(sandbox, :base) || "-"}
+            ownership: #{Map.get(sandbox, :ownership) || "-"}
+            role: #{Map.get(sandbox, :role) || "-"}
+            policy: #{policy_summary(sandbox)}
+          """
+        end)
+
+      context_text =
+        workspace_lines
+        |> Enum.map(fn {label, value} -> "  #{label}: #{value}" end)
+        |> Enum.join("\n")
+
+      """
+
+      # Workspace and sandboxes
+
+      #{context_text}
+
+      Sandbox-bound tools (read_file, write_file, edit, delete_file, move_file,
+      move_region, list_dir, grep, glob, shell, git) take an explicit `repo`
+      argument naming one of these sandboxes. A missing or unknown repo is an
+      error; there is no implicit fallback.
+
+      #{Enum.join(sandbox_lines, "")}\
+      """
+    end
+  end
+
+  defp policy_summary(sandbox),
+    do: CodingAgent.Core.Workspace.Sandbox.policy_summary(sandbox)
 
   # The session header: the facts that cannot change while this system
   # message stands (ADR 024, 2026-11-01). They used to ride the per-call

@@ -136,9 +136,11 @@ defmodule CodingAgent.Core.Session.Subagent do
       id: child_id,
       workspace: State.workspace(parent),
       sandboxes: State.sandboxes(parent),
-      # the parent's (already agent-narrowed) policy: the child can only
-      # narrow further, never widen — a plan parent cannot grant build
+      # the parent's (already agent-narrowed) per-sandbox policies: the
+      # child can only narrow further, never widen — a plan parent cannot
+      # grant build
       policy: parent.policy,
+      base_policies: Map.new(State.sandboxes(parent), &{&1.id, &1.policy || parent.policy}),
       # the model resolved once by `child_model/2` (see it for the
       # precedence: definition > config.subagent_model > parent)
       model: model,

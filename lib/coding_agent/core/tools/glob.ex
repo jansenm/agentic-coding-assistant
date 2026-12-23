@@ -91,13 +91,15 @@ defmodule CodingAgent.Core.Tools.Glob do
           "paths sorted. Hidden and build/vendor directories are skipped — " <>
           "name a hidden path (e.g. \".github/*\") to search it. " <>
           "Use before grep/read_file to locate files.",
-      parameter_schema: [
-        pattern: [
-          type: :string,
-          required: true,
-          doc: "Glob relative to the sandbox root, e.g. \"lib/**/*.ex\" or \"**/*.toml\""
-        ]
-      ],
+      parameter_schema:
+        Tools.repo_parameter(scope) ++
+          [
+            pattern: [
+              type: :string,
+              required: true,
+              doc: "Glob relative to the sandbox root, e.g. \"lib/**/*.ex\" or \"**/*.toml\""
+            ]
+          ],
       callback: fn args -> execute(scope, args) end
     )
   end
@@ -105,6 +107,10 @@ defmodule CodingAgent.Core.Tools.Glob do
   def max_results, do: @max_results
 
   defp execute(scope, args) do
+    with {:ok, scope} <- Tools.for_repo(scope, args), do: do_execute(scope, args)
+  end
+
+  defp do_execute(scope, args) do
     pattern = Map.get(args, :pattern) || Map.get(args, "pattern")
 
     with :ok <- validate(pattern) do

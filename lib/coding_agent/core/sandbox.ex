@@ -49,6 +49,7 @@ defmodule CodingAgent.Core.Sandbox do
   """
   @type profile :: %{
           required(:root) => String.t(),
+          optional(:workspace_root) => String.t() | nil,
           optional(:network) => boolean(),
           optional(:change_vcs) => boolean(),
           optional(:root_ro) => boolean(),
@@ -96,6 +97,60 @@ defmodule CodingAgent.Core.Sandbox do
       nil -> {:error, {:executable_not_found, file}}
       exe -> {:ok, "/bin/sh", ["-c", ~s(head -c #{count} | exec "$@"), "sh", exe | args]}
     end
+  end
+
+  @doc """
+  The effective hide list for a sandbox profile: configured mounts plus the
+  host's Gitspace data/index and config paths.
+
+  The host resolves workspace manifests/env outside the sandbox (phase 03);
+  a worker sandbox has no business reading the Gitspace SQLite index or
+  repository store. Paths that do not exist are skipped by the sandbox
+  implementation.
+  """
+  @spec hidden_paths(CodingAgent.Core.Sandbox.Mounts.t() | map() | nil) :: [String.t()]
+  def hidden_paths(mounts \\ nil) do
+    configured = if is_map(mounts), do: Map.get(mounts, :hide, []), else: []
+    (configured ++ gitspace_paths()) |> Enum.filter(&is_binary/1) |> Enum.uniq()
+  end
+
+  @doc "Host paths that must not be visible to an agent sandbox."
+  @spec gitspace_paths() :: [String.t()]
+  def gitspace_paths do
+    home = System.get_env("HOME")
+
+    data =
+      System.get_env("GITSPACE_DATA") ||
+        join_env("XDG_DATA_HOME", [".local", "share"], home, "gitspace")
+
+    config_home =
+      System.get_env("XDG_CONFIG_HOME") ||
+        if(home, do: Path.join(home, ".config"))
+
+    config_dir = if config_home, do: Path.join(config_home, "gitspace")
+
+    config_file =
+      System.get_env("GITSPACE_CONFIG") ||
+        if(config_dir, do: Path.join(config_dir, "config.toml"))
+
+    config_file_expanded = if is_binary(config_file), do: Path.expand(config_file)
+    config_dir_expanded = if is_binary(config_dir), do: Path.expand(config_dir)
+
+    include_config_file? =
+      is_binary(config_file_expanded) and
+        not (is_binary(config_dir_expanded) and
+               (config_file_expanded == config_dir_expanded or
+                  String.starts_with?(config_file_expanded, config_dir_expanded <> "/")))
+
+    [data, config_dir, if(include_config_file?, do: config_file)]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.map(&Path.expand/1)
+    |> Enum.uniq()
+  end
+
+  defp join_env(env, tail, home, leaf) do
+    base = System.get_env(env) || if(home, do: Path.join([home | tail]))
+    if base, do: Path.join(base, leaf)
   end
 
   @doc "Stable identifier for the implementation."

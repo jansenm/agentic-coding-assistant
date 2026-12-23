@@ -79,32 +79,33 @@ defmodule CodingAgent.Core.Config do
   Accepts a `Core.Workspace`, a member sandbox, a binding, or the legacy
   path string (single-sandbox compatibility bridge).
   """
-  @spec snapshot(Workspace.context()) :: t()
-  def snapshot(workspace \\ nil) do
-    user = UserConfig.load(workspace)
+  @spec snapshot(Workspace.context(), Workspace.context() | nil) :: t()
+  def snapshot(workspace \\ nil, sandbox \\ nil) do
+    user = UserConfig.load(workspace, sandbox)
     layers = user.layers
 
     %__MODULE__{
-      root: Workspace.root(workspace),
+      root: Workspace.root(sandbox) || Workspace.root(workspace),
       config: user.config,
       ui: user.ui,
       permissions: user.permissions,
       layers: layers,
       providers: Map.get(user.config, "providers") || %{},
-      # `rw` may only come from shipped + global, never the project layer
+      # `rw` may only come from shipped + global, never the project layers
       # (ADR 015 non-elevation) — hence the per-layer view.
       mounts: Mounts.resolve(Map.get(layers, "config", [])),
-      agents: Agent.load(workspace)
+      agents: Agent.load(workspace, sandbox)
     }
   end
 
   @doc """
-  Loads the agent definitions for a workspace context (ADR 017) without
-  reading the rest of the layered config — for the rare Tab-switch path
-  where only the definitions are needed.
+  Loads the agent definitions for a workspace/sandbox context (ADR 017)
+  without reading the rest of the layered config — for the rare Tab-switch
+  path where only the definitions are needed.
   """
-  @spec agents(Workspace.context()) :: {:ok, [Agent.t()]} | {:error, [String.t()]}
-  def agents(workspace \\ nil), do: Agent.load(workspace)
+  @spec agents(Workspace.context(), Workspace.context() | nil) ::
+          {:ok, [Agent.t()]} | {:error, [String.t()]}
+  def agents(workspace \\ nil, sandbox \\ nil), do: Agent.load(workspace, sandbox)
 
   # -- Model -------------------------------------------------------------------
 

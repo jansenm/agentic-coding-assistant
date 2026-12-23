@@ -15,12 +15,19 @@ agents only, ADR 017/018).
 The scope
 ---------
 
-Every path tool is bounded to the session's **sandbox root** (the working
-directory, ADR 030): reads outside it are rejected and the sandbox mounts
-the rest of the filesystem read-only. ``grep``/``glob`` are front ends to
-a **required** engine — ``rg`` for content, ``fd`` for filenames — so a
-missing binary is a named error naming the binary to install, not a silent
-fallback (ADR 030).
+Every sandbox-bound tool (``read_file``, ``write_file``, ``edit``,
+``delete_file``, ``move_file``, ``move_region``, ``list_dir``, ``grep``,
+``glob``, ``shell`` and ``git``) takes an explicit ``repo`` argument naming
+one of the session's sandboxes. In a multi-repo workspace a missing or
+unknown ``repo`` is an error listing the available sandboxes — there is no
+fallback to another checkout. The single-sandbox compatibility bridge
+resolves an omitted ``repo`` to the only sandbox. Paths are bounded to that
+sandbox's root (ADR 030/051): the workspace root is visible read-only, the
+sandbox mounts the rest of the filesystem read-only, and only the target
+sandbox's checkout/git dirs can be writable according to policy.
+``grep``/``glob`` are front ends to a **required** engine — ``rg`` for
+content, ``fd`` for filenames — so a missing binary is a named error naming
+the binary to install, not a silent fallback (ADR 030).
 
 Read-only tools
 ---------------
@@ -103,8 +110,9 @@ confined, so ``shell``/``git`` are allowed by default; a stated escalation
        ``index.lock: Read-only file system`` unless the call requests
        ``change_vcs``.
    * - ``git``
-     - Run a git subcommand (arguments as a list); may change the
-       repository (add/commit/tag/reset) through its own sandbox profile.
+     - Run a git subcommand (arguments as a list) in the target sandbox;
+       read operations are allowed, while a write operation asks for
+       approval in an owned sandbox and is denied in a read-only sandbox.
    * - ``webfetch``
      - Fetch a public http(s) page, HTML stripped to text, body capped;
        local/private addresses are refused.

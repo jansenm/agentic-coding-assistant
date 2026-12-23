@@ -79,7 +79,7 @@ defmodule CodingAgent.Core.Tools.Shell do
           "repository (add, commit, tag, reset) fail with `index.lock: " <>
           "Read-only file system` unless you request change_vcs; the git " <>
           "tool already has that grant. These escalations require approval.",
-      parameter_schema: parameter_schema(),
+      parameter_schema: Tools.repo_parameter(scope) ++ parameter_schema(),
       callback: fn args -> execute(scope, args) end
     )
   end
@@ -190,13 +190,16 @@ defmodule CodingAgent.Core.Tools.Shell do
           {root, CodingAgent.Core.Sandbox.Mounts.empty(), :rw}
       end
 
+    read_only = is_map(scope) and Map.get(scope, :read_only) == true
+
     %{
       root: root,
+      workspace_root: workspace_root(scope),
       network: Escalation.granted?(args, :network),
       change_vcs: Escalation.granted?(args, :change_vcs),
-      # a read-only agent's shell cannot write the source either; an
+      # a read-only agent/sandbox cannot write the source either; an
       # unconfined sandbox refuses this rather than running read-write
-      root_ro: shell_mode == :ro,
+      root_ro: shell_mode == :ro or read_only,
       session_id: session_id(scope),
       scratch: scratch(scope),
       rw: Map.get(mounts, :rw, []),
@@ -208,6 +211,9 @@ defmodule CodingAgent.Core.Tools.Shell do
   defp session_id(%{} = scope), do: Map.get(scope, :session_id)
   defp session_id(_root), do: nil
 
+  defp workspace_root(%{} = scope), do: Map.get(scope, :workspace_root)
+  defp workspace_root(_root), do: nil
+
   # The session scratch (ADR 022): nil for a bare root scope, so the
   # sandbox keeps its ephemeral tmpfs `/tmp`.
   defp scratch(%{} = scope), do: CodingAgent.Core.Session.Scratch.from_scope(scope)
@@ -216,16 +222,18 @@ defmodule CodingAgent.Core.Tools.Shell do
   # -- Execution --------------------------------------------------------------
 
   defp execute(scope, args) do
-    command = Map.get(args, :command) || Map.get(args, "command")
+    with {:ok, scope} <- Tools.for_repo(scope, args) do
+      command = Map.get(args, :command) || Map.get(args, "command")
 
-    cond do
-      not is_binary(command) or command == "" ->
-        Tools.error("command must be a non-empty string")
+      cond do
+        not is_binary(command) or command == "" ->
+          Tools.error("command must be a non-empty string")
 
-      true ->
-        with {:ok, secs} <- effective_timeout(args) do
-          run(scope, command, Path.expand(scope.root), secs, args)
-        end
+        true ->
+          with {:ok, secs} <- effective_timeout(args) do
+            run(scope, command, Path.expand(scope.root), secs, args)
+          end
+      end
     end
   end
 

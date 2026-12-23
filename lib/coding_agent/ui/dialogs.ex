@@ -31,13 +31,14 @@ defmodule CodingAgent.UI.Dialogs do
 
   @type t :: %__MODULE__{
           pending: [map()],
+          sandboxes: [map()],
           deciding?: boolean(),
           budget: non_neg_integer() | nil,
           doom: String.t() | nil,
           question: map() | nil
         }
 
-  defstruct pending: [], deciding?: false, budget: nil, doom: nil, question: nil
+  defstruct pending: [], sandboxes: [], deciding?: false, budget: nil, doom: nil, question: nil
 
   @doc "Builds the dialog set from the prompts the TUI currently holds."
   @spec new(keyword()) :: t()
@@ -74,17 +75,21 @@ defmodule CodingAgent.UI.Dialogs do
       reason =
         case escalation_reason(args) do
           nil -> ""
-          r -> "why: #{r}\n\n"
+          r -> "why: #{r}\n"
         end
 
+      target = target_text(dialogs, args)
+
       text =
-        "#{name}(#{pretty})\n\n" <>
+        "#{name}(#{pretty})\n" <>
+          if(target == "", do: "\n", else: target) <>
           reason <>
           "y = approve   n = reject   e = edit (soon)"
 
       h =
         min(
-          6 + length(String.split(pretty, "\n")) + length(String.split(reason, "\n")),
+          6 + length(String.split(pretty, "\n")) + length(String.split(target, "\n")) +
+            length(String.split(reason, "\n")),
           div(area.height, 2)
         )
 
@@ -99,6 +104,41 @@ defmodule CodingAgent.UI.Dialogs do
       )
     end)
     |> List.flatten()
+  end
+
+  defp target_text(%__MODULE__{sandboxes: sandboxes}, args) do
+    repo = Map.get(args, :repo) || Map.get(args, "repo")
+
+    sandbox =
+      cond do
+        is_binary(repo) ->
+          Enum.find(sandboxes, fn s ->
+            repo in [s[:repo], s[:id], s[:name], s[:member]] or
+              Map.get(s, :repo) == repo
+          end)
+
+        length(sandboxes) == 1 ->
+          hd(sandboxes)
+
+        true ->
+          nil
+      end
+
+    cond do
+      sandbox ->
+        policy =
+          sandbox[:policy_short] || sandbox["policy_short"] || sandbox[:policy] ||
+            sandbox["policy"] || "policy"
+
+        label = sandbox[:repo] || sandbox["repo"] || repo
+        "target: #{label} · policy: #{policy}\n"
+
+      is_binary(repo) and repo != "" ->
+        "target: #{repo} · policy: unknown sandbox\n"
+
+      true ->
+        ""
+    end
   end
 
   # -- the tool-round budget (ADR 025) ---------------------------------------

@@ -33,19 +33,25 @@ defmodule CodingAgent.Core.Tools.ListDir do
       description:
         "List the entries of a directory. " <>
           "Returns names, one per line, directories marked with a trailing slash.",
-      parameter_schema: [
-        path: [
-          type: :string,
-          required: false,
-          default: ".",
-          doc: "Directory to list (relative paths resolve against the session sandbox root)"
-        ]
-      ],
+      parameter_schema:
+        Tools.repo_parameter(scope) ++
+          [
+            path: [
+              type: :string,
+              required: false,
+              default: ".",
+              doc: "Directory to list (relative paths resolve against the session sandbox root)"
+            ]
+          ],
       callback: fn args -> execute(scope, args) end
     )
   end
 
   defp execute(scope, args) do
+    with {:ok, scope} <- Tools.for_repo(scope, args), do: do_execute(scope, args)
+  end
+
+  defp do_execute(scope, args) do
     path = Map.get(args, :path) || Map.get(args, "path") || "."
 
     # `-p` marks directories with a trailing slash (POSIX); `-1` forces
