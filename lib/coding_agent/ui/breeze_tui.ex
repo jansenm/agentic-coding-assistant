@@ -150,7 +150,10 @@ defmodule CodingAgent.UI.BreezeTui do
       # supervisor; it is stopped when the view process ends, taking the
       # view's background work with it.
       task_supervisor: start_view_task_supervisor(),
-      ui_tasks: %{}
+      ui_tasks: %{},
+      inventory_runner: Keyword.get(opts, :inventory_runner),
+      inventory_entries: nil,
+      inventory_warning: nil
     }
 
     term = assign(term, assigns)
@@ -1023,10 +1026,13 @@ defmodule CodingAgent.UI.BreezeTui do
 
   # -- Async UI task supervision (OTP review finding 5) ----------------------
 
-  def handle_info({ref, _result}, %{assigns: %{ui_tasks: tasks}} = term)
+  def handle_info({ref, result}, %{assigns: %{ui_tasks: tasks}} = term)
       when is_map_key(tasks, ref) do
+    {kind, _pid} = Map.fetch!(tasks, ref)
     Process.demonitor(ref, [:flush])
-    {:noreply, untrack_ui_task(term, ref)}
+    term = untrack_ui_task(term, ref)
+    term = if kind == :inventory, do: apply_inventory_result(term, result), else: term
+    {:noreply, term}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{assigns: %{ui_tasks: tasks}} = term)
@@ -1146,7 +1152,7 @@ defmodule CodingAgent.UI.BreezeTui do
         else
           {:noreply,
            term
-           |> append_entry(%{role: :info, text: "· new session failed: #{inspect(reason)}"})
+           |> append_entry(%{role: :info, text: "· new session failed: #{error_text(reason)}"})
            |> focus_composer()}
         end
     end
@@ -1467,9 +1473,8 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
-  defp open_workspace_sessions(term, %Workspace.Inventory.Entry{} = entry) do
-    root = entry.root || term.assigns.workspace_root || File.cwd!()
-
+  defp open_workspace_sessions(term, %Workspace.Inventory.Entry{root: root} = entry)
+       when is_binary(root) and root != "" do
     palette =
       new_session_palette(root, term.assigns.mode == :inline,
         workspace_name: entry.name,
@@ -1483,6 +1488,9 @@ defmodule CodingAgent.UI.BreezeTui do
     |> reload_session_palette(palette)
     |> focus_overlay()
   end
+
+  defp open_workspace_sessions(term, %Workspace.Inventory.Entry{} = entry),
+    do: missing_workspace_root(term, entry)
 
   defp new_session_palette(root, compact?, opts \\ []) do
     %{
@@ -1504,29 +1512,112 @@ defmodule CodingAgent.UI.BreezeTui do
     }
   end
 
-  defp open_project_palette(term) do
-    entries = inventory_entries(term)
+  defp open_project_palette(term), do: open_nav_loading(term, :projects, "Projects", :all)
 
-    items =
-      entries
-      |> Enum.group_by(& &1.project)
-      |> Enum.map(fn {project, workspaces} ->
-        workspace_names = workspaces |> Enum.map(& &1.name) |> Enum.reject(&is_nil/1)
-
-        %{
-          value: project,
-          label: project || "(no project)",
-          detail: "#{length(workspaces)} workspace(s) · #{Enum.join(workspace_names, ", ")}"
-        }
-      end)
-      |> Enum.sort_by(& &1.label)
-
-    open_nav_palette(term, :projects, "Projects", items)
+  defp open_workspace_palette(term, :all) do
+    open_nav_loading(term, :workspaces, "Workspaces", :all)
   end
 
   defp open_workspace_palette(term, project) do
-    entries = inventory_entries(term)
+    entries = Map.get(term.assigns, :inventory_entries) || []
+    warning = Map.get(term.assigns, :inventory_warning)
+    title = "Workspaces · #{project || "(no project)"}"
+    palette = new_nav_palette(:workspaces, title, project)
+    palette = populate_nav_palette(palette, entries, warning)
+    term |> assign(palette: palette) |> focus_overlay()
+  end
 
+  defp open_nav_loading(term, kind, title, project) do
+    palette =
+      %{new_nav_palette(kind, title, project) | loading?: true}
+      |> Map.put(:header_lines, ["loading workspace inventory…"])
+
+    current =
+      Workspace.new(
+        name: term.assigns.workspace,
+        root: term.assigns.workspace_root
+      )
+
+    runner =
+      Map.get(term.assigns, :inventory_runner) ||
+        (&Control.list_workspace_inventory_snapshot/1)
+
+    term
+    |> assign(palette: palette)
+    |> run_ui_task(:inventory, fn -> runner.(current: current) end)
+    |> focus_overlay()
+  end
+
+  defp new_nav_palette(kind, title, project) do
+    %{
+      kind: kind,
+      title: title,
+      items: [],
+      all_items: [],
+      index: 0,
+      op: nil,
+      filter: "",
+      loading?: false,
+      project: project,
+      header_lines: [],
+      entries: []
+    }
+  end
+
+  defp apply_inventory_result(term, result) do
+    {entries, warning} = normalize_inventory_result(result)
+    term = assign(term, inventory_entries: entries, inventory_warning: warning)
+
+    case term.assigns.palette do
+      %{kind: kind} = palette when kind in [:projects, :workspaces] ->
+        palette = populate_nav_palette(palette, entries, warning)
+        assign(term, palette: palette)
+
+      _ ->
+        term
+    end
+  end
+
+  defp normalize_inventory_result(%{entries: entries, warning: warning}) when is_list(entries),
+    do: {entries, warning}
+
+  defp normalize_inventory_result(entries) when is_list(entries), do: {entries, nil}
+
+  defp normalize_inventory_result(_other),
+    do: {[], "workspace inventory returned an invalid result"}
+
+  defp populate_nav_palette(palette, entries, warning) do
+    base_items = nav_base_items(palette.kind, entries, Map.get(palette, :project, :all))
+    items = filter_nav_items(base_items, Map.get(palette, :filter, ""))
+    index = min(max(Map.get(palette, :index, 0), 0), max(length(items) - 1, 0))
+
+    %{
+      palette
+      | entries: entries,
+        loading?: false,
+        all_items: base_items,
+        items: items,
+        index: index,
+        header_lines: if(is_binary(warning), do: [warning], else: [])
+    }
+  end
+
+  defp nav_base_items(:projects, entries, _project) do
+    entries
+    |> Enum.group_by(& &1.project)
+    |> Enum.map(fn {project, workspaces} ->
+      workspace_names = workspaces |> Enum.map(& &1.name) |> Enum.reject(&is_nil/1)
+
+      %{
+        value: project,
+        label: project || "(no project)",
+        detail: "#{length(workspaces)} workspace(s) · #{Enum.join(workspace_names, ", ")}"
+      }
+    end)
+    |> Enum.sort_by(& &1.label)
+  end
+
+  defp nav_base_items(:workspaces, entries, project) do
     entries =
       if project == :all do
         entries
@@ -1534,47 +1625,26 @@ defmodule CodingAgent.UI.BreezeTui do
         Enum.filter(entries, &(&1.project == project))
       end
 
-    items =
-      Enum.map(entries, fn entry ->
-        %{
-          value: entry,
-          label: entry.name || entry.root || "(unknown workspace)",
-          detail: workspace_entry_detail(entry)
-        }
+    Enum.map(entries, fn entry ->
+      %{
+        value: entry,
+        label: entry.name || entry.root || "(unknown workspace)",
+        detail: workspace_entry_detail(entry)
+      }
+    end)
+  end
+
+  defp filter_nav_items(items, buf) do
+    needle = buf |> to_string() |> String.trim() |> String.downcase()
+
+    if needle == "" do
+      items
+    else
+      Enum.filter(items, fn item ->
+        String.downcase("#{Map.get(item, :label, "")} #{Map.get(item, :detail, "")}")
+        |> String.contains?(needle)
       end)
-
-    title =
-      if project == :all,
-        do: "Workspaces",
-        else: "Workspaces · #{project || "(no project)"}"
-
-    open_nav_palette(term, :workspaces, title, items)
-  end
-
-  defp open_nav_palette(term, kind, title, items) do
-    palette = %{
-      kind: kind,
-      title: title,
-      items: items,
-      all_items: items,
-      index: 0,
-      op: nil,
-      filter: ""
-    }
-
-    term
-    |> assign(palette: palette)
-    |> focus_overlay()
-  end
-
-  defp inventory_entries(term) do
-    current =
-      Workspace.new(
-        name: term.assigns.workspace,
-        root: term.assigns.workspace_root
-      )
-
-    Control.list_workspace_inventory(current: current)
+    end
   end
 
   defp workspace_entry_detail(%Workspace.Inventory.Entry{} = entry) do
@@ -1829,32 +1899,37 @@ defmodule CodingAgent.UI.BreezeTui do
   defp nav_palette_input(term, %{"key" => key} = event) do
     palette = term.assigns.palette
 
-    if Map.get(palette, :op) != nil do
-      nav_palette_filter_input(term, palette, event)
-    else
-      cond do
-        key == "Escape" ->
-          close_overlay(term)
+    cond do
+      Map.get(palette, :loading?, false) and key != "Escape" ->
+        term
 
-        key in ["ArrowUp", "ArrowDown", "Enter"] ->
-          palette_key(term, key)
+      Map.get(palette, :op) != nil ->
+        nav_palette_filter_input(term, palette, event)
 
-        key == "/" ->
-          palette = %{palette | op: {:filter, ""}, filter: "", index: 0}
-          assign(term, palette: palette)
+      true ->
+        cond do
+          key == "Escape" ->
+            close_overlay(term)
 
-        key == "n" and palette.kind == :workspaces ->
-          case Enum.at(palette.items, Map.get(palette, :index, 0)) do
-            %{value: %Workspace.Inventory.Entry{} = entry} ->
-              start_new_session_in_workspace(term, entry)
+          key in ["ArrowUp", "ArrowDown", "Enter"] ->
+            palette_key(term, key)
 
-            _ ->
-              term
-          end
+          key == "/" ->
+            palette = %{palette | op: {:filter, ""}, filter: "", index: 0}
+            assign(term, palette: palette)
 
-        true ->
-          term
-      end
+          key == "n" and palette.kind == :workspaces ->
+            case Enum.at(palette.items, Map.get(palette, :index, 0)) do
+              %{value: %Workspace.Inventory.Entry{} = entry} ->
+                start_new_session_in_workspace(term, entry)
+
+              _ ->
+                term
+            end
+
+          true ->
+            term
+        end
     end
   end
 
@@ -1888,18 +1963,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp nav_palette_filter_input(term, _palette, _event), do: term
 
   defp nav_apply_filter(term, palette, buf) do
-    needle = String.downcase(buf)
-
-    items =
-      if needle == "" do
-        palette.all_items
-      else
-        Enum.filter(palette.all_items, fn item ->
-          String.downcase("#{Map.get(item, :label, "")} #{Map.get(item, :detail, "")}")
-          |> String.contains?(needle)
-        end)
-      end
-
+    items = filter_nav_items(palette.all_items, buf)
     palette = %{palette | op: {:filter, buf}, filter: buf, items: items, index: 0}
     assign(term, palette: palette)
   end
@@ -2387,9 +2451,13 @@ defmodule CodingAgent.UI.BreezeTui do
   defp palette_selected(term, :sessions, id), do: switch_session(term, id)
   defp palette_selected(term, :projects, project), do: open_workspace_palette(term, project)
 
-  defp palette_selected(term, :workspaces, %Workspace.Inventory.Entry{} = entry) do
+  defp palette_selected(term, :workspaces, %Workspace.Inventory.Entry{root: root} = entry)
+       when is_binary(root) and root != "" do
     open_workspace_sessions(term, entry)
   end
+
+  defp palette_selected(term, :workspaces, %Workspace.Inventory.Entry{} = entry),
+    do: missing_workspace_root(term, entry)
 
   defp palette_selected(term, :subagents, {:tab, id}), do: open_subagent_tab(term, id)
   defp palette_selected(term, _kind, _value), do: focus_composer(term)
@@ -2591,8 +2659,8 @@ defmodule CodingAgent.UI.BreezeTui do
     end)
   end
 
-  defp start_new_session_in_workspace(term, %Workspace.Inventory.Entry{} = entry) do
-    root = entry.root || term.assigns.workspace_root || File.cwd!()
+  defp start_new_session_in_workspace(term, %Workspace.Inventory.Entry{root: root} = entry)
+       when is_binary(root) and root != "" do
     parent = self()
     test_mode? = term.assigns.test_mode?
     model = term.assigns.model
@@ -2602,20 +2670,25 @@ defmodule CodingAgent.UI.BreezeTui do
     |> assign(palette: nil)
     |> focus_composer()
     |> run_ui_task(:new_session, fn ->
-      result =
-        start_session_in_workspace(
-          %{root: root, name: entry.name, project: entry.project, topic: entry.topic},
-          model,
-          agent,
-          test_mode?
-        )
-
+      result = start_session_in_workspace(entry, model, agent, test_mode?)
       send(parent, {:__new_session_started__, result})
     end)
   end
 
-  defp start_session_in_workspace(target, model, agent, test_mode?) do
-    with {:ok, resolved} <- Workspace.Resolver.resolve(cwd: target.root) do
+  defp start_new_session_in_workspace(term, %Workspace.Inventory.Entry{} = entry),
+    do: missing_workspace_root(term, entry)
+
+  defp missing_workspace_root(term, %Workspace.Inventory.Entry{} = entry) do
+    label = entry.name || entry.root || "workspace"
+
+    term
+    |> assign(palette: nil)
+    |> append_entry(%{role: :info, text: "· workspace #{label} has no root path"})
+    |> focus_composer()
+  end
+
+  defp start_session_in_workspace(entry, model, agent, test_mode?) do
+    with {:ok, resolved} <- Control.resolve_workspace_context(entry) do
       opts =
         [
           agent: agent,
@@ -3634,6 +3707,19 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp ui_task_failed(term, :question, reason),
     do: fail_async(term, "answer failed", reason)
+
+  defp ui_task_failed(term, :inventory, reason) do
+    warning = "workspace inventory failed: #{error_text(reason)}"
+    term = assign(term, inventory_entries: [], inventory_warning: warning)
+
+    case term.assigns.palette do
+      %{kind: kind} = palette when kind in [:projects, :workspaces] ->
+        assign(term, palette: populate_nav_palette(palette, [], warning))
+
+      _ ->
+        term
+    end
+  end
 
   defp ui_task_failed(term, {:file_list, token}, reason) do
     case term.assigns.file_popup do
@@ -4711,6 +4797,15 @@ defmodule CodingAgent.UI.BreezeTui do
     state
     |> CodingAgent.Core.Session.State.sandboxes()
     |> Enum.map(&CodingAgent.Core.Workspace.Sandbox.summary/1)
+  end
+
+  defp error_text({:missing_workspace_root, name}),
+    do: "workspace #{name || "?"} has no root path"
+
+  defp error_text({:workspace_context_unavailable, %{} = info}) do
+    "workspace #{info[:name] || "?"} needs #{info[:expected_sandboxes]} sandbox(es) " <>
+      "but only #{info[:found_sandboxes]} could be resolved " <>
+      "(gitspace manifest unavailable and no indexed session context)"
   end
 
   defp error_text(reason) when is_binary(reason), do: reason

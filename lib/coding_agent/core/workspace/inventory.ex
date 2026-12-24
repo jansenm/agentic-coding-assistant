@@ -45,30 +45,46 @@ defmodule CodingAgent.Core.Workspace.Inventory do
   @typedoc "Gitspace CLI runner: `fn env, cwd -> {:ok, json_or_map} | {:error, reason}`."
   @type runner :: (map(), String.t() -> {:ok, map() | String.t()} | {:error, term()})
 
+  @gitspace_timeout_ms 5_000
+
+  @type snapshot :: %{entries: [Entry.t()], warning: String.t() | nil}
+
   @doc """
   Lists known workspaces, Gitspace first then session-index-only entries and
   an optional `:current` workspace. Sorted by project and name.
   """
   @spec list(keyword()) :: [Entry.t()]
-  def list(opts \\ []) do
-    gitspace = gitspace_entries(opts)
+  def list(opts \\ []), do: snapshot(opts).entries
+
+  @doc """
+  Like `list/1`, but carries a user-visible warning when the optional
+  Gitspace inventory probe fails or times out (the session-index entries are
+  still returned).
+  """
+  @spec snapshot(keyword()) :: snapshot()
+  def snapshot(opts \\ []) do
+    {gitspace, warning} = gitspace_entries(opts)
     sessions = session_entries()
     current = current_entries(Keyword.get(opts, :current))
 
-    (gitspace ++ sessions ++ current)
-    |> Enum.reduce(%{}, fn entry, acc ->
-      key = key(entry)
-      Map.update(acc, key, entry, fn existing -> merge_entry(existing, entry) end)
-    end)
-    |> Map.values()
-    |> Enum.sort_by(fn entry ->
-      {to_string(entry.project || ""), to_string(entry.name || entry.root || "")}
-    end)
+    entries =
+      (gitspace ++ sessions ++ current)
+      |> Enum.reduce(%{}, fn entry, acc ->
+        key = key(entry)
+        Map.update(acc, key, entry, fn existing -> merge_entry(existing, entry) end)
+      end)
+      |> Map.values()
+      |> Enum.sort_by(fn entry ->
+        {to_string(entry.project || ""), to_string(entry.name || entry.root || "")}
+      end)
+
+    %{entries: entries, warning: warning}
   end
 
   @doc "The default Gitspace CLI runner for `workspace ls --json --all`."
-  @spec default_gitspace_runner(map(), String.t()) :: {:ok, String.t()} | {:error, term()}
-  def default_gitspace_runner(env, cwd) do
+  @spec default_gitspace_runner(map(), String.t(), pos_integer()) ::
+          {:ok, String.t()} | {:error, term()}
+  def default_gitspace_runner(env, cwd, timeout_ms \\ @gitspace_timeout_ms) do
     case System.find_executable("gitspace") do
       nil ->
         {:error, :gitspace_unavailable}
@@ -79,17 +95,28 @@ defmodule CodingAgent.Core.Workspace.Inventory do
             env
             |> Enum.filter(fn {key, value} -> is_binary(key) and is_binary(value) end)
 
-          {output, status} =
-            System.cmd(exe, ["workspace", "ls", "--json", "--all"],
-              cd: cwd,
-              env: cmd_env,
-              stderr_to_stdout: true
-            )
+          task =
+            Task.async(fn ->
+              System.cmd(exe, ["workspace", "ls", "--json", "--all"],
+                cd: cwd,
+                env: cmd_env,
+                stderr_to_stdout: true
+              )
+            end)
 
-          if status == 0 and is_binary(output) and String.trim(output) != "" do
-            {:ok, output}
-          else
-            {:error, {:gitspace_failed, status}}
+          case Task.yield(task, timeout_ms) || Task.shutdown(task, :brutal_kill) do
+            {:ok, {output, status}} ->
+              if status == 0 and is_binary(output) and String.trim(output) != "" do
+                {:ok, output}
+              else
+                {:error, {:gitspace_failed, status}}
+              end
+
+            nil ->
+              {:error, :gitspace_timeout}
+
+            {:exit, reason} ->
+              {:error, {:gitspace_unavailable, reason}}
           end
         rescue
           error -> {:error, {:gitspace_unavailable, Exception.message(error)}}
@@ -100,26 +127,52 @@ defmodule CodingAgent.Core.Workspace.Inventory do
   end
 
   defp gitspace_entries(opts) do
-    runner = Keyword.get(opts, :gitspace_runner, &default_gitspace_runner/2)
+    timeout = Keyword.get(opts, :timeout, @gitspace_timeout_ms)
+
+    runner =
+      Keyword.get(opts, :gitspace_runner) ||
+        fn env, cwd -> default_gitspace_runner(env, cwd, timeout) end
+
     env = Keyword.get(opts, :env, %{})
     cwd = Keyword.get(opts, :cwd) || File.cwd!()
 
     case runner.(env, cwd) do
       {:ok, payload} ->
-        payload
-        |> parse_payload()
-        |> Enum.map(&entry_from_gitspace/1)
-        |> Enum.reject(&is_nil/1)
-        |> Enum.map(&%{&1 | source: :gitspace})
+        entries =
+          payload
+          |> parse_payload()
+          |> Enum.map(&entry_from_gitspace/1)
+          |> Enum.reject(&is_nil/1)
+          |> Enum.map(&%{&1 | source: :gitspace})
 
-      _ ->
-        []
+        {entries, nil}
+
+      {:error, reason} ->
+        {[], warning_for(reason)}
+
+      other ->
+        {[], warning_for({:invalid_runner_result, other})}
     end
   rescue
-    _ -> []
+    error -> {[], warning_for({:gitspace_unavailable, Exception.message(error)})}
   catch
-    _, _ -> []
+    kind, reason -> {[], warning_for({:gitspace_unavailable, {kind, reason}})}
   end
+
+  defp warning_for(:gitspace_unavailable),
+    do: "gitspace CLI unavailable — showing session workspaces only"
+
+  defp warning_for(:gitspace_timeout),
+    do: "gitspace workspace list timed out — showing session workspaces only"
+
+  defp warning_for({:gitspace_unavailable, _reason}),
+    do: "gitspace CLI unavailable — showing session workspaces only"
+
+  defp warning_for({:gitspace_failed, status}),
+    do: "gitspace workspace list failed (exit #{status}) — showing session workspaces only"
+
+  defp warning_for(_reason),
+    do: "gitspace workspace list failed — showing session workspaces only"
 
   defp parse_payload(payload) when is_binary(payload) do
     case Jason.decode(payload) do

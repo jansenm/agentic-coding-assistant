@@ -100,6 +100,162 @@ defmodule CodingAgent.Core.WorkspaceInventoryTest do
     assert Enum.any?(entries, &(&1.name == "fallback@topic" and &1.source == :current))
   end
 
+  test "snapshot surfaces a warning when gitspace is unavailable" do
+    root = CodingAgent.TestScope.root!("inventory-warning")
+    root = CodingAgent.TestScope.declare_window!(root)
+
+    snapshot =
+      Inventory.snapshot(
+        gitspace_runner: fn _env, _cwd -> {:error, :gitspace_unavailable} end,
+        cwd: root
+      )
+
+    assert is_list(snapshot.entries)
+    assert snapshot.warning =~ "gitspace CLI unavailable"
+
+    timed_out =
+      Inventory.snapshot(
+        gitspace_runner: fn _env, _cwd -> {:error, :gitspace_timeout} end,
+        cwd: root
+      )
+
+    assert timed_out.warning =~ "timed out"
+  end
+
+  test "default runner times out a hung gitspace executable" do
+    root = CodingAgent.TestScope.root!("inventory-timeout")
+    root = CodingAgent.TestScope.declare_window!(root)
+    bin = Path.join(root, "bin")
+    File.mkdir_p!(bin)
+    shim = Path.join(bin, "gitspace")
+    File.write!(shim, "#!/bin/sh\nexec sleep 2\n")
+    File.chmod!(shim, 0o755)
+    old_path = System.get_env("PATH")
+    System.put_env("PATH", bin <> ":" <> (old_path || ""))
+
+    on_exit(fn ->
+      if old_path,
+        do: System.put_env("PATH", old_path),
+        else: System.delete_env("PATH")
+    end)
+
+    assert {:error, :gitspace_timeout} = Inventory.default_gitspace_runner(%{}, root, 50)
+  end
+
+  test "resolve_workspace_context preserves persisted workspace identity and sandboxes" do
+    root = CodingAgent.TestScope.root!("inventory-context")
+    root = CodingAgent.TestScope.declare_window!(root)
+    alpha_root = Path.join(root, "alpha")
+    beta_root = Path.join(root, "beta")
+    File.mkdir_p!(alpha_root)
+    File.mkdir_p!(beta_root)
+
+    workspace =
+      Workspace.new(
+        name: "ctx@topic",
+        project: "ctx",
+        topic: "topic",
+        root: root,
+        gitspace?: true
+      )
+
+    sandboxes = [
+      CodingAgent.Core.Workspace.Sandbox.from_root(alpha_root,
+        id: "alpha",
+        repo: "alpha",
+        member: "alpha",
+        name: "alpha"
+      ),
+      CodingAgent.Core.Workspace.Sandbox.from_root(beta_root,
+        id: "beta",
+        repo: "beta",
+        member: "beta",
+        name: "beta"
+      )
+    ]
+
+    assert {:ok, state} =
+             Control.create_session(workspace,
+               sandboxes: sandboxes,
+               runtime_env: %{},
+               model: "openai:gpt-4o",
+               agent: "build",
+               test_mode: true
+             )
+
+    on_exit(fn ->
+      Session.stop(state.id)
+      CodingAgent.Core.Session.Store.delete(state.id)
+    end)
+
+    entry = %Inventory.Entry{
+      name: "ctx@topic",
+      project: "ctx",
+      topic: "topic",
+      root: root,
+      member_count: 2,
+      source: :sessions
+    }
+
+    runner = fn _env, _cwd -> {:error, :gitspace_unavailable} end
+
+    assert {:ok, resolved} =
+             Control.resolve_workspace_context(entry,
+               env: %{},
+               gitspace_runner: runner
+             )
+
+    assert resolved.workspace.name == "ctx@topic"
+    assert resolved.workspace.project == "ctx"
+    assert resolved.workspace.topic == "topic"
+    assert length(resolved.sandboxes) == 2
+    assert resolved.env == %{}
+  end
+
+  test "resolve_workspace_context rejects missing roots and unresolvable multi-sandbox shapes" do
+    no_root = %Inventory.Entry{name: "ghost@topic", root: nil, source: :gitspace}
+
+    assert {:error, {:missing_workspace_root, "ghost@topic"}} =
+             Control.resolve_workspace_context(no_root)
+
+    root = CodingAgent.TestScope.root!("inventory-context-missing")
+    root = CodingAgent.TestScope.declare_window!(root)
+    File.mkdir_p!(root)
+
+    multi = %Inventory.Entry{
+      name: "multi@topic",
+      project: "multi",
+      topic: "topic",
+      root: root,
+      member_count: 2,
+      source: :gitspace
+    }
+
+    runner = fn _env, _cwd -> {:error, :gitspace_unavailable} end
+
+    assert {:error,
+            {:workspace_context_unavailable,
+             %{name: "multi@topic", expected_sandboxes: 2, found_sandboxes: 1}}} =
+             Control.resolve_workspace_context(multi, env: %{}, gitspace_runner: runner)
+
+    plain = %Inventory.Entry{
+      name: "plain@topic",
+      project: "plain",
+      topic: "topic",
+      root: root,
+      member_count: 1,
+      source: :gitspace
+    }
+
+    assert {:ok, resolved} =
+             Control.resolve_workspace_context(plain, env: %{}, gitspace_runner: runner)
+
+    assert resolved.workspace.name == "plain@topic"
+    assert resolved.workspace.project == "plain"
+    assert resolved.workspace.topic == "topic"
+    assert length(resolved.sandboxes) == 1
+  end
+
   test "a gitspace error envelope yields no gitspace entries" do
     root = CodingAgent.TestScope.root!("inventory-error")
     root = CodingAgent.TestScope.declare_window!(root)

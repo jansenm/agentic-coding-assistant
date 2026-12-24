@@ -40,6 +40,14 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     Breeze.Test.input(session, %{"key" => text, "__batched_printable__" => true})
   end
 
+  defp inventory_runner_without_gitspace do
+    fn opts ->
+      opts
+      |> Keyword.put(:gitspace_runner, fn _env, _cwd -> {:error, :gitspace_unavailable} end)
+      |> CodingAgent.Core.Control.list_workspace_inventory()
+    end
+  end
+
   defp save_session!(id, workspace, sandboxes, model) do
     state =
       State.new(
@@ -2562,7 +2570,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
   end
 
   test "/projects and /workspaces navigate project -> workspace -> sessions" do
-    {session, _sid} = start_breeze()
+    {session, _sid} = start_breeze(inventory_runner: inventory_runner_without_gitspace())
     meta = Breeze.Test.metadata(session).assigns
     root = meta.workspace_root
 
@@ -2591,6 +2599,11 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert {:noreply, "overlay", true} =
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :projects and palette.loading? == false and palette.items != []
+           end)
 
     meta = Breeze.Test.metadata(session).assigns
     assert meta.palette.kind == :projects
@@ -2629,7 +2642,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
   end
 
   test "workspace palette n starts a fresh session in the selected workspace" do
-    {session, sid} = start_breeze()
+    {session, sid} = start_breeze(inventory_runner: inventory_runner_without_gitspace())
     Breeze.Test.render_text!(session)
 
     target_root = CodingAgent.TestScope.root!("breeze-nav-new")
@@ -2656,6 +2669,11 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} =
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
 
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :workspaces and palette.loading? == false and palette.items != []
+           end)
+
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "/")
     assert {:noreply, "overlay", true} = type(session, "#{project}@topic")
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
@@ -2669,8 +2687,72 @@ defmodule CodingAgent.UI.BreezeTuiTest do
            end)
 
     meta = Breeze.Test.metadata(session).assigns
+    assert meta.workspace == "#{project}@topic"
+    assert {:ok, new_state} = Session.state(meta.session_id)
+    assert State.workspace(new_state).name == "#{project}@topic"
+    assert State.workspace(new_state).project == project
+    assert [%Sandbox{}] = State.sandboxes(new_state)
     on_exit(fn -> Session.stop(meta.session_id) end)
     on_exit(fn -> Store.delete(meta.session_id) end)
+  end
+
+  test "workspace inventory loads asynchronously with a placeholder" do
+    parent = self()
+
+    runner = fn _opts ->
+      send(parent, {:inventory_runner, self()})
+
+      receive do
+        :continue -> []
+      end
+    end
+
+    {session, _sid} = start_breeze(inventory_runner: runner)
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/projects")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert_receive {:inventory_runner, task_pid}, 1_000
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.loading? == true
+    assert Breeze.Test.render_text!(session) =~ "loading workspace inventory"
+
+    send(task_pid, :continue)
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.loading? == false
+           end)
+  end
+
+  test "workspaces without a root are rejected instead of using the current workspace" do
+    entry = %CodingAgent.Core.Workspace.Inventory.Entry{
+      name: "noroot@topic",
+      project: "noroot",
+      topic: "topic",
+      root: nil,
+      source: :gitspace
+    }
+
+    {session, sid} = start_breeze(inventory_runner: fn _opts -> [entry] end)
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/workspaces")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.loading? == false and palette.items != []
+           end)
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette == nil
+    assert meta.session_id == sid
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "noroot@topic has no root path"))
   end
 
   test "multi-sandbox sidebar and approval show repo policy targets" do

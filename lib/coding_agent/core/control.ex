@@ -44,6 +44,118 @@ defmodule CodingAgent.Core.Control do
   def list_workspace_inventory(opts \\ []) when is_list(opts),
     do: Workspace.Inventory.list(opts)
 
+  @doc "Workspace inventory plus the optional Gitspace probe warning."
+  @spec list_workspace_inventory_snapshot(keyword()) :: Workspace.Inventory.snapshot()
+  def list_workspace_inventory_snapshot(opts \\ []) when is_list(opts),
+    do: Workspace.Inventory.snapshot(opts)
+
+  @doc """
+  Resolves a navigator workspace entry into a fresh session context.
+
+  Prefers the Gitspace manifest at the entry root. When the manifest/CLI is
+  unavailable it reuses an indexed session's persisted workspace/binding
+  (preserving name, project/topic and multi-sandbox shape), and only for a
+  simple single-sandbox workspace falls back to the entry metadata. An entry
+  without a root is rejected rather than silently mapped to another
+  workspace.
+  """
+  @spec resolve_workspace_context(term(), keyword()) :: {:ok, map()} | {:error, term()}
+  def resolve_workspace_context(target, opts \\ [])
+
+  def resolve_workspace_context(%Workspace.Inventory.Entry{} = entry, opts) do
+    root = entry.root
+
+    if not is_binary(root) or root == "" do
+      {:error, {:missing_workspace_root, entry.name}}
+    else
+      resolver_opts =
+        opts
+        |> Keyword.take([
+          :env,
+          :gitspace_runner,
+          :gitspace_env_runner,
+          :resolve_env,
+          :auto_detect
+        ])
+        |> Keyword.put_new(:env, %{})
+        |> Keyword.put(:cwd, root)
+
+      case Workspace.Resolver.resolve(resolver_opts) do
+        {:ok, %{source: :manifest} = resolved} ->
+          {:ok, resolved}
+
+        {:ok, %{source: source} = resolved} when source in [:fallback, :env] ->
+          persisted_workspace_context(root) || fallback_entry_context(entry, resolved, root)
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  def resolve_workspace_context(_other, _opts), do: {:error, :invalid_workspace_target}
+
+  defp persisted_workspace_context(root) do
+    root = Path.expand(root)
+
+    case Store.query(workspace_root: root, limit: 1) do
+      [summary | _] ->
+        case Store.load(summary.id) do
+          {:ok, state} ->
+            workspace = Session.State.workspace(state) || Workspace.from_root(root)
+            sandboxes = Session.State.sandboxes(state)
+
+            if sandboxes == [] do
+              nil
+            else
+              {:ok, %{workspace: workspace, sandboxes: sandboxes, source: :persisted, env: %{}}}
+            end
+
+          _ ->
+            nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp fallback_entry_context(entry, resolved, root) do
+    sandboxes = List.wrap(Map.get(resolved, :sandboxes))
+    count = entry.member_count
+
+    if is_integer(count) and count > length(sandboxes) do
+      {:error,
+       {:workspace_context_unavailable,
+        %{name: entry.name || root, expected_sandboxes: count, found_sandboxes: length(sandboxes)}}}
+    else
+      workspace = Map.get(resolved, :workspace) || Workspace.from_root(root)
+
+      workspace =
+        Workspace.new(
+          name: entry.name || workspace.name,
+          project: entry.project || workspace.project,
+          topic: entry.topic || workspace.topic,
+          root: root,
+          labels:
+            if(entry.labels == [],
+              do: workspace.labels,
+              else: entry.labels
+            ),
+          gitspace?: workspace.gitspace?,
+          env_source: :env
+        )
+
+      {:ok,
+       %{
+         workspace: workspace,
+         sandboxes: sandboxes,
+         source: :fallback,
+         env: Map.get(resolved, :env, %{})
+       }}
+    end
+  end
+
   @doc "Lists indexed sessions, newest first; filters are those of `Store.query/1`."
   @spec list_sessions(keyword() | map()) :: [Index.Summary.t()]
   def list_sessions(filters \\ []), do: Store.query(filters)
