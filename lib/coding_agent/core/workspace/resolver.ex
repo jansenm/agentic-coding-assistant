@@ -284,7 +284,8 @@ defmodule CodingAgent.Core.Workspace.Resolver do
         root: root,
         marker_path: if(File.regular?(marker), do: marker, else: nil),
         labels: Enum.sort(labels),
-        gitspace?: true
+        gitspace?: true,
+        env_source: :env
       )
 
     %{workspace: workspace, sandboxes: [sandbox]}

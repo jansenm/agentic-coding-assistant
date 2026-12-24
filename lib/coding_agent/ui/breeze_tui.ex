@@ -553,7 +553,7 @@ defmodule CodingAgent.UI.BreezeTui do
       pause_dialog?(term) ->
         decision_input(term, event)
 
-      key in ["y", "Y"] and term.assigns.overlay_title_override == "stats" and
+      key in ["y", "Y"] and stats_overlay?(term.assigns) and
           is_binary(Map.get(term.assigns, :overlay_copy)) ->
         {:noreply, copy_stats(term)}
 
@@ -1395,6 +1395,11 @@ defmodule CodingAgent.UI.BreezeTui do
   defp run_command(term, %{action: action}, _args) do
     note = "· /#{action} is not migrated to the Breeze view yet"
     term |> append_entry(%{role: :info, text: note}) |> focus_composer()
+  end
+
+  defp stats_overlay?(assigns) do
+    title = Map.get(assigns, :overlay_title_override)
+    is_binary(title) and String.starts_with?(title, "stats")
   end
 
   defp copy_stats(term) do
@@ -4432,17 +4437,21 @@ defmodule CodingAgent.UI.BreezeTui do
       items
       |> Enum.reject(fn {key, _value} -> to_string(key) == "reason" end)
       |> Enum.map(fn {key, value} ->
-        value_text =
-          if is_binary(value) and String.contains?(value, "\n"),
-            do: inspect(value),
-            else: to_string(value)
-
-        "  #{key}: #{String.slice(value_text, 0, 160)}"
+        "  #{key}: #{String.slice(approval_value_text(value), 0, 160)}"
       end)
     else
       ["  #{inspect(args)}"]
     end
   end
+
+  defp approval_value_text(value) when is_binary(value) do
+    if String.contains?(value, "\n"), do: inspect(value), else: value
+  end
+
+  defp approval_value_text(value) when is_number(value) or is_atom(value),
+    do: to_string(value)
+
+  defp approval_value_text(value), do: inspect(value)
 
   defp approval_target_lines(args, sandboxes) when is_list(sandboxes) do
     repo =

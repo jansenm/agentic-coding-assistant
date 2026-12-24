@@ -305,9 +305,33 @@ defmodule CodingAgent.UI.Tabs do
       |> Enum.sort_by(fn {_id, c} -> c.agent end)
       |> Enum.split_with(fn {_id, c} -> not c.finished? end)
 
-    shown = Enum.take(running, @tab_bar_cap)
-    hidden_running = length(running) - length(shown)
     active = active_id(tabs)
+    base = Enum.take(running, @tab_bar_cap)
+
+    # Keep the active tab visible even when it is finished or beyond the
+    # running-child cap, so the strip can never show no active marker while
+    # the transcript pane already switched to that child.
+    shown =
+      cond do
+        is_nil(active) ->
+          base
+
+        Enum.any?(base, fn {id, _child} -> id == active end) ->
+          base
+
+        true ->
+          case Map.fetch(subs, active) do
+            {:ok, child} -> base ++ [{active, child}]
+            :error -> base
+          end
+      end
+
+    running_ids = MapSet.new(running, fn {id, _child} -> id end)
+    finished_ids = MapSet.new(finished, fn {id, _child} -> id end)
+    shown_running = Enum.count(shown, fn {id, _child} -> MapSet.member?(running_ids, id) end)
+    shown_finished = Enum.count(shown, fn {id, _child} -> MapSet.member?(finished_ids, id) end)
+    hidden_running = length(running) - shown_running
+    hidden_finished = length(finished) - shown_finished
 
     labels =
       [{"primary", active == nil}] ++
@@ -319,7 +343,7 @@ defmodule CodingAgent.UI.Tabs do
       end)
 
     counts =
-      [{hidden_running, "running"}, {length(finished), "finished"}]
+      [{hidden_running, "running"}, {hidden_finished, "finished"}]
       |> Enum.reject(fn {n, _} -> n == 0 end)
       |> Enum.map(fn {n, word} -> "+#{n} #{word}" end)
 

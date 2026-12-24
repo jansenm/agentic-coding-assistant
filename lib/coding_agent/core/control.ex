@@ -387,8 +387,8 @@ defmodule CodingAgent.Core.Control do
   defp resolve_context(nil, _opts), do: {:error, :invalid_workspace}
 
   defp workspace_runtime_env(workspace, sandboxes, opts) do
-    case Keyword.get(opts, :runtime_env) do
-      env when is_map(env) and map_size(env) > 0 ->
+    case Keyword.fetch(opts, :runtime_env) do
+      {:ok, env} when is_map(env) ->
         {:ok, env}
 
       _ ->

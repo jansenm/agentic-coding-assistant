@@ -2361,6 +2361,13 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     on_exit(fn -> File.rm(path) end)
     assert Path.basename(path) == "stats-#{sid}.txt"
     assert File.read!(path) == snapshot
+
+    # A second copy still works while the copied title is shown.
+    assert {:noreply, "overlay", _} = Breeze.Test.input(session, "y")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_title_override =~ "copied"
+    assert meta.note =~ "stats copied ("
+    assert File.read!(path) == snapshot
   end
 
   test "approval overlay shows indexed multi-line args, escalation reason and all calls" do
@@ -2409,6 +2416,34 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert scrolled =~ "7/7"
     assert scrolled =~ "call-7"
+  end
+
+  test "approval overlay formats nested map and list arguments safely" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    pending = [
+      %{
+        id: "call-1",
+        name: "question",
+        arguments: %{
+          "questions" => [
+            %{"question" => "Which?", "options" => [%{"label" => "A"}, %{"label" => "B"}]}
+          ],
+          "ids" => [1, 2, 3]
+        }
+      }
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:status_changed, :interrupted, pending}})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Approval required"
+    assert text =~ "questions:"
+    assert text =~ "ids:"
+    assert text =~ "[1, 2, 3]"
+    assert text =~ "%{\""
   end
 
   test "resumed session recalls context prompts and renders persisted agent attribution" do

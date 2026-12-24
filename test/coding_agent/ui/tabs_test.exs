@@ -180,6 +180,29 @@ defmodule CodingAgent.UI.TabsTest do
     assert line =~ "+1 running"
   end
 
+  test "the tab strip always marks the active finished or hidden child" do
+    finished =
+      Tabs.new()
+      |> Tabs.start("c1", "agent1", "m")
+      |> Tabs.finish("c1", :ok)
+      |> Tabs.open("c1")
+
+    line = Tabs.tab_line(finished)
+    assert line =~ "[agent1]"
+    refute line =~ "[primary]"
+    refute line =~ "finished"
+
+    many =
+      Enum.reduce(1..7, Tabs.new(), fn i, acc ->
+        Tabs.start(acc, "c#{i}", "agent#{i}", "m")
+      end)
+      |> Tabs.open("c7")
+
+    line = Tabs.tab_line(many)
+    assert line =~ "[agent7]"
+    assert line =~ "+1 running"
+  end
+
   test "the popup lists the primary first, running children before finished ones" do
     tabs =
       Tabs.new()

@@ -64,7 +64,8 @@ defmodule CodingAgent.Core.Workspace.Environment do
   """
   @spec resolve(map(), keyword()) :: {:ok, sandbox_env()} | {:error, error()}
   def resolve(%{workspace: workspace, sandboxes: sandboxes} = resolved, opts \\ []) do
-    if Map.get(resolved, :source) == :fallback do
+    if Map.get(resolved, :source) in [:fallback, :env] or
+         Map.get(workspace, :env_source) == :env do
       {:ok, %{}}
     else
       do_resolve(workspace, sandboxes, opts)
@@ -78,10 +79,15 @@ defmodule CodingAgent.Core.Workspace.Environment do
   @spec resolve_for_workspace(Workspace.t(), [Sandbox.t()], keyword()) ::
           {:ok, sandbox_env()} | {:error, error()}
   def resolve_for_workspace(%Workspace{} = workspace, sandboxes, opts \\ []) do
-    if Map.get(workspace, :gitspace?, false) or is_binary(Map.get(workspace, :manifest_hash)) do
-      do_resolve(workspace, sandboxes, opts)
-    else
-      {:ok, %{}}
+    cond do
+      Map.get(workspace, :env_source) == :env ->
+        {:ok, %{}}
+
+      Map.get(workspace, :gitspace?, false) or is_binary(Map.get(workspace, :manifest_hash)) ->
+        do_resolve(workspace, sandboxes, opts)
+
+      true ->
+        {:ok, %{}}
     end
   end
 

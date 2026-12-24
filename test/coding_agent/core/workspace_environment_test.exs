@@ -175,6 +175,85 @@ defmodule CodingAgent.Core.WorkspaceEnvironmentTest do
     assert Environment.runtime_env(id) == %{}
   end
 
+  test "env fallback workspaces skip env resolution on resolve/attach/resume", %{
+    root: root,
+    sandboxes: sandboxes
+  } do
+    workspace =
+      Workspace.new(
+        name: "envfb@topic",
+        project: "envfb",
+        topic: "topic",
+        root: root,
+        gitspace?: true,
+        env_source: :env
+      )
+
+    [sandbox | _] = sandboxes
+    flunk_runner = fn _target, _env, _cwd -> flunk("env fallback must not call gitspace env") end
+
+    assert {:ok, %{}} =
+             Environment.resolve_for_workspace(workspace, [sandbox],
+               gitspace_env_runner: flunk_runner
+             )
+
+    resolved = %{workspace: workspace, sandboxes: [sandbox], source: :env, env: %{}}
+
+    assert {:ok, %{}} =
+             Environment.resolve(resolved, gitspace_env_runner: flunk_runner)
+
+    assert {:ok, state} =
+             Control.create_session(workspace,
+               sandboxes: [sandbox],
+               model: "openai:gpt-4o",
+               agent: "build",
+               test_mode: true,
+               gitspace_env_runner: flunk_runner
+             )
+
+    id = state.id
+
+    on_exit(fn ->
+      Control.stop_session(id)
+      Store.delete(id)
+    end)
+
+    assert Environment.runtime_env(id) == %{}
+    assert :ok = Control.stop_session(id)
+
+    assert {:ok, stored} = Store.load(id)
+
+    assert {:ok, %{}} =
+             CodingAgent.Core.Session.env_for_resume(stored,
+               gitspace_env_runner: flunk_runner
+             )
+
+    assert {:ok, attached} =
+             Control.attach(id, gitspace_env_runner: flunk_runner, test_mode: true)
+
+    assert attached.id == id
+    assert Environment.runtime_env(id) == %{}
+
+    manifest_workspace = %{workspace | env_source: nil}
+
+    assert {:ok, empty_state} =
+             Control.create_session(manifest_workspace,
+               sandboxes: [sandbox],
+               runtime_env: %{},
+               model: "openai:gpt-4o",
+               agent: "build",
+               test_mode: true,
+               gitspace_env_runner: flunk_runner
+             )
+
+    on_exit(fn ->
+      Control.stop_session(empty_state.id)
+      Store.delete(empty_state.id)
+    end)
+
+    assert Environment.runtime_env(empty_state.id) == %{}
+  end
+
   test "tools see per-sandbox env, and secrets are never persisted", %{
     workspace: workspace,
     sandboxes: sandboxes
