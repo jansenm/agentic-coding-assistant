@@ -605,23 +605,18 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert meta.menu_popup != nil
     assert Breeze.Test.focused(session) == "overlay"
 
+    overlay = Breeze.Test.element!(session, "overlay")
+    assert overlay.top == 0
+    assert overlay.height == 22
+
     text = Breeze.Test.render_text!(session)
     assert text =~ "commands"
     assert text =~ "show all commands"
     assert text =~ "switch session"
-    refute text =~ "toggle sidebar"
+    assert text =~ "toggle sidebar"
+    assert text =~ "quit"
 
-    for _ <- 1..6 do
-      assert {:noreply, _, _} = Breeze.Test.input(session, "ArrowDown")
-    end
-
-    assert Breeze.Test.metadata(session).assigns.menu_popup.index == 6
-    assert Breeze.Test.render_text!(session) =~ "toggle sidebar"
-
-    for _ <- 1..5 do
-      assert {:noreply, _, _} = Breeze.Test.input(session, "ArrowUp")
-    end
-
+    assert {:noreply, _, _} = Breeze.Test.input(session, "ArrowDown")
     assert Breeze.Test.metadata(session).assigns.menu_popup.index == 1
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     meta = Breeze.Test.metadata(session).assigns

@@ -247,7 +247,11 @@ defmodule CodingAgent.UI.BreezeTui do
         debug_text: debug_text(assigns),
         overlay_title: overlay_title(assigns),
         overlay_lines: Map.get(assigns, :overlay_lines) || overlay_lines(assigns),
-        overlay_hint: overlay_hint(assigns)
+        overlay_hint: overlay_hint(assigns),
+        overlay_in_transcript?: assigns.mode == :panel and assigns.overlay == :menu,
+        deck_overlay?:
+          assigns.overlay != nil and
+            not (assigns.mode == :panel and assigns.overlay == :menu)
       })
 
     ~H"""
@@ -266,7 +270,18 @@ defmodule CodingAgent.UI.BreezeTui do
             <box class="inline bold">{@header_text}</box>
           </box>
           <box :if={@mode == :panel} class="width-full bg" style={%{height: @transcript_height}}>
+            <box
+              :if={@overlay_in_transcript?}
+              id="overlay"
+              focusable
+              class="width-full height-full bg-panel border-rounded border-warning padding-left-1 padding-right-1 padding-top-1 padding-bottom-1"
+            >
+              <box class="bold text-warning">{@overlay_title}</box>
+              <box :for={line <- @overlay_lines} class="text-muted">{line}</box>
+              <box :if={@overlay_hint != ""} class="text-muted">{@overlay_hint}</box>
+            </box>
             <.scroll
+              :if={not @overlay_in_transcript?}
               id="transcript"
               scroll-autoscroll="bottom"
               class="width-full height-full padding-left-1 padding-right-1"
@@ -279,7 +294,7 @@ defmodule CodingAgent.UI.BreezeTui do
           </box>
           <box class={@deck_class}>
             <box
-              :if={@overlay != nil}
+              :if={@deck_overlay?}
               id="overlay"
               focusable
               class={overlay_class(@overlay)}
@@ -3187,10 +3202,10 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp overlay_lines(%{overlay: :menu, menu_popup: popup}) do
+  defp overlay_lines(%{overlay: :menu, menu_popup: popup} = assigns) do
     items = Map.get(popup, :items, [])
     index = Map.get(popup, :index, 0)
-    visible = 5
+    visible = menu_visible_lines(assigns)
 
     if items == [] do
       ["(no commands)"]
@@ -3266,6 +3281,22 @@ defmodule CodingAgent.UI.BreezeTui do
   defp menu_window_start(index, count, visible) do
     centered = index - div(visible, 2)
     centered |> max(0) |> min(max(count - visible, 0))
+  end
+
+  defp menu_visible_lines(assigns) do
+    case Map.get(assigns, :mode) do
+      :panel ->
+        screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
+        screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
+        deck_height = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
+        sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
+        header_height = if sidebar_visible?, do: 0, else: 1
+        transcript_height = max(screen_height - header_height - deck_height, 1)
+        max(transcript_height - 5, 1)
+
+      _ ->
+        5
+    end
   end
 
   defp palette_prompt(%{op: {:filter, buf}}), do: "filter: #{buf}"
