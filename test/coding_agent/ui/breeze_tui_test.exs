@@ -2692,8 +2692,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     Breeze.Test.render_text!(session)
     text = Breeze.Test.render_text!(session)
     assert text =~ "sandboxes"
-    assert text =~ "alpha @main (rw)"
-    assert text =~ "beta @dev (ro)"
+    assert text =~ "alpha (rw)"
+    assert text =~ "beta (ro)"
+    refute text =~ "alpha @main"
     assert text =~ "build · model openai:gpt-4o · alpha, beta"
 
     assert {:noreply, "composer", true} = type(session, "/workspace")

@@ -161,8 +161,10 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
 
     text = panel |> Sidebar.lines() |> Enum.join("\n")
     assert text =~ ~r/sandboxes\s+2 repos/
-    assert text =~ "alpha @main (rw)"
-    assert text =~ "beta @dev (ro)"
+    assert text =~ "  alpha (rw)"
+    assert text =~ "  beta (ro)"
+    refute text =~ "@main"
+    refute text =~ "@dev"
   end
 
   test "marks an assumed window and omits empty optional rows" do
