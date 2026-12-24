@@ -28,7 +28,7 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.Tools.ListFiles
   alias CodingAgent.Core.Workspace
   alias CodingAgent.UI.Breeze.Transcript
-  alias CodingAgent.UI.{Commands, Display, Keymap, Stats}
+  alias CodingAgent.UI.{Commands, Display, Keymap, Stats, Tabs}
 
   @impl true
   def mount(opts, term) do
@@ -67,6 +67,7 @@ defmodule CodingAgent.UI.BreezeTui do
       question_state: nil,
       palette: nil,
       file_popup: nil,
+      tabs: Tabs.new(),
       overlay_lines: nil,
       overlay_title_override: nil,
       note: nil,
@@ -112,7 +113,10 @@ defmodule CodingAgent.UI.BreezeTui do
           ),
         entry_views:
           if(assigns.mode == :panel,
-            do: Enum.map(assigns.entries, &Transcript.panel_view/1),
+            do:
+              assigns
+              |> panel_entries()
+              |> Enum.map(&Transcript.panel_view/1),
             else: []
           ),
         status_text: status_text(assigns),
@@ -262,6 +266,19 @@ defmodule CodingAgent.UI.BreezeTui do
     handle_info({:agent, event}, term)
   end
 
+  def handle_info(
+        {:agent, child_id, event},
+        %{assigns: %{tabs: %Tabs{subagents: subs}}} = term
+      )
+      when is_map_key(subs, child_id) do
+    tabs = term.assigns.tabs
+    before = child_display_count(tabs, child_id)
+    tabs = Tabs.fold(tabs, child_id, event)
+    term = assign(term, tabs: tabs)
+    term = append_child_growth_if_active(term, child_id, before)
+    {:noreply, term}
+  end
+
   def handle_info({:agent, _other_id, _event}, term), do: {:noreply, term}
 
   def handle_info({:agent, {:llm_deltas, delta}}, term) do
@@ -403,14 +420,22 @@ defmodule CodingAgent.UI.BreezeTui do
      |> append_entry(%{role: :info, text: note})}
   end
 
-  def handle_info({:agent, {:subagent_started, _child_id, agent, model}}, term) do
+  def handle_info({:agent, {:subagent_started, child_id, agent, model}}, term) do
+    tabs = Tabs.start(term.assigns.tabs, child_id, agent, model)
+
     {:noreply,
      term
      |> touch()
+     |> assign(tabs: tabs)
      |> append_entry(%{role: :info, text: "· subagent started: #{agent} / #{model}"})}
   end
 
-  def handle_info({:agent, {:subagent_finished, _child_id, outcome}}, term) do
+  def handle_info({:agent, {:subagent_finished, child_id, outcome}}, term) do
+    before = child_display_count(term.assigns.tabs, child_id)
+    tabs = Tabs.finish(term.assigns.tabs, child_id, outcome)
+    term = assign(term, tabs: tabs)
+    term = append_child_growth_if_active(term, child_id, before)
+
     {:noreply,
      term
      |> touch()
@@ -583,6 +608,23 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
+  defp run_command(term, %{action: :subagents}, _args) do
+    tabs = term.assigns.tabs
+
+    if Tabs.empty?(tabs) do
+      term
+      |> append_entry(%{role: :info, text: "· no subagents in this session"})
+      |> focus_composer()
+    else
+      items =
+        tabs
+        |> Tabs.popup_items()
+        |> Enum.map(fn item -> %{value: item.id, label: item.label} end)
+
+      open_palette(term, :subagents, "Subagents", items)
+    end
+  end
+
   defp run_command(term, %{action: :refresh_catalog}, _args) do
     _ = Catalog.refresh()
 
@@ -694,7 +736,95 @@ defmodule CodingAgent.UI.BreezeTui do
   defp palette_selected(term, :agents, name), do: set_agent(term, name)
   defp palette_selected(term, :models, model), do: set_model(term, model)
   defp palette_selected(term, :sessions, id), do: switch_session(term, id)
+  defp palette_selected(term, :subagents, {:tab, id}), do: open_subagent_tab(term, id)
   defp palette_selected(term, _kind, _value), do: focus_composer(term)
+
+  defp open_subagent_tab(term, nil) do
+    tabs = Tabs.open(term.assigns.tabs, nil)
+
+    term
+    |> assign(tabs: tabs)
+    |> append_entry(%{role: :info, text: "· view: primary"})
+    |> focus_composer()
+  end
+
+  defp open_subagent_tab(term, id) do
+    tabs = Tabs.open(term.assigns.tabs, id)
+
+    term =
+      term
+      |> assign(tabs: tabs)
+      |> append_entry(%{role: :info, text: "· view: #{subagent_label(tabs, id)}"})
+      |> focus_composer()
+
+    append_active_child_transcript(term)
+  end
+
+  defp append_child_growth_if_active(term, child_id, before) do
+    if term.assigns.tabs.active == child_id do
+      append_active_child_transcript(term, before)
+    else
+      term
+    end
+  end
+
+  defp append_active_child_transcript(term, from \\ 0) do
+    case term.assigns.mode do
+      :inline ->
+        if is_pid(Map.get(term, :server)) do
+          entries = active_child_entries(term.assigns.tabs)
+
+          entries
+          |> Enum.drop(from)
+          |> Enum.reduce(term, fn entry, acc ->
+            Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
+          end)
+        else
+          term
+        end
+
+      :panel ->
+        term
+    end
+  end
+
+  defp child_display_count(tabs, child_id) do
+    length(active_child_entries(tabs, child_id))
+  end
+
+  defp active_child_entries(tabs, id \\ nil) do
+    tabs = if id, do: Tabs.open(tabs, id), else: tabs
+
+    case Tabs.active_child(tabs) do
+      {_id, child} -> Enum.map(child.transcript, &child_entry/1)
+      nil -> []
+    end
+  end
+
+  defp child_entry({:user, text}), do: %{role: :user, text: text}
+  defp child_entry({:assistant, text}), do: %{role: :assistant, text: text}
+  defp child_entry({:reasoning, text}), do: %{role: :reasoning, text: text}
+  defp child_entry({:info, text}), do: %{role: :info, text: text}
+  defp child_entry({:summary, text}), do: %{role: :summary, text: text}
+
+  defp child_entry({:tool, _id, name, content}),
+    do: %{role: :tool, label: "tool · #{name}", text: content}
+
+  defp child_entry(other), do: %{role: :info, text: inspect(other)}
+
+  defp subagent_label(tabs, id) do
+    case Map.get(tabs.subagents, id) do
+      nil -> id
+      child -> "#{child.agent} · #{child.model}#{if child.finished?, do: " (finished)", else: ""}"
+    end
+  end
+
+  defp active_view_label(assigns) do
+    case Tabs.active_child(assigns.tabs) do
+      nil -> "primary"
+      {_id, child} -> child.agent || "subagent"
+    end
+  end
 
   defp set_agent(term, name) do
     case Session.set_agent(term.assigns.session_id, name) do
@@ -843,12 +973,18 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp switch_to_session(term, state, note) do
     old_id = term.assigns.session_id
-    if old_id != state.id, do: Session.unsubscribe(old_id)
+
+    if old_id != state.id do
+      Session.unsubscribe(old_id)
+      unsubscribe_child_tabs(term.assigns.tabs)
+    end
+
     Session.subscribe(state.id)
 
     term =
       assign(term, %{
         session_id: state.id,
+        tabs: Tabs.new(),
         title: Map.get(state, :title) || workspace_name(state),
         workspace: workspace_name(state),
         workspace_root: workspace_root(state),
@@ -877,6 +1013,10 @@ defmodule CodingAgent.UI.BreezeTui do
     term
     |> append_entry(%{role: :info, text: note})
     |> focus_composer()
+  end
+
+  defp unsubscribe_child_tabs(%Tabs{subagents: subs}) do
+    Enum.each(Map.keys(subs), &Session.unsubscribe/1)
   end
 
   defp seed_history_after_switch(%{assigns: %{mode: :panel}} = term, session_id) do
@@ -1264,7 +1404,8 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp initial_focus(assigns) do
     if assigns.pending != [] or assigns.budget_prompt != nil or assigns.doom_prompt != nil or
-         assigns.question_prompt != nil or assigns.palette != nil or assigns.file_popup != nil do
+         assigns.question_prompt != nil or assigns.palette != nil or assigns.file_popup != nil or
+         Map.get(assigns, :overlay_lines) != nil do
       "overlay"
     else
       "composer"
@@ -1284,8 +1425,17 @@ defmodule CodingAgent.UI.BreezeTui do
 
     activity = if assigns.active_tool, do: " · running #{assigns.active_tool}", else: ""
     todo = if assigns.todos not in [nil, []], do: " · #{length(assigns.todos)} todos", else: ""
+    view = if Tabs.empty?(assigns.tabs), do: "", else: " · view #{active_view_label(assigns)}"
 
-    "#{status} · #{assigns.active_agent || assigns.agent} · #{assigns.model}#{activity}#{todo}"
+    "#{status} · #{assigns.active_agent || assigns.agent} · #{assigns.model}#{activity}#{todo}#{view}"
+  end
+
+  defp panel_entries(assigns) do
+    if Tabs.active_id(assigns.tabs) != nil do
+      active_child_entries(assigns.tabs)
+    else
+      assigns.entries
+    end
   end
 
   defp stream_preview(assigns) do

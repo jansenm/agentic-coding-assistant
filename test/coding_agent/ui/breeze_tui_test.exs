@@ -7,7 +7,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
   alias CodingAgent.Core.{Session, Workspace}
   alias CodingAgent.Core.Workspace.Sandbox
-  alias CodingAgent.UI.BreezeTui
+  alias CodingAgent.UI.{BreezeTui, Tabs}
 
   defp start_breeze(opts \\ []) do
     root = CodingAgent.TestScope.root!("breeze-tui")
@@ -275,6 +275,51 @@ defmodule CodingAgent.UI.BreezeTuiTest do
       assert meta.file_popup == nil
       assert meta.composer == ""
     end
+  end
+
+  test "/subagents lists child tabs and switches the transcript view" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:subagent_started, "child-1", "explore", "openai:gpt-4o"}}
+             )
+
+    assert Map.has_key?(Breeze.Test.metadata(session).assigns.tabs.subagents, "child-1")
+
+    assert {:noreply, "composer", true} = type(session, "/subagents")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Subagents"
+    assert text =~ "explore"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "ArrowDown")
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert Tabs.active_id(meta.tabs) == "child-1"
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, "child-1", {:llm_message, "child answer"}})
+
+    _ = Breeze.Test.render_text!(session)
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "child answer"
+    assert text =~ "view explore"
+
+    assert {:noreply, "composer", true} = type(session, "/subagents")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert Tabs.active_id(meta.tabs) == nil
+    refute Breeze.Test.render_text!(session) =~ "child answer"
   end
 
   test "approval overlay renders and y/n decisions close it" do
