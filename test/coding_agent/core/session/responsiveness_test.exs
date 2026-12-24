@@ -144,6 +144,13 @@ defmodule CodingAgent.Core.Session.ResponsivenessTest do
       task = Task.async(fn -> Session.undo(id) end)
       assert eventually(fn -> File.exists?(marker) end)
       assert_state_answers_while_busy(id)
+
+      # Gate decisions cannot start a turn worker alongside a boundary task.
+      assert {:error, :busy} = Session.decide(id, [])
+      assert {:error, :busy} = Session.budget_decision(id, :stop)
+      assert {:error, :busy} = Session.doom_decision(id, :continue)
+      assert {:error, :busy} = Session.answer_question(id, [])
+
       assert {:ok, 0} = Task.await(task, 10_000)
     end)
 

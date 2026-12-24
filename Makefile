@@ -71,10 +71,11 @@ doc:
 ## INSTALLATION
 ## ------------
 
-## ensure-release      » build the release when it is missing
+## ensure-release      » build the release when it is missing or stale
 ensure-release:
-	@if [ ! -x "$(RELEASE_DIR)/bin/coding_agent" ]; then \
-		printf 'release not built; running make build\n'; \
+	@if [ ! -x "$(RELEASE_DIR)/bin/coding_agent" ] || \
+	    [ -n "$$(find lib config priv rel mix.exs mix.lock -type f -newer "$(RELEASE_DIR)/bin/coding_agent" -print -quit 2>/dev/null)" ]; then \
+		printf 'release missing or stale; running make build\n'; \
 		$(MAKE) build; \
 	fi
 
@@ -98,7 +99,10 @@ install: ensure-release
 		printf 'could not install release at %s\n' "$(CURRENT)" >&2; \
 		exit 1; \
 	fi; \
-	$(INSTALL_DATA) "$(UNIT_TEMPLATE)" "$(UNIT_PATH)"; \
+	sed -e 's|@CURRENT@|$(CURRENT)|g' -e 's|@BINDIR@|$(BINDIR)|g' \
+		"$(UNIT_TEMPLATE)" > "$(UNIT_PATH).tmp"; \
+	chmod 0644 "$(UNIT_PATH).tmp"; \
+	mv "$(UNIT_PATH).tmp" "$(UNIT_PATH)"; \
 	printf '%s\n' '#!/bin/sh' 'exec "$(CURRENT)/bin/coding_agent" start "$$@"' > "$(WRAPPER)"; \
 	chmod 0755 "$(WRAPPER)"; \
 	if [ "$$service_available" = 1 ]; then \
@@ -118,10 +122,10 @@ uninstall:
 	if command -v "$(SYSTEMCTL)" >/dev/null 2>&1 && \
 	   "$(SYSTEMCTL)" --user show-environment >/dev/null 2>&1; then \
 		"$(SYSTEMCTL)" --user disable --now "$(UNIT_NAME)" >/dev/null 2>&1 || true; \
-		rm -f "$(UNIT_PATH)"; \
+		rm -f "$(UNIT_PATH)" "$(UNIT_PATH).tmp"; \
 		"$(SYSTEMCTL)" --user daemon-reload >/dev/null 2>&1 || true; \
 	else \
-		rm -f "$(UNIT_PATH)"; \
+		rm -f "$(UNIT_PATH)" "$(UNIT_PATH).tmp"; \
 	fi; \
 	rm -rf "$(OPTDIR)"; \
 	rm -f "$(WRAPPER)"

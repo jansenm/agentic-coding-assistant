@@ -12,7 +12,7 @@ defmodule CodingAgent.Core.Session.LifecycleTest do
 
   alias CodingAgent.Core.{Interrupt, Permissions}
   alias CodingAgent.Core.Session
-  alias CodingAgent.Core.Session.Store
+  alias CodingAgent.Core.Session.{Store, Subagent}
 
   setup do
     root = CodingAgent.TestScope.root!("session-lifecycle")
@@ -170,6 +170,41 @@ defmodule CodingAgent.Core.Session.LifecycleTest do
     assert eventually(fn -> not Process.alive?(child_worker) end)
     assert {:error, :enoent} = Store.load(child_id)
     Interrupt.clear(id)
+  end
+
+  @tag capture_log: true
+  test "killing a delegating task retires its live child session", %{root: root} do
+    id = "sub-delegate-kill-#{System.unique_integer([:positive])}"
+    parent = self()
+
+    child_runner = fn state ->
+      send(parent, {:child_started, self()})
+
+      receive do
+        :release -> {state, {:ok, state}}
+      after
+        10_000 -> {state, {:error, :never_released}}
+      end
+    end
+
+    start_subagent_parent(id, root, child_runner)
+    {:ok, parent_state} = Session.state(id)
+
+    {task, ref} =
+      spawn_monitor(fn ->
+        Subagent.run(parent_state, task_call())
+      end)
+
+    assert_receive {:agent, ^id, {:subagent_started, child_id, "explorer", _model}}, 2_000
+    assert_receive {:child_started, child_worker}, 2_000
+    assert {:ok, _} = Session.state(child_id)
+
+    Process.exit(task, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^task, :killed}, 1_000
+
+    assert eventually(fn -> Registry.lookup(CodingAgent.Registry, {:session, child_id}) == [] end)
+    assert eventually(fn -> not Process.alive?(child_worker) end)
+    assert eventually(fn -> Store.load(child_id) == {:error, :enoent} end)
   end
 
   @tag capture_log: true

@@ -64,7 +64,7 @@ mix tui "explain this repo"   # start with a first prompt
 ## Release and local user service
 
 ```sh
-make build      # OTP release from scratch (MIX_ENV=prod, include_erts)
+make build      # OTP release (MIX_ENV=prod, include_erts; run make clean separately)
 make install    # release + systemd user unit + ~/.local/bin/coding_agent in $HOME
 make uninstall  # stop/disable and remove everything make install created
 make clean      # remove build results; the installed release stays untouched

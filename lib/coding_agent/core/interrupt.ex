@@ -82,6 +82,20 @@ defmodule CodingAgent.Core.Interrupt do
     :ok
   end
 
+  @doc false
+  @spec own(id(), pid()) :: :ok
+  def own(id, pid) when is_pid(pid) do
+    _ = safe_call({:own, id, pid})
+    :ok
+  end
+
+  @doc false
+  @spec clear_for(id(), pid()) :: :ok
+  def clear_for(id, pid) when is_pid(pid) do
+    _ = safe_call({:clear_for, id, pid})
+    :ok
+  end
+
   @doc """
   Registers the cancel closure for the currently active stream. Called
   by the session right after the stream is created and unregistered when
@@ -160,6 +174,16 @@ defmodule CodingAgent.Core.Interrupt do
 
   def handle_call({:clear, id}, _from, state) do
     Table.clear(id)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:own, id, pid}, _from, state) do
+    Table.own(id, pid)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:clear_for, id, pid}, _from, state) do
+    Table.clear_for(id, pid)
     {:reply, :ok, state}
   end
 

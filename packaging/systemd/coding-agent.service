@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 # systemd user unit for the headless Coding Agent service (phase 02 step 3).
-# Install under ~/.config/systemd/user/coding-agent.service and adjust the
-# release path if it is not ~/.local/opt/coding-agent/current. Secrets belong
+# Installed under ~/.config/systemd/user/coding-agent.service by `make install`,
+# which substitutes @CURRENT@ and @BINDIR@ for the configured install paths
+# (default ~/.local/opt/coding-agent/current and ~/.local/bin). Secrets belong
 # in ~/.config/coding-agent/service.env (mode 0600) via EnvironmentFile=, never
 # in this unit or in the repository. The cookie is the normal per-user
 # ~/.erlang.cookie in HOME; the runtime file carries only the node name.
@@ -16,7 +17,7 @@ After=network.target
 [Service]
 Type=simple
 Environment=HOME=%h
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=@BINDIR@:/usr/local/bin:/usr/bin:/bin
 # Dynamic distribution via Control.Transport: no release-distribution boot.
 Environment=RELEASE_DISTRIBUTION=none
 # Keep EPMD and the Erlang distribution on loopback only.
@@ -25,7 +26,7 @@ Environment="ELIXIR_ERL_OPTIONS=-kernel inet_dist_use_interface {127,0,0,1}"
 # Override with the real agent socket in service.env if it differs.
 Environment=SSH_AUTH_SOCK=%t/ssh-agent.socket
 EnvironmentFile=-%h/.config/coding-agent/service.env
-ExecStart=%h/.local/opt/coding-agent/current/bin/coding_agent start service
+ExecStart=@CURRENT@/bin/coding_agent start service
 Restart=on-failure
 RestartSec=2
 KillMode=mixed

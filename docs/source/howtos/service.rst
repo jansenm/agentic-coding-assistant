@@ -27,7 +27,8 @@ as Gitspace tasks in ``.gitspace/tasks.toml``):
 ``make install``:
 
 * installs the release under ``~/.local/opt/coding-agent/current``;
-* installs ``packaging/systemd/coding-agent.service`` to
+* renders ``packaging/systemd/coding-agent.service`` with the configured
+  release and bin paths and installs it to
   ``~/.config/systemd/user/coding-agent.service``;
 * installs a thin client/TUI wrapper at ``~/.local/bin/coding_agent`` (executes
   the release's ``start`` command with the given arguments);

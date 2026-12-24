@@ -5,7 +5,7 @@
 defmodule CodingAgent.ControlTest do
   use ExUnit.Case, async: false
 
-  alias CodingAgent.Core.{Control, Events, Session, Workspace}
+  alias CodingAgent.Core.{Control, Events, Handoff, Session, Workspace}
   alias CodingAgent.Core.Session.{Index, Store}
   alias CodingAgent.Core.Workspace.Sandbox
   alias CodingAgent.Control.Server
@@ -86,6 +86,24 @@ defmodule CodingAgent.ControlTest do
 
   test "control exposes the host workspace purge lifecycle hook" do
     root = CodingAgent.TestScope.root!("control-purge")
+    workspace = Workspace.new(name: "purge@topic", project: "purge", topic: "topic", root: root)
+    sandbox = Sandbox.from_root(root, id: "local", repo: "purge", member: "purge", name: "purge")
+
+    assert {:ok, state} =
+             Control.create_session(workspace,
+               sandboxes: [sandbox],
+               model: "openai:gpt-4o",
+               agent: "build",
+               test_mode: true
+             )
+
+    id = state.id
+    assert {:ok, _draft} = Handoff.draft(id, content: "# Draft\n\n## Goal / Task\nPurge me.\n")
+
+    assert {:ok, %{sessions: 1, handoffs: 1}} = Control.purge_workspace(root)
+    assert {:error, :not_found} = Session.state(id)
+    assert {:error, :enoent} = Store.load(id)
+    assert Handoff.list(source_session_id: id) == []
 
     assert {:ok, %{sessions: 0, handoffs: 0}} = Control.purge_workspace(root)
     assert {:error, :invalid_workspace} = Control.purge_workspace(nil)

@@ -48,20 +48,25 @@ defmodule CodingAgent.Core.Session.CheckpointUndoTest do
     end
   end
 
-  defp start(id, runner) do
+  defp start(id, runner, opts \\ []) do
     # test_mode false (like the async-turn tests): checkpoints are skipped
     # in test_mode so the suite never snapshots the harness repo, and this
     # file needs the real snapshot path. The turn_runner replaces the
     # provider loop, so no LLM is reached.
     {:ok, _} =
       CodingAgent.Core.Session.Supervisor.start_session(
-        id: id,
-        scope_root: @root,
-        # a cataloged model: an uncataloged one would emit the "unverified
-        # window" note and shadow the checkpoint note these tests assert on
-        model: "openai:gpt-4o",
-        test_mode: false,
-        turn_runner: runner
+        Keyword.merge(
+          [
+            id: id,
+            scope_root: @root,
+            # a cataloged model: an uncataloged one would emit the "unverified
+            # window" note and shadow the checkpoint note these tests assert on
+            model: "openai:gpt-4o",
+            test_mode: false,
+            turn_runner: runner
+          ],
+          opts
+        )
       )
   end
 
@@ -84,6 +89,31 @@ defmodule CodingAgent.Core.Session.CheckpointUndoTest do
     # file the turn created is gone
     assert read("a.txt") == "mine, edited\n"
     refute File.exists?(Path.join(@root, "new.txt"))
+  end
+
+  test "undo refuses while the session is parked at a gate" do
+    id = "undo-interrupted-#{System.unique_integer([:positive])}"
+    toml = Path.join(@root, "permissions.toml")
+    File.write!(toml, "[permissions.write_file]\n\"*\" = \"ask\"\n")
+
+    on_exit(fn -> File.rm(toml) end)
+
+    start(id, fn state -> {state, {:ok, state}} end,
+      policy: CodingAgent.Core.Permissions.load(nil, toml),
+      interactive: true,
+      test_mode: true
+    )
+
+    write = %{
+      id: "w1",
+      name: "write_file",
+      arguments: %{"path" => "x.txt", "content" => "x"}
+    }
+
+    :ok = Session.debug_gate(id, [write])
+    {:ok, state} = Session.state(id)
+    assert state.status == :interrupted
+    assert {:error, :busy} = Session.undo(id)
   end
 
   test "undo with no checkpoint reports nothing to undo" do

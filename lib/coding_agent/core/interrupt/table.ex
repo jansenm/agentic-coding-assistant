@@ -13,7 +13,10 @@ defmodule CodingAgent.Core.Interrupt.Table do
   writes through it, and readers (`requested?/1`) still do a direct ETS
   lookup on the hot streaming path.
 
-  Rows are `{session_id, %{requested?: boolean, at: ms | nil, cancel: fun | nil}}`.
+  Rows are `{session_id, %{requested?: boolean, at: ms | nil, cancel: fun | nil,
+  owner: pid | nil}}`. `owner` is the session process instance that currently
+  owns the id; the abnormal-exit guardian only clears its own row, so an old
+  guardian cannot wipe a freshly restarted session reusing the same id.
   """
 
   use GenServer
@@ -49,6 +52,16 @@ defmodule CodingAgent.Core.Interrupt.Table do
   @spec clear(String.t()) :: :ok
   def clear(id), do: call({:clear, id}, :ok)
 
+  @spec own(String.t(), pid()) :: :ok
+  def own(id, pid) when is_pid(pid) do
+    call({:own, id, pid}, :ok)
+  end
+
+  @spec clear_for(String.t(), pid()) :: :ok
+  def clear_for(id, pid) when is_pid(pid) do
+    call({:clear_for, id, pid}, :ok)
+  end
+
   @spec register(String.t(), (-> any())) :: :ok
   def register(id, fun) when is_function(fun, 0), do: call({:register, id, fun}, :ok)
 
@@ -73,7 +86,7 @@ defmodule CodingAgent.Core.Interrupt.Table do
   @impl true
   def handle_call({:request, id}, _from, state) do
     now = System.monotonic_time(:millisecond)
-    row = fetch(id) || %{requested?: false, at: nil, cancel: nil}
+    row = fetch(id) || %{requested?: false, at: nil, cancel: nil, owner: nil}
     cancel = Map.get(row, :cancel)
     row = %{row | requested?: true, at: now}
     :ets.insert(@name, {id, row})
@@ -85,8 +98,34 @@ defmodule CodingAgent.Core.Interrupt.Table do
     {:reply, :ok, state}
   end
 
+  def handle_call({:own, id, pid}, _from, state) do
+    row =
+      case fetch(id) do
+        %{owner: ^pid} = row ->
+          row
+
+        _ ->
+          # A fresh process instance under the same id starts with a clean
+          # stop flag/cancel handle; stale state from a killed predecessor
+          # must not leak into it.
+          %{requested?: false, at: nil, cancel: nil, owner: pid}
+      end
+
+    :ets.insert(@name, {id, row})
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:clear_for, id, pid}, _from, state) do
+    case fetch(id) do
+      %{owner: ^pid} -> :ets.delete(@name, id)
+      _ -> :ok
+    end
+
+    {:reply, :ok, state}
+  end
+
   def handle_call({:register, id, fun}, _from, state) do
-    row = fetch(id) || %{requested?: false, at: nil, cancel: nil}
+    row = fetch(id) || %{requested?: false, at: nil, cancel: nil, owner: nil}
     :ets.insert(@name, {id, %{row | cancel: fun}})
     {:reply, :ok, state}
   end

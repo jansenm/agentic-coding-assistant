@@ -30,6 +30,28 @@ defmodule CodingAgent.Core.InterruptTest do
       Interrupt.clear(id)
     end
 
+    test "ownership prevents an old guardian from clearing a reused session id" do
+      id = uniq()
+      old_session = self()
+      new_session = spawn(fn -> Process.sleep(1_000) end)
+      on_exit(fn -> if Process.alive?(new_session), do: Process.exit(new_session, :kill) end)
+
+      Interrupt.own(id, old_session)
+      Interrupt.request(id)
+      assert Interrupt.requested?(id)
+
+      # A fresh session instance under the same id starts clean and owns the row.
+      Interrupt.own(id, new_session)
+      refute Interrupt.requested?(id)
+      Interrupt.request(id)
+
+      assert :ok = Interrupt.clear_for(id, old_session)
+      assert Interrupt.requested?(id)
+
+      assert :ok = Interrupt.clear_for(id, new_session)
+      refute Interrupt.requested?(id)
+    end
+
     test "snapshot/1 reports the flag and whether a cancel is registered" do
       id = uniq()
       assert %{requested?: false, at: nil, cancelling?: false} = Interrupt.snapshot(id)

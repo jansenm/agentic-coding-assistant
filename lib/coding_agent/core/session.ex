@@ -939,6 +939,7 @@ defmodule CodingAgent.Core.Session do
       )
 
     state = note_dropped_todos(state, dropped_todos)
+    Interrupt.own(id, self())
     guard_session_interrupt(id)
 
     if state.depth == 0 do
@@ -1393,8 +1394,10 @@ defmodule CodingAgent.Core.Session do
   def handle_call({:undo, opts}, from, state) do
     # Checkpoint restore shells out to confined git: run it as a supervised
     # boundary task so the session stays responsive (OTP review 2).
-    {:ok, state} = start_boundary_call(state, :undo, from, opts)
-    {:noreply, state}
+    case start_boundary_call(state, :undo, from, opts) do
+      {:ok, state} -> {:noreply, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
   end
 
   # Manual `/compact` / ctrl-x c (ADR 037): summarize now regardless of
@@ -1548,6 +1551,14 @@ defmodule CodingAgent.Core.Session do
     {:noreply, %{state | queued_calls: state.queued_calls ++ [{:decide, from, decisions}]}}
   end
 
+  # A boundary task (undo/move/fork) owns the session's worktree and state
+  # until it completes; a decision arriving in that window must not start a
+  # turn worker alongside it.
+  def handle_call({:decide, _decisions}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref) do
+    {:reply, {:error, :busy}, state}
+  end
+
   # A budget pause is also :interrupted but holds no pending TOOL calls;
   # refuse a decide here so the two pauses cannot be confused.
   def handle_call({:decide, _decisions}, _from, %{budget_pause: %{}} = state) do
@@ -1581,6 +1592,11 @@ defmodule CodingAgent.Core.Session do
 
   # ADR 025 budget prompt: continue (fresh budget, run the held round) or
   # stop (wrap up). Valid only while parked at the budget.
+  def handle_call({:budget_decision, _decision}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref) do
+    {:reply, {:error, :busy}, state}
+  end
+
   def handle_call({:budget_decision, _decision}, _from, %{budget_pause: nil} = state) do
     {:reply, {:error, {:not_at_budget, state.status}}, state}
   end
@@ -1627,6 +1643,11 @@ defmodule CodingAgent.Core.Session do
 
   # ADR 026 doom-loop prompt: continue (run the repeated round) or reject
   # (steer the model off the repetition). Valid only while parked.
+  def handle_call({:doom_decision, _decision}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref) do
+    {:reply, {:error, :busy}, state}
+  end
+
   def handle_call({:doom_decision, _decision}, _from, %{doom_pause: nil} = state) do
     {:reply, {:error, {:not_at_doom, state.status}}, state}
   end
@@ -1670,6 +1691,11 @@ defmodule CodingAgent.Core.Session do
   # ADR 027 question answer: run the held round with the question results
   # pre-known. One result per question call, in the order the calls
   # appeared.
+  def handle_call({:answer_question, _answers}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref) do
+    {:reply, {:error, :busy}, state}
+  end
+
   def handle_call({:answer_question, _answers}, _from, %{question_pause: nil} = state) do
     {:reply, {:error, {:not_at_question, state.status}}, state}
   end
@@ -2007,7 +2033,7 @@ defmodule CodingAgent.Core.Session do
           :ok
 
         {:DOWN, ^ref, :process, ^session, _reason} ->
-          Interrupt.clear(id)
+          Interrupt.clear_for(id, session)
           :ok
       end
     end)
@@ -2599,7 +2625,10 @@ defmodule CodingAgent.Core.Session do
       {:ok, fork_state, _meta} ->
         case ensure_new_session_id(fork_state.id) do
           :ok ->
-            persist_fork(fork_state, source_id)
+            # This runs inside the boundary task. A normal task exit means
+            # the fork result is on its way to the session; a kill/crash
+            # before that must roll the fork back.
+            persist_fork(fork_state, source_id, &Store.copy_display/2, owner_exit_commits?: true)
 
           {:error, reason} ->
             _ = WriterLock.release(fork_state.id)
@@ -2643,7 +2672,14 @@ defmodule CodingAgent.Core.Session do
   end
 
   defp start_boundary_call(state, :undo, from, opts) do
-    {:ok, start_boundary(state, from, :undo, fn snapshot -> undo_sandboxes(snapshot, opts) end)}
+    case Transition.boundary(state) do
+      :ok ->
+        {:ok,
+         start_boundary(state, from, :undo, fn snapshot -> undo_sandboxes(snapshot, opts) end)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   defp start_boundary(state, from, kind, fun) do
@@ -4861,31 +4897,78 @@ defmodule CodingAgent.Core.Session do
   defp persist_fork(fork_state, source_id),
     do: persist_fork(fork_state, source_id, &Store.copy_display/2)
 
-  defp persist_fork(fork_state, source_id, copy_display_fun) do
-    case save_and_start_fork(fork_state) do
-      {:ok, pid} ->
-        result =
-          try do
-            finalize_fork(fork_state, source_id, copy_display_fun)
-          rescue
-            error -> {:error, {:fork_failed, Exception.message(error)}}
-          catch
-            kind, reason -> {:error, {:fork_failed, {kind, reason}}}
+  defp persist_fork(fork_state, source_id, copy_display_fun, opts \\ []) do
+    owner_exit_commits? = Keyword.get(opts, :owner_exit_commits?, false)
+    watcher = watch_fork(fork_state.id, owner_exit_commits?)
+
+    result =
+      case save_and_start_fork(fork_state) do
+        {:ok, pid} ->
+          result =
+            try do
+              finalize_fork(fork_state, source_id, copy_display_fun)
+            rescue
+              error -> {:error, {:fork_failed, Exception.message(error)}}
+            catch
+              kind, reason -> {:error, {:fork_failed, {kind, reason}}}
+            end
+
+          case result do
+            {:ok, live} ->
+              {:ok, live}
+
+            {:error, reason} ->
+              cleanup_fork(fork_state, pid)
+              {:error, reason}
           end
 
-        case result do
-          {:ok, live} ->
-            {:ok, live}
+        {:error, reason} ->
+          cleanup_fork(fork_state, nil)
+          {:error, reason}
+      end
 
-          {:error, reason} ->
-            cleanup_fork(fork_state, pid)
-            {:error, reason}
-        end
+    unless owner_exit_commits?, do: send(watcher, :done)
+    result
+  end
 
-      {:error, reason} ->
-        cleanup_fork(fork_state, nil)
-        {:error, reason}
+  # The boundary task that owns a fork can be killed by TaskGuard when the
+  # source session ends mid-fork. The normal error path cleans up in
+  # persist_fork/4; this watcher covers the :kill path, where no rescue or
+  # catch runs and a started fork would otherwise remain live and persisted.
+  # For a live boundary task (:owner_exit_commits? true) only an abnormal
+  # task exit rolls back; a normal exit means the result is already sent.
+  defp watch_fork(fork_id, owner_exit_commits?) do
+    owner = self()
+
+    spawn(fn ->
+      ref = Process.monitor(owner)
+
+      receive do
+        :done ->
+          Process.demonitor(ref, [:flush])
+          :ok
+
+        {:DOWN, ^ref, :process, ^owner, :normal} when owner_exit_commits? ->
+          :ok
+
+        {:DOWN, ^ref, :process, ^owner, _reason} ->
+          cleanup_fork_after_owner_down(fork_id, 3)
+      end
+    end)
+  end
+
+  # One extra pass after a short pause covers an owner killed while
+  # Session.Supervisor.start_session/1 is still completing; cleanup is
+  # idempotent.
+  defp cleanup_fork_after_owner_down(fork_id, attempts) do
+    cleanup_fork_by_id(fork_id)
+
+    if attempts > 1 do
+      Process.sleep(10)
+      cleanup_fork_after_owner_down(fork_id, attempts - 1)
     end
+
+    :ok
   end
 
   # Only the save + start step is wrapped here. Once resume/2 returned a pid,
@@ -4934,8 +5017,13 @@ defmodule CodingAgent.Core.Session do
   # start (including an id collision) leaves any pre-existing owner alone.
   defp cleanup_fork(fork_state, started_pid) do
     if is_pid(started_pid), do: stop_pid(started_pid)
-    _ = Store.delete(fork_state.id)
-    _ = WriterLock.release(fork_state.id)
+    cleanup_fork_by_id(fork_state.id)
+  end
+
+  defp cleanup_fork_by_id(fork_id) do
+    _ = stop(fork_id)
+    _ = Store.delete(fork_id)
+    _ = WriterLock.release(fork_id)
     :ok
   end
 

@@ -811,6 +811,8 @@ defmodule CodingAgent.Core.Session.TransitionTest do
     assert {:error, :busy} =
              Session.fork(id, workspace: target.workspace, sandboxes: target.sandboxes)
 
+    assert {:error, :busy} = Session.undo(id)
+
     send(worker, :release)
     assert {:ok, _} = Task.await(task, 2_000)
   end
@@ -1087,6 +1089,60 @@ defmodule CodingAgent.Core.Session.TransitionTest do
 
     assert_writer(source.alpha_root, id)
     refute_writer(target.alpha_root, id)
+  end
+
+  test "fork cleanup stops/deletes a fork when its boundary task is killed mid-fork" do
+    source = workspace_fixture("fork-kill-source")
+    target = workspace_fixture("fork-kill-target")
+    id = "fork-kill-source-#{System.unique_integer([:positive])}"
+    fork_id = "fork-kill-child-#{System.unique_integer([:positive])}"
+    start_session(id, source.workspace, source.sandboxes)
+
+    {:ok, state} = Session.state(id)
+
+    assert {:ok, fork_state, _meta} =
+             Transition.fork(state,
+               id: fork_id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    on_exit(fn ->
+      WriterLock.release(fork_id)
+      Session.stop(fork_id)
+    end)
+
+    assert_writer(target.alpha_root, fork_id)
+    parent = self()
+
+    slow_copy = fn _, _ ->
+      send(parent, {:fork_finalizing, self()})
+
+      receive do
+        :release -> :ok
+      after
+        10_000 -> :ok
+      end
+    end
+
+    {task, ref} = spawn_monitor(fn -> Session.debug_persist_fork(fork_state, id, slow_copy) end)
+    assert_receive {:fork_finalizing, ^task}, 2_000
+    assert {:ok, _} = Session.state(fork_id)
+    assert {:ok, _} = Store.load(fork_id)
+
+    Process.exit(task, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^task, :killed}, 1_000
+
+    assert wait_until(fn -> Session.state(fork_id) == {:error, :not_found} end)
+    assert wait_until(fn -> Store.load(fork_id) == {:error, :enoent} end)
+
+    assert wait_until(fn ->
+             case WriterLock.writers(target.alpha_root) do
+               {:ok, writers} -> fork_id not in writers
+               _ -> false
+             end
+           end)
   end
 
   test "fork cleanup stops a started process when an exception happens after resume" do

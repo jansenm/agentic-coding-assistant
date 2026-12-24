@@ -93,6 +93,11 @@ defmodule CodingAgent.Core.Session.Subagent do
     child_id = child_id(parent)
     model = child_model(parent, definition)
 
+    # Start the watcher BEFORE starting the child: a delegating task killed
+    # between start_child/4 and watcher startup would otherwise leave a live
+    # child with no one to retire it (latest-review finding 3).
+    watcher = watch_task(child_id)
+
     case start_child(parent, child_id, definition, model) do
       {:ok, _pid} ->
         # The child's event lifecycle is started -> finished, ALWAYS: a
@@ -107,7 +112,6 @@ defmodule CodingAgent.Core.Session.Subagent do
         # 1/4): a killed parent worker skips this after-block, so a small
         # watcher monitors the task pid and retires the child on :DOWN.
         notify_started(opts, child_id)
-        watcher = watch_task(child_id)
 
         try do
           announce_started(parent, child_id, definition.name, model)
@@ -127,11 +131,15 @@ defmodule CodingAgent.Core.Session.Subagent do
             announce_finished(parent, child_id, :error)
             {:error, "subagent crashed: #{Exception.message(e)}"}
         after
-          send(watcher, :done)
+          # Retire BEFORE telling the watcher we are done: a kill between
+          # these two lines is still covered by the watcher's :DOWN path
+          # (cleanup is idempotent).
           cleanup(child_id)
+          send(watcher, :done)
         end
 
       {:error, reason} ->
+        send(watcher, :done)
         {:error, "could not start subagent #{inspect(definition.name)}: #{inspect(reason)}"}
     end
   end
@@ -158,9 +166,22 @@ defmodule CodingAgent.Core.Session.Subagent do
           :ok
 
         {:DOWN, ^ref, :process, ^owner, _reason} ->
-          retire(child_id)
+          retire_after_owner_down(child_id, 3)
       end
     end)
+  end
+
+  # A short retry loop covers an owner killed while start_session/1 is still
+  # completing in the supervisor; cleanup is idempotent.
+  defp retire_after_owner_down(child_id, attempts) do
+    retire(child_id)
+
+    if attempts > 1 do
+      Process.sleep(10)
+      retire_after_owner_down(child_id, attempts - 1)
+    end
+
+    :ok
   end
 
   # A crashed child (a `:noproc` exit, a worker crash) must not take the
