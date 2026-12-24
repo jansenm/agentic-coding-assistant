@@ -258,7 +258,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
                {:agent, sid, {:status_changed, :interrupted, [%{id: "c1", name: "shell"}]}}
              )
 
-    assert Breeze.Test.render_text!(session) =~ "approval needed (y/n/e)"
+    assert Breeze.Test.render_text!(session) =~ "approval needed (y/n)"
     Breeze.Test.info(session, {:agent, sid, {:status_changed, :idle}})
     _ = Breeze.Test.render_text!(session)
 
@@ -818,9 +818,10 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert meta.menu_popup != nil
     assert Breeze.Test.focused(session) == "overlay"
 
-    overlay = Breeze.Test.element!(session, "overlay")
+    overlay = Breeze.Test.element!(session, "overlay_frame")
     assert overlay.top == 0
     assert overlay.height == 18
+    assert Breeze.Test.element!(session, "overlay").height > 0
 
     text = Breeze.Test.render_text!(session)
     assert text =~ "commands"
@@ -860,7 +861,8 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} =
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
 
-    overlay = Breeze.Test.element!(session, "overlay")
+    _ = Breeze.Test.render_text!(session)
+    overlay = Breeze.Test.element!(session, "overlay_frame")
     assert overlay.top == 0
     assert overlay.height == 18
 
@@ -882,7 +884,8 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} =
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
 
-    sessions_overlay = Breeze.Test.element!(session, "overlay")
+    _ = Breeze.Test.render_text!(session)
+    sessions_overlay = Breeze.Test.element!(session, "overlay_frame")
     assert sessions_overlay.top == 0
     assert sessions_overlay.height == 18
     assert Breeze.Test.render_text!(session) =~ "Sessions"
@@ -1963,9 +1966,10 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     send(pid, {reader, {:data, "abc"}})
     typed = collect_until("", "abc", 2_000)
 
-    # The composer starts at row 22 in a 100x30 panel; the cursor overlay
-    # must stay there instead of drifting to the top of the live region.
-    assert typed =~ ~r/\e\[22;\d+H\e\[48;5;/
+    # The composer starts at row 23 in a 100x30 panel (setup row above the
+    # box); the cursor overlay must stay there instead of drifting to the top
+    # of the live region.
+    assert typed =~ ~r/\e\[23;\d+H\e\[48;5;/
     refute typed =~ ~r/\e\[1;\d+H\e\[48;5;/
   end
 
@@ -2133,16 +2137,16 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     send(pid, {reader, {:data, "\e\r"}})
     output = collect_until(output, "raw reply", 3_000)
     plain = BackBreeze.Utils.strip_escape_chars(output)
-    assert plain =~ "you  hello"
-    assert plain =~ "agent  raw reply"
+    assert plain =~ "you → build  hello"
+    assert plain =~ "build  raw reply"
 
     # kitty/CSI-u Ctrl+Enter form
     send(pid, {reader, {:data, "again"}})
     output = collect_until_plain(output, "again", 2_000)
     send(pid, {reader, {:data, "\e[13;5u"}})
-    output = collect_until_plain(output, "you  again", 3_000)
+    output = collect_until_plain(output, "you → build  again", 3_000)
     plain = BackBreeze.Utils.strip_escape_chars(output)
-    assert plain =~ "you  again"
+    assert plain =~ "you → build  again"
   end
 
   defp collect_until_plain(acc, needle, timeout) do
@@ -2289,6 +2293,237 @@ defmodule CodingAgent.UI.BreezeTuiTest do
              meta.ui_tasks == %{} and
                Enum.any?(meta.entries, &(&1[:text] =~ "nothing to undo"))
            end)
+  end
+
+  test "/stats mirrors live usage, timing and trailer and y copies the snapshot" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid,
+                {:usage_updated, %{input_tokens: 12_300, output_tokens: 500, cached_tokens: 0}}}
+             )
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid,
+                {:timing,
+                 %{
+                   rounds: 3,
+                   llm_ms: 9_000,
+                   tool_ms: 3_000,
+                   turn_rounds: 1,
+                   turn_llm_ms: 2_000,
+                   turn_tool_ms: 1_000
+                 }}}
+             )
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:trailer_bytes, 2_048}})
+
+    assert {:noreply, "composer", true} = type(session, "/stats")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "12.3k in"
+    assert text =~ "500 out"
+    assert text =~ "3 calls"
+    assert text =~ "9.0 s"
+    assert text =~ "trailer"
+
+    assert text =~
+             CodingAgent.UI.Format.k(2_048) <>
+               " of " <>
+               CodingAgent.UI.Format.k(CodingAgent.Core.Session.Prompt.trailer_max())
+
+    assert text =~ "y copy"
+
+    snapshot = meta.overlay_copy
+    assert is_binary(snapshot)
+    assert snapshot =~ "12.3k in"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "y")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_title_override =~ "copied"
+    assert meta.note =~ "stats copied ("
+
+    path =
+      meta.note
+      |> String.split("(", parts: 2)
+      |> List.last()
+      |> String.trim_trailing(")")
+
+    on_exit(fn -> File.rm(path) end)
+    assert Path.basename(path) == "stats-#{sid}.txt"
+    assert File.read!(path) == snapshot
+  end
+
+  test "approval overlay shows indexed multi-line args, escalation reason and all calls" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    pending =
+      [
+        %{
+          id: "call-1",
+          name: "shell",
+          arguments: %{
+            "command" => "echo one\necho two",
+            "network" => true,
+            "reason" => "needs to reach the registry"
+          }
+        },
+        %{
+          id: "call-2",
+          name: "write_file",
+          arguments: %{"path" => "lib/x.ex", "content" => "a\nb"}
+        }
+      ] ++
+        for i <- 3..7 do
+          %{id: "call-#{i}", name: "shell", arguments: %{"command" => "true"}}
+        end
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:status_changed, :interrupted, pending}})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Approval required"
+    assert text =~ "1/7"
+    assert text =~ "call-1"
+    assert text =~ "command:"
+    assert text =~ "why: needs to reach the registry"
+    refute text =~ "reason: needs"
+    refute text =~ "e edit"
+    assert text =~ "Esc reject"
+
+    scrolled =
+      Enum.reduce(1..10, text, fn _, _ ->
+        _ = Breeze.Test.input(session, "PageDown")
+        Breeze.Test.render_text!(session)
+      end)
+
+    assert scrolled =~ "7/7"
+    assert scrolled =~ "call-7"
+  end
+
+  test "resumed session recalls context prompts and renders persisted agent attribution" do
+    root = CodingAgent.TestScope.root!("breeze-resume-recall")
+    root = CodingAgent.TestScope.declare_window!(root)
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+    id = "recall-#{System.unique_integer([:positive])}"
+
+    context =
+      ReqLLM.Context.new()
+      |> ReqLLM.Context.append(ReqLLM.Context.user("old first"))
+      |> ReqLLM.Context.append(ReqLLM.Context.user("old second"))
+
+    state =
+      State.new(
+        id: id,
+        context: context,
+        workspace: workspace,
+        sandboxes: [sandbox],
+        model: "openai:gpt-4o",
+        agent: %{name: "build"},
+        status: :idle
+      )
+
+    :ok = Store.save(state)
+    :ok = Store.append_display(id, :user, "old first", agent: "build")
+    :ok = Store.append_display(id, :assistant, "old answer", agent: "plan")
+    on_exit(fn -> Store.delete(id) end)
+
+    {session, _sid} =
+      start_breeze(workspace: workspace, sandboxes: [sandbox], resume_id: id)
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "you → build"
+    assert text =~ "old answer"
+
+    assert Breeze.Test.metadata(session).assigns.history == ["old second", "old first"]
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "\x10")
+    assert Breeze.Test.metadata(session).assigns.composer == "old second"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "\x10")
+    assert Breeze.Test.metadata(session).assigns.composer == "old first"
+  end
+
+  test "tab strip, setup row and per-view per-tool expansion" do
+    {session, sid} = start_breeze()
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "build · model openai:gpt-4o"
+    assert Breeze.Test.element!(session, "composer_setup").height == 1
+
+    long = Enum.map_join(1..8, "\n", &"parent tool line #{&1}")
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:tool_executed, "shell", long, %{}}})
+
+    parent_id = Enum.find(entries(session), &(&1[:role] == :tool)).id
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "t", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert Tabs.open_tool_id(meta.tabs) == parent_id
+    assert Breeze.Test.render_text!(session) =~ "parent tool line 8"
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:subagent_started, "child-1", "explore", "openai:gpt-4o"}}
+             )
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "[primary]"
+    assert text =~ "explore"
+    assert Breeze.Test.element!(session, "tab_strip").height == 1
+
+    assert {:noreply, "composer", true} = type(session, "/subagents")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "ArrowDown")
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert Tabs.active_id(meta.tabs) == "child-1"
+    assert Tabs.open_tool_id(meta.tabs) == nil
+    assert Breeze.Test.render_text!(session) =~ "[explore]"
+    assert Breeze.Test.element!(session, "transcript-child-1").height == 17
+
+    child_long = Enum.map_join(1..8, "\n", &"child tool line #{&1}")
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, "child-1", {:tool_executed, "shell", child_long, %{}}}
+             )
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "t", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    child_open = Tabs.open_tool_id(meta.tabs)
+    assert is_binary(child_open)
+    assert child_open != parent_id
+    assert Breeze.Test.render_text!(session) =~ "child tool line 8"
+
+    assert {:noreply, "composer", true} = type(session, "/subagents")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert Tabs.active_id(meta.tabs) == nil
+    assert Tabs.open_tool_id(meta.tabs) == parent_id
+    assert Breeze.Test.render_text!(session) =~ "parent tool line 8"
   end
 
   defp flush_terminal do

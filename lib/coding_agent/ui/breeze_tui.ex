@@ -23,8 +23,8 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.{Agent, Config, ToolCall}
   alias CodingAgent.Core.Providers.{Catalog, Discovery}
   alias CodingAgent.Core.Session
-  alias CodingAgent.Core.Session.{Export, State, Store, Timing, ToolRunner, Usage}
-  alias CodingAgent.Core.Tools.ListFiles
+  alias CodingAgent.Core.Session.{Export, Prompt, State, Store, Timing, ToolRunner, Usage}
+  alias CodingAgent.Core.Tools.{Escalation, ListFiles}
   alias CodingAgent.Core.Workspace
   alias CodingAgent.UI.Breeze.{ComposerImplicit, Sidebar, Transcript}
   alias CodingAgent.UI.{Commands, Display, Keymap, Menu, ProviderHealth, Stats, Tabs}
@@ -120,13 +120,14 @@ defmodule CodingAgent.UI.BreezeTui do
       child_emitted: %{},
       overlay_lines: nil,
       overlay_title_override: nil,
+      overlay_copy: nil,
       menu_pending?: false,
       menu_timer: nil,
       menu_popup: nil,
       note: nil,
       tool_output_expanded?: false,
       debug_visible?: false,
-      history: [],
+      history: recall_from_state(state),
       history_index: nil,
       history_draft: nil,
       stop_confirm?: false,
@@ -241,13 +242,16 @@ defmodule CodingAgent.UI.BreezeTui do
 
     sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
     content_width = max(screen_width - sidebar_width, 20)
-    composer_height = composer_height(assigns, content_width)
-    deck_height = deck_height_for(assigns, content_width)
+    tab_line = Tabs.tab_line(assigns.tabs) || ""
+    tab_rows = if tab_line == "", do: 0, else: 1
+    composer_height = composer_height(assigns, content_width, tab_rows)
+    deck_height = deck_height_for(assigns, content_width, tab_rows)
     header_visible? = assigns.mode == :panel and not sidebar_visible?
     header_height = if header_visible?, do: 1, else: 0
     transcript_height = max(screen_height - header_height - deck_height, 1)
 
     assigns = Map.put(assigns, :overlay, overlay(assigns))
+    overlay_hint_text = fit_overlay_text(overlay_hint(assigns), assigns)
 
     assigns =
       assign(assigns, %{
@@ -280,6 +284,14 @@ defmodule CodingAgent.UI.BreezeTui do
           ),
         transcript_height: transcript_height,
         composer_height: composer_height,
+        composer_text_height: max(composer_height - @composer_chrome - tab_rows, 1),
+        tab_line: tab_line,
+        setup_text: "#{assigns.agent || "agent"} · model #{assigns.model || "?"}",
+        transcript_id:
+          case Tabs.active_id(assigns.tabs) do
+            nil -> "transcript"
+            id -> "transcript-#{id}"
+          end,
         sidebar_visible: sidebar_visible?,
         sidebar_lines:
           if(sidebar_visible?,
@@ -305,7 +317,9 @@ defmodule CodingAgent.UI.BreezeTui do
         overlay_lines:
           (Map.get(assigns, :overlay_lines) || overlay_lines(assigns))
           |> Enum.map(&fit_overlay_text(&1, assigns)),
-        overlay_hint: fit_overlay_text(overlay_hint(assigns), assigns),
+        overlay_hint: overlay_hint_text,
+        overlay_body_height:
+          max(transcript_height - 5 - if(overlay_hint_text == "", do: 0, else: 1), 1),
         overlay_in_transcript?: assigns.mode == :panel and assigns.overlay != nil,
         deck_overlay?: assigns.overlay != nil and assigns.mode != :panel
       })
@@ -328,17 +342,21 @@ defmodule CodingAgent.UI.BreezeTui do
           <box :if={@mode == :panel} class="width-full bg" style={%{height: @transcript_height}}>
             <box
               :if={@overlay_in_transcript?}
-              id="overlay"
-              focusable
-              class="width-full height-full bg-panel border-rounded border-warning padding-left-1 padding-right-1 padding-top-1 padding-bottom-1"
+              id="overlay_frame"
+              class="width-full height-full overflow-hidden bg-panel border-rounded border-warning padding-left-1 padding-right-1 padding-top-1 padding-bottom-1"
             >
               <box class="bold text-warning">{@overlay_title}</box>
-              <box :for={line <- @overlay_lines} class="text-muted">{line}</box>
               <box :if={@overlay_hint != ""} class="text-muted">{@overlay_hint}</box>
+              <.scroll
+                id="overlay"
+                class={"width-full height-#{@overlay_body_height}"}
+              >
+                <box :for={line <- @overlay_lines} class="width-full height-1 text-muted">{line}</box>
+              </.scroll>
             </box>
             <.scroll
               :if={not @overlay_in_transcript?}
-              id="transcript"
+              id={@transcript_id}
               scroll-autoscroll="bottom"
               class="width-full height-full padding-left-1 padding-right-1"
             >
@@ -364,11 +382,12 @@ defmodule CodingAgent.UI.BreezeTui do
               :if={@deck_overlay?}
               id="overlay"
               focusable
-              class={overlay_class(@overlay)}
+              implicit={Breeze.Implicit.Scroll}
+              class={overlay_class(@overlay) <> " overflow-scroll scrollbar-arrows"}
             >
               <box class="bold text-warning">{@overlay_title}</box>
-              <box :for={line <- @overlay_lines} class="text-muted">{line}</box>
               <box :if={@overlay_hint != ""} class="text-muted">{@overlay_hint}</box>
+              <box :for={line <- @overlay_lines} class="text-muted">{line}</box>
             </box>
             <box class="inline width-full height-1 overflow-hidden">
               <box class={if @status == :interrupted or @status == :error do
@@ -400,11 +419,19 @@ defmodule CodingAgent.UI.BreezeTui do
             >
               {@debug_text}
             </box>
+            <box
+              id="composer_setup"
+              class="width-full height-1 overflow-hidden text-muted"
+            >
+              {@setup_text}
+            </box>
             <.composer
               value={@composer}
               send_spec={@send_spec}
               keymap={@keymap}
               composer_height={@composer_height}
+              composer_text_height={@composer_text_height}
+              tab_line={@tab_line}
             />
             <box class="inline width-full height-1 overflow-hidden">
               <.keybinding_bar keybindings={@footer_keybindings} />
@@ -420,10 +447,19 @@ defmodule CodingAgent.UI.BreezeTui do
   attr(:send_spec, :string, default: "ctrl-enter,shift-enter,alt-enter")
   attr(:keymap, :any, default: nil)
   attr(:composer_height, :integer, default: 8)
+  attr(:composer_text_height, :integer, default: 6)
+  attr(:tab_line, :string, default: "")
 
   defp composer(assigns) do
     ~H"""
     <box class={"width-full height-#{@composer_height} border-rounded border-stroke bg-panel padding-left-1 padding-right-1"}>
+      <box
+        :if={@tab_line != ""}
+        id="tab_strip"
+        class="width-full height-1 overflow-hidden text-muted"
+      >
+        {@tab_line}
+      </box>
       <box
         id="composer"
         focusable
@@ -435,7 +471,7 @@ defmodule CodingAgent.UI.BreezeTui do
         composer-keymap={@keymap}
         textarea-value={@value}
         textarea-placeholder="Message the agent… (Ctrl+Enter / Shift+Enter send · Enter adds a newline)"
-        class="width-full height-full border-none"
+        class={"width-full height-#{@composer_text_height} border-none"}
       >
         {@value}
       </box>
@@ -515,6 +551,10 @@ defmodule CodingAgent.UI.BreezeTui do
 
       pause_dialog?(term) ->
         decision_input(term, event)
+
+      key in ["y", "Y"] and term.assigns.overlay_title_override == "stats" and
+          is_binary(Map.get(term.assigns, :overlay_copy)) ->
+        {:noreply, copy_stats(term)}
 
       key == "Escape" and term.assigns.overlay_lines != nil ->
         {:noreply, close_overlay(term)}
@@ -597,6 +637,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
     entry = %{
       role: :tool,
+      id: "tool-#{System.unique_integer([:positive])}",
       label: "tool · #{name}",
       text: tool_text(text, term.assigns.tool_output_expanded?),
       content: text
@@ -1176,7 +1217,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
         term =
           term
-          |> append_entry(%{role: :user, text: text})
+          |> append_entry(%{role: :user, text: text, agent: term.assigns.agent})
           |> touch()
           |> assign(
             composer: "",
@@ -1261,22 +1302,28 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp run_command(term, %{action: :show_stats}, _args) do
-    lines =
-      case Session.state(term.assigns.session_id) do
-        {:ok, state} ->
-          Stats.new(
-            session_id: state.id,
-            timing: Map.get(state, :timing),
-            usage: Map.get(state, :usage)
-          )
-          |> Stats.lines()
+    # Read the SAME mirrors the sidebar uses, never Session.state/1: during a
+    # turn the worker owns the live copy, so the session process still holds
+    # the values the turn started from.
+    bytes = Map.get(term.assigns, :trailer_bytes, 0)
 
-        _ ->
-          ["session unavailable"]
-      end
+    stats =
+      Stats.new(
+        session_id: term.assigns.session_id,
+        timing: Map.get(term.assigns, :timing) || Timing.new(),
+        usage: Map.get(term.assigns, :usage) || Usage.new(),
+        trailer: if(bytes > 0, do: {bytes, Prompt.trailer_max()})
+      )
+
+    lines = Stats.lines(stats)
+    text = Enum.join(lines, "\n") <> "\n"
 
     term
-    |> assign(overlay_lines: lines, overlay_title_override: "stats")
+    |> assign(
+      overlay_lines: lines,
+      overlay_title_override: "stats",
+      overlay_copy: text
+    )
     |> focus_overlay()
   end
 
@@ -1328,6 +1375,23 @@ defmodule CodingAgent.UI.BreezeTui do
   defp run_command(term, %{action: action}, _args) do
     note = "· /#{action} is not migrated to the Breeze view yet"
     term |> append_entry(%{role: :info, text: note}) |> focus_composer()
+  end
+
+  defp copy_stats(term) do
+    text = term.assigns.overlay_copy
+    session_id = term.assigns.session_id
+
+    note =
+      case Stats.write_file(session_id, text) do
+        {:ok, path} -> "stats copied (#{path})"
+        :error -> "stats copied (clipboard only — no file)"
+      end
+
+    Stats.copy(text, Map.get(term.assigns, :test_mode?, false))
+
+    term
+    |> assign(overlay_title_override: "stats  (copied)", note: note)
+    |> focus_overlay()
   end
 
   defp open_agent_palette(term) do
@@ -2113,13 +2177,11 @@ defmodule CodingAgent.UI.BreezeTui do
   defp open_subagent_tab(term, id) do
     tabs = Tabs.open(term.assigns.tabs, id)
 
-    term =
-      term
-      |> assign(tabs: tabs)
-      |> append_entry(%{role: :info, text: "· view: #{subagent_label(tabs, id)}"})
-      |> focus_composer()
-
-    append_active_child_transcript(term)
+    term
+    |> assign(tabs: tabs)
+    |> append_active_child_transcript()
+    |> append_entry(%{role: :info, text: "· view: #{subagent_label(tabs, id)}"})
+    |> focus_composer()
   end
 
   defp append_child_growth_if_active(term, child_id) do
@@ -2160,7 +2222,8 @@ defmodule CodingAgent.UI.BreezeTui do
   defp active_child_panel_entries(tabs) do
     case Tabs.active_child(tabs) do
       {_id, child} ->
-        (child.transcript ++ Display.streaming_entries(child.stream))
+        child
+        |> Display.child_entries()
         |> Enum.map(&child_entry/1)
 
       nil ->
@@ -2168,14 +2231,17 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
+  defp child_entry({:user, text, agent}), do: %{role: :user, text: text, agent: agent}
+  defp child_entry({:assistant, text, agent}), do: %{role: :assistant, text: text, agent: agent}
+  defp child_entry({:info, text, agent}), do: %{role: :info, text: text, agent: agent}
   defp child_entry({:user, text}), do: %{role: :user, text: text}
   defp child_entry({:assistant, text}), do: %{role: :assistant, text: text}
   defp child_entry({:reasoning, text}), do: %{role: :reasoning, text: text}
   defp child_entry({:info, text}), do: %{role: :info, text: text}
   defp child_entry({:summary, text}), do: %{role: :summary, text: text}
 
-  defp child_entry({:tool, _id, name, content}),
-    do: %{role: :tool, label: "tool · #{name}", text: content}
+  defp child_entry({:tool, id, name, content}),
+    do: %{role: :tool, id: id, label: "tool · #{name}", text: content, content: content}
 
   defp child_entry(other), do: %{role: :info, text: inspect(other)}
 
@@ -2421,10 +2487,14 @@ defmodule CodingAgent.UI.BreezeTui do
         command_popup: nil,
         overlay_lines: nil,
         overlay_title_override: nil,
+        overlay_copy: nil,
         menu_pending?: false,
         menu_timer: nil,
         menu_popup: nil,
         note: nil,
+        history: recall_from_state(state),
+        history_index: nil,
+        history_draft: nil,
         startup_picker?: false,
         picker_opts: nil,
         last_activity_at: nil,
@@ -2485,7 +2555,8 @@ defmodule CodingAgent.UI.BreezeTui do
       menu_popup: nil,
       note: nil,
       overlay_lines: nil,
-      overlay_title_override: nil
+      overlay_title_override: nil,
+      overlay_copy: nil
     )
   end
 
@@ -2500,7 +2571,8 @@ defmodule CodingAgent.UI.BreezeTui do
       menu_popup: nil,
       note: nil,
       overlay_lines: nil,
-      overlay_title_override: nil
+      overlay_title_override: nil,
+      overlay_copy: nil
     )
     |> focus_composer()
   end
@@ -2536,7 +2608,8 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp run_key_action(term, :toggle_tool_output), do: {:noreply, toggle_tool_output(term)}
+  defp run_key_action(term, :toggle_tool_output), do: {:noreply, toggle_last_tool(term)}
+
   defp run_key_action(term, :switch_agent), do: {:noreply, cycle_agent(term)}
   defp run_key_action(term, :history_prev), do: {:noreply, history_step(term, +1)}
   defp run_key_action(term, :history_next), do: {:noreply, history_step(term, -1)}
@@ -2544,6 +2617,36 @@ defmodule CodingAgent.UI.BreezeTui do
   defp run_key_action(term, :abort), do: {:stop, term}
   defp run_key_action(term, :menu), do: menu_prefix(term)
   defp run_key_action(term, _action), do: {:noreply, term}
+
+  defp toggle_last_tool(term) do
+    entries = active_entries(term.assigns)
+
+    case entries |> Enum.reverse() |> Enum.find(&(Map.get(&1, :role) == :tool)) do
+      %{id: id} = _entry when is_binary(id) ->
+        tabs = term.assigns.tabs
+        open = if Tabs.open_tool_id(tabs) == id, do: nil, else: id
+
+        note =
+          if open,
+            do: "· tool output: expanded",
+            else: "· tool output: compact (Ctrl-T or /tools to expand)"
+
+        term
+        |> assign(tabs: Tabs.put_open(tabs, open), note: note)
+        |> focus_composer()
+
+      _ ->
+        toggle_tool_output(term)
+    end
+  end
+
+  defp active_entries(assigns) do
+    if Tabs.active_id(assigns.tabs) != nil do
+      active_child_panel_entries(assigns.tabs)
+    else
+      assigns.entries
+    end
+  end
 
   # -- ctrl-x menu ------------------------------------------------------------
 
@@ -3397,13 +3500,52 @@ defmodule CodingAgent.UI.BreezeTui do
 
     term =
       if String.trim(text) != "" do
-        append_entry(term, %{role: :assistant, text: text})
+        append_entry(term, %{
+          role: :assistant,
+          text: text,
+          agent: Map.get(term.assigns, :active_agent) || term.assigns.agent
+        })
       else
         term
       end
 
     assign(term, stream: "", reasoning: "")
   end
+
+  defp recall_from_state(state) do
+    case Map.get(state || %{}, :context) do
+      nil ->
+        []
+
+      context ->
+        context
+        |> ReqLLM.Context.to_list()
+        |> Enum.flat_map(fn
+          %ReqLLM.Message{role: :user, content: parts} = msg ->
+            text = context_text(parts)
+
+            if String.contains?(text, "Conversation summary") or msg.name == "tool" do
+              []
+            else
+              [text]
+            end
+
+          _ ->
+            []
+        end)
+        |> Enum.reverse()
+    end
+  end
+
+  defp context_text(parts) when is_list(parts) do
+    Enum.map_join(parts, "", fn
+      %ReqLLM.Message.ContentPart{text: text} when is_binary(text) -> text
+      _ -> ""
+    end)
+  end
+
+  defp context_text(text) when is_binary(text), do: text
+  defp context_text(_other), do: ""
 
   defp append_entry(%{assigns: %{mode: :inline}} = term, entry) do
     if is_pid(Map.get(term, :server)) do
@@ -3559,12 +3701,9 @@ defmodule CodingAgent.UI.BreezeTui do
     if assigns.mode == :inline do
       panel |> Sidebar.styled_lines() |> Enum.take(deck_height)
     else
-      height = max(screen_height - 1, 1)
-      lines = Sidebar.panel_styled_lines(panel, height)
-
-      if screen_height > 1,
-        do: lines ++ [%{parts: []}],
-        else: Enum.take(lines, screen_height)
+      panel
+      |> Sidebar.panel_styled_lines(max(screen_height, 1))
+      |> Enum.take(screen_height)
     end
   end
 
@@ -3670,7 +3809,7 @@ defmodule CodingAgent.UI.BreezeTui do
             Map.get(assigns, :budget_prompt) != nil -> "tool budget reached (y/n)"
             Map.get(assigns, :doom_prompt) != nil -> "repeated call (y/n)"
             Map.get(assigns, :question_prompt) != nil -> "the agent asked a question"
-            assigns.pending != [] -> "approval needed (y/n/e)"
+            assigns.pending != [] -> "approval needed (y/n)"
             Map.get(assigns, :provider_down?, false) -> "provider unavailable"
             true -> "waiting"
           end
@@ -3711,10 +3850,12 @@ defmodule CodingAgent.UI.BreezeTui do
         assigns.entries
       end
 
-    expanded? = Map.get(assigns, :tool_output_expanded?, false)
+    global_expanded? = Map.get(assigns, :tool_output_expanded?, false)
+    open_id = Tabs.open_tool_id(assigns.tabs)
 
     Enum.map(entries, fn
       %{role: :tool, content: content} = entry when is_binary(content) ->
+        expanded? = global_expanded? or (is_binary(open_id) and Map.get(entry, :id) == open_id)
         Map.put(entry, :text, tool_text(content, expanded?))
 
       entry ->
@@ -3890,13 +4031,21 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_lines(%{overlay: :approval, pending: pending}) do
+    total = length(pending)
+
     pending
-    |> Enum.take(6)
-    |> Enum.map(fn call ->
+    |> Enum.with_index(1)
+    |> Enum.map(fn {call, index} ->
       {id, name, args} = ToolCall.normalize(call)
-      summary = args |> inspect() |> String.slice(0, 100)
-      "• #{name} (#{id}) #{summary}"
+      args_lines = approval_arg_lines(args)
+      why = Escalation.reason(args)
+      why_lines = if why, do: ["  why: #{why}"], else: []
+
+      (["#{index}/#{total}  #{name} (#{id})"] ++ args_lines ++ why_lines)
+      |> Enum.join("\n")
     end)
+    |> Enum.join("\n\n")
+    |> String.split("\n")
   end
 
   defp overlay_lines(%{overlay: :budget}),
@@ -3943,6 +4092,30 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_lines(_), do: []
+
+  defp approval_arg_lines(args) do
+    items =
+      cond do
+        is_map(args) -> Map.to_list(args)
+        is_nil(args) -> []
+        true -> args
+      end
+
+    if is_list(items) do
+      items
+      |> Enum.reject(fn {key, _value} -> to_string(key) == "reason" end)
+      |> Enum.map(fn {key, value} ->
+        value_text =
+          if is_binary(value) and String.contains?(value, "\n"),
+            do: inspect(value),
+            else: to_string(value)
+
+        "  #{key}: #{String.slice(value_text, 0, 160)}"
+      end)
+    else
+      ["  #{inspect(args)}"]
+    end
+  end
 
   defp palette_item_lines([], _index, _available, _compact?), do: ["(no entries)"]
 
@@ -3995,23 +4168,24 @@ defmodule CodingAgent.UI.BreezeTui do
     sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
     sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
     content_width = max(screen_width - sidebar_width, 20)
-    deck_height = deck_height_for(assigns, content_width)
+    tab_rows = if (Tabs.tab_line(assigns.tabs) || "") == "", do: 0, else: 1
+    deck_height = deck_height_for(assigns, content_width, tab_rows)
     header_height = if sidebar_visible?, do: 0, else: 1
     max(screen_height - header_height - deck_height, 1)
   end
 
-  defp deck_height_for(assigns, content_width) do
+  defp deck_height_for(assigns, content_width, tab_rows) do
     base = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
-    base + (composer_height(assigns, content_width) - 4)
+    base + (composer_height(assigns, content_width, tab_rows) - 4)
   end
 
-  defp composer_height(assigns, content_width) do
+  defp composer_height(assigns, content_width, tab_rows) do
     text_width = max(content_width - 6, 8)
     needed = composer_line_count(Map.get(assigns, :composer, ""), text_width)
     min_lines = @composer_base_height - @composer_chrome
-    max_lines = @composer_max_height - @composer_chrome
+    max_lines = @composer_max_height - @composer_chrome - tab_rows
     lines = needed |> max(min_lines) |> min(max_lines)
-    lines + @composer_chrome
+    lines + @composer_chrome + tab_rows
   end
 
   defp composer_line_count(value, width) do
@@ -4107,8 +4281,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_hint(%{overlay: :palette}), do: "↑/↓ select · Enter choose · Esc close"
   defp overlay_hint(%{overlay: :menu}), do: ""
+
+  defp overlay_hint(%{overlay: :text_overlay, overlay_title_override: "stats" <> _}),
+    do: "y copy · Esc close"
+
   defp overlay_hint(%{overlay: :text_overlay}), do: "Esc close"
-  defp overlay_hint(%{overlay: :approval}), do: "y approve · n reject · e edit · Esc reject"
+  defp overlay_hint(%{overlay: :approval}), do: "y approve · n reject · Esc reject"
   defp overlay_hint(%{overlay: :budget}), do: "y continue · n stop"
   defp overlay_hint(%{overlay: :doom}), do: "y continue · n reject"
 

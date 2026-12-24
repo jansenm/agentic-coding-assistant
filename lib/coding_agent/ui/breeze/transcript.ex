@@ -19,7 +19,7 @@ defmodule CodingAgent.UI.Breeze.Transcript do
   @spec format_for_scrollback(entry() | map()) :: String.t()
   def format_for_scrollback(%{text: text} = entry) do
     role = Map.get(entry, :role, :info)
-    label = Map.get(entry, :label) || role_label(role)
+    label = Map.get(entry, :label) || entry_label(role, Map.get(entry, :agent))
     color = role_color(role)
 
     IO.ANSI.format(
@@ -57,7 +57,7 @@ defmodule CodingAgent.UI.Breeze.Transcript do
     markdown? = role in @markdown_roles and is_integer(markdown_width) and markdown_width > 0
 
     %{
-      label: Map.get(entry, :label) || role_label(role),
+      label: Map.get(entry, :label) || entry_label(role, Map.get(entry, :agent)),
       text: text,
       label_class: role_label_class(role),
       body_class: role_body_class(role),
@@ -70,6 +70,12 @@ defmodule CodingAgent.UI.Breeze.Transcript do
   def from_display(%{kind: kind, text: text} = row) do
     base = %{role: map_kind(kind), text: text}
 
+    base =
+      case Map.get(row, :agent) do
+        agent when is_binary(agent) and agent != "" -> Map.put(base, :agent, agent)
+        _ -> base
+      end
+
     case kind do
       :tool ->
         label =
@@ -79,12 +85,21 @@ defmodule CodingAgent.UI.Breeze.Transcript do
             _ -> "tool"
           end
 
-        Map.put(base, :label, label)
+        base
+        |> Map.put(:label, label)
+        |> Map.put(:id, "tool-display-#{Map.get(row, :seq)}")
 
       _ ->
         base
     end
   end
+
+  defp entry_label(:user, agent) when is_binary(agent) and agent != "",
+    do: "you → #{agent}"
+
+  defp entry_label(:assistant, agent) when is_binary(agent) and agent != "", do: agent
+  defp entry_label(:assistant, _agent), do: "agent"
+  defp entry_label(role, _agent), do: role_label(role)
 
   @spec role_label(role()) :: String.t()
   def role_label(:user), do: "you"

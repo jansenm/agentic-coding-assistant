@@ -162,6 +162,24 @@ defmodule CodingAgent.UI.TabsTest do
 
   # -- what the surfaces show ------------------------------------------------
 
+  test "the tab strip names the primary, caps running children and counts hidden tabs" do
+    assert Tabs.tab_line(Tabs.new()) == nil
+
+    tabs =
+      Enum.reduce(1..7, Tabs.new(), fn i, acc ->
+        Tabs.start(acc, "c#{i}", "agent#{i}", "m")
+      end)
+      |> Tabs.finish("c1", :ok)
+      |> Tabs.open("c2")
+
+    line = Tabs.tab_line(tabs)
+    assert line =~ "primary"
+    assert line =~ "[agent2]"
+    refute line =~ "agent1"
+    assert line =~ "+1 finished"
+    assert line =~ "+1 running"
+  end
+
   test "the popup lists the primary first, running children before finished ones" do
     tabs =
       Tabs.new()

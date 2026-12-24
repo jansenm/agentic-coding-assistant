@@ -289,6 +289,43 @@ defmodule CodingAgent.UI.Tabs do
   # of the child's READING view; ignored rather than guessed at.
   defp fold_child(child, _event), do: child
 
+  @tab_bar_cap 5
+
+  @doc """
+  The one-row subagent tab strip: names up to `@tab_bar_cap` running
+  children plus the primary view, marks the active view, and appends
+  hidden running / finished counts. `nil` when there are no child tabs.
+  """
+  @spec tab_line(t()) :: String.t() | nil
+  def tab_line(%__MODULE__{subagents: subs}) when map_size(subs) == 0, do: nil
+
+  def tab_line(%__MODULE__{subagents: subs} = tabs) do
+    {running, finished} =
+      subs
+      |> Enum.sort_by(fn {_id, c} -> c.agent end)
+      |> Enum.split_with(fn {_id, c} -> not c.finished? end)
+
+    shown = Enum.take(running, @tab_bar_cap)
+    hidden_running = length(running) - length(shown)
+    active = active_id(tabs)
+
+    labels =
+      [{"primary", active == nil}] ++
+        Enum.map(shown, fn {id, c} -> {c.agent || "?", id == active} end)
+
+    tabs_text =
+      Enum.map(labels, fn {name, active?} ->
+        if active?, do: "[#{name}]", else: name
+      end)
+
+    counts =
+      [{hidden_running, "running"}, {length(finished), "finished"}]
+      |> Enum.reject(fn {n, _} -> n == 0 end)
+      |> Enum.map(fn {n, word} -> "+#{n} #{word}" end)
+
+    Enum.join(tabs_text ++ counts, "  ")
+  end
+
   @doc "Is any child streaming text that has not been painted yet?"
   @spec any_stream?(t()) :: boolean()
   def any_stream?(%__MODULE__{subagents: subs}) do
