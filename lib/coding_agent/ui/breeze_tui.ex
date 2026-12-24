@@ -265,7 +265,7 @@ defmodule CodingAgent.UI.BreezeTui do
         {:noreply, file_popup_key(term, event)}
 
       term.assigns.palette != nil ->
-        {:noreply, palette_key(term, key)}
+        {:noreply, palette_input(term, event)}
 
       key == "Escape" and term.assigns.overlay_lines != nil ->
         {:noreply, close_overlay(term)}
@@ -794,29 +794,336 @@ defmodule CodingAgent.UI.BreezeTui do
   defp open_session_palette(term) do
     workspace = term.assigns.workspace_root || File.cwd!()
 
+    palette = %{
+      kind: :sessions,
+      title: "Sessions",
+      items: [],
+      index: 0,
+      op: nil,
+      filter: "",
+      all?: false,
+      workspace: workspace
+    }
+
+    term
+    |> assign(palette: palette)
+    |> reload_session_palette(palette)
+    |> focus_overlay()
+  end
+
+  defp reload_session_palette(term, palette) do
     sessions =
-      case Store.list_in(workspace) do
-        [] -> Store.list()
-        list -> list
+      if Map.get(palette, :all?, false) do
+        Store.list()
+      else
+        Store.list_in(Map.get(palette, :workspace))
+      end
+
+    filter = palette.filter |> to_string() |> String.trim()
+
+    filtered =
+      if filter == "" do
+        sessions
+      else
+        needle = String.downcase(filter)
+
+        Enum.filter(sessions, fn s ->
+          String.downcase(
+            "#{s.id} #{s.model || ""} #{s.status} #{s.workspace_root || ""} " <>
+              "#{s.workspace_name || ""} #{s.project || ""}"
+          )
+          |> String.contains?(needle)
+        end)
       end
 
     items =
-      sessions
-      |> Enum.take(50)
-      |> Enum.map(fn s ->
-        label =
-          "#{s.id}  #{s.model || "-"}  #{s.status}  #{s.workspace_name || s.workspace_root || ""}"
+      filtered
+      |> Enum.take(100)
+      |> Enum.map(fn s -> %{value: s.id, label: session_palette_label(s)} end)
 
-        %{value: s.id, label: label}
-      end)
+    index = min(Map.get(palette, :index, 0), max(length(items) - 1, 0))
 
-    open_palette(term, :sessions, "Sessions", items)
+    palette =
+      palette
+      |> Map.put(:items, items)
+      |> Map.put(:index, max(index, 0))
+      |> Map.put(:title, session_palette_title(palette))
+
+    assign(term, palette: palette)
   end
+
+  defp session_palette_title(palette) do
+    scope = if Map.get(palette, :all?, false), do: "all workspaces", else: palette_scope(palette)
+    filter = if palette.filter != "", do: " /#{palette.filter}", else: ""
+    "Sessions (#{scope})#{filter}"
+  end
+
+  defp palette_scope(%{workspace: root}) when is_binary(root) do
+    Path.basename(root)
+  end
+
+  defp palette_scope(_), do: "workspace"
+
+  defp session_palette_label(s) do
+    "#{s.id}  #{s.status}  #{format_size(Map.get(s, :size, 0))}  " <>
+      "#{format_age(Map.get(s, :saved_at))}  #{s.model || "-"}  " <>
+      "#{s.workspace_name || s.workspace_root || ""}"
+  end
+
+  defp format_size(n) when n < 1024, do: "#{n} B"
+  defp format_size(n) when n < 1024 * 1024, do: "#{round(n / 1024)} KB"
+  defp format_size(n), do: "#{Float.round(n / 1024 / 1024, 1)} MB"
+
+  defp format_age(%DateTime{} = dt) do
+    mins = div(DateTime.diff(DateTime.utc_now(), dt), 60)
+
+    cond do
+      mins < 1 -> "now"
+      mins < 60 -> "#{mins}m ago"
+      mins < 1440 -> "#{div(mins, 60)}h ago"
+      true -> "#{div(mins, 1440)}d ago"
+    end
+  end
+
+  defp format_age(_), do: "-"
 
   defp open_palette(term, kind, title, items) do
     term
     |> assign(palette: %{kind: kind, title: title, items: items, index: 0})
     |> focus_overlay()
+  end
+
+  defp palette_input(term, %{"key" => key} = event) do
+    case term.assigns.palette do
+      %{kind: :sessions} -> session_palette_input(term, event)
+      _ -> palette_key(term, key)
+    end
+  end
+
+  defp palette_input(term, _event), do: term
+
+  defp session_palette_input(term, event) do
+    palette = term.assigns.palette
+
+    if palette.op != nil do
+      session_palette_op_input(term, palette, event)
+    else
+      session_palette_command_input(term, palette, event)
+    end
+  end
+
+  defp session_palette_command_input(term, palette, %{"key" => key} = event) do
+    cond do
+      key == "ArrowUp" ->
+        idx = max(Map.get(palette, :index, 0) - 1, 0)
+        assign(term, palette: %{palette | index: idx})
+
+      key == "ArrowDown" ->
+        last = max(length(palette.items) - 1, 0)
+        idx = min(Map.get(palette, :index, 0) + 1, last)
+        assign(term, palette: %{palette | index: idx})
+
+      key == "Escape" ->
+        close_overlay(term)
+
+      key == "Enter" ->
+        case Enum.at(palette.items, Map.get(palette, :index, 0)) do
+          nil ->
+            term
+
+          %{value: value} ->
+            term = assign(term, palette: nil)
+            palette_selected(term, :sessions, value)
+        end
+
+      key == "/" ->
+        assign(term, palette: %{palette | op: {:filter, ""}, index: 0})
+
+      key == "a" ->
+        palette = %{palette | all?: not Map.get(palette, :all?, false), index: 0}
+        reload_session_palette(assign(term, palette: palette), palette)
+
+      key == "n" ->
+        term = term |> assign(palette: nil) |> focus_composer()
+        start_new_session(term)
+
+      key == "e" and Map.get(event, "shiftKey") in [true, "true"] ->
+        session_palette_export(term, palette, "json")
+
+      key == "e" ->
+        session_palette_export(term, palette, "md")
+
+      key == "E" ->
+        session_palette_export(term, palette, "json")
+
+      key == "d" ->
+        case selected_session(palette) do
+          nil -> term
+          s -> assign(term, palette: %{palette | op: {:delete, s.id}})
+        end
+
+      key == "r" ->
+        case selected_session(palette) do
+          nil -> term
+          s -> assign(term, palette: %{palette | op: {:rename, s.id, ""}})
+        end
+
+      true ->
+        term
+    end
+  end
+
+  defp session_palette_command_input(term, _palette, _event), do: term
+
+  defp session_palette_op_input(term, palette, %{"key" => key} = event) do
+    case palette.op do
+      {:filter, buf} ->
+        cond do
+          key == "Escape" ->
+            palette = %{palette | op: nil, filter: "", index: 0}
+            reload_session_palette(assign(term, palette: palette), palette)
+
+          key == "Enter" ->
+            assign(term, palette: %{palette | op: nil})
+
+          backspace_key?(key) ->
+            next = String.slice(buf, 0..-2//1)
+
+            palette = %{palette | op: {:filter, next}, filter: next, index: 0}
+            reload_session_palette(assign(term, palette: palette), palette)
+
+          true ->
+            case printable_input(event) do
+              nil ->
+                term
+
+              text ->
+                next = buf <> text
+                palette = %{palette | op: {:filter, next}, filter: next, index: 0}
+                reload_session_palette(assign(term, palette: palette), palette)
+            end
+        end
+
+      {:rename, id, buf} ->
+        cond do
+          key == "Escape" ->
+            assign(term, palette: %{palette | op: nil})
+
+          key == "Enter" ->
+            commit_session_rename(term, palette, id, buf)
+
+          backspace_key?(key) ->
+            assign(term, palette: %{palette | op: {:rename, id, String.slice(buf, 0..-2//1)}})
+
+          true ->
+            case printable_input(event) do
+              nil -> term
+              text -> assign(term, palette: %{palette | op: {:rename, id, buf <> text}})
+            end
+        end
+
+      {:delete, id} ->
+        if key == "y" do
+          confirm_session_delete(term, palette, id)
+        else
+          assign(term, palette: %{palette | op: nil})
+        end
+    end
+  end
+
+  defp session_palette_op_input(term, _palette, _event), do: term
+
+  defp selected_session(palette) do
+    case Enum.at(palette.items, Map.get(palette, :index, 0)) do
+      %{value: id} -> %{id: id}
+      _ -> nil
+    end
+  end
+
+  defp backspace_key?(key), do: key in ["Backspace", "\x7f", "\b", "Delete"]
+
+  defp commit_session_rename(term, palette, id, buf) do
+    new_id = String.trim(buf)
+
+    cond do
+      new_id == "" ->
+        term
+        |> assign(palette: %{palette | op: nil})
+        |> append_entry(%{role: :info, text: "· rename failed: invalid name"})
+
+      id == term.assigns.session_id ->
+        term
+        |> assign(palette: %{palette | op: nil})
+        |> append_entry(%{role: :info, text: "· cannot rename the active session"})
+
+      match?({:ok, _}, Session.state(id)) ->
+        term
+        |> assign(palette: %{palette | op: nil})
+        |> append_entry(%{role: :info, text: "· cannot rename a running session"})
+
+      true ->
+        case Store.rename(id, new_id) do
+          {:ok, renamed} ->
+            palette = %{palette | op: nil}
+
+            term
+            |> assign(palette: palette)
+            |> reload_session_palette(palette)
+            |> append_entry(%{role: :info, text: "· renamed #{id} → #{renamed}"})
+
+          {:error, reason} ->
+            term
+            |> assign(palette: %{palette | op: nil})
+            |> append_entry(%{role: :info, text: "· rename failed: #{inspect(reason)}"})
+        end
+    end
+  end
+
+  defp confirm_session_delete(term, palette, id) do
+    if id == term.assigns.session_id do
+      term
+      |> assign(palette: %{palette | op: nil})
+      |> append_entry(%{role: :info, text: "· cannot delete the active session"})
+    else
+      Session.stop(id)
+      :ok = Store.delete(id)
+      palette = %{palette | op: nil, index: 0}
+
+      term
+      |> assign(palette: palette)
+      |> reload_session_palette(palette)
+      |> append_entry(%{role: :info, text: "· deleted session #{id}"})
+    end
+  end
+
+  defp session_palette_export(term, palette, format) do
+    case selected_session(palette) do
+      nil ->
+        term
+
+      %{id: id} ->
+        root = session_palette_root(id, palette)
+
+        case write_export(id, format, root) do
+          {:ok, path} ->
+            append_entry(term, %{role: :info, text: "· exported #{id} → #{path}"})
+
+          {:error, reason} ->
+            append_entry(term, %{role: :info, text: "· export failed: #{inspect(reason)}"})
+        end
+    end
+  end
+
+  defp session_palette_root(id, palette) do
+    sessions =
+      if Map.get(palette, :all?, false),
+        do: Store.list(),
+        else: Store.list_in(Map.get(palette, :workspace))
+
+    case Enum.find(sessions, &(&1.id == id)) do
+      %{workspace_root: root} when is_binary(root) and root != "" -> root
+      _ -> nil
+    end
   end
 
   defp palette_key(term, "ArrowUp") do
@@ -978,37 +1285,42 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp export_session(term, format) do
-    fmt = if format == "json", do: :json, else: :markdown
     id = term.assigns.session_id
 
-    case Export.data(id) do
-      {:ok, data} ->
-        {ext, body} =
-          case fmt do
-            :json -> {"json", Export.to_json(data) <> "\n"}
-            :markdown -> {"md", Export.to_markdown(data)}
-          end
-
-        dir = term.assigns.workspace_root || Config.state_dir()
-        dir = if File.dir?(dir), do: dir, else: Config.state_dir()
-        path = Path.join(dir, "#{id}.#{ext}")
-
-        case File.write(path, body) do
-          :ok ->
-            term
-            |> append_entry(%{role: :info, text: "· exported #{id} → #{path}"})
-            |> focus_composer()
-
-          {:error, reason} ->
-            term
-            |> append_entry(%{role: :info, text: "· export failed: #{inspect(reason)}"})
-            |> focus_composer()
-        end
+    case write_export(id, format, term.assigns.workspace_root) do
+      {:ok, path} ->
+        term
+        |> append_entry(%{role: :info, text: "· exported #{id} → #{path}"})
+        |> focus_composer()
 
       {:error, reason} ->
         term
         |> append_entry(%{role: :info, text: "· export failed: #{inspect(reason)}"})
         |> focus_composer()
+    end
+  end
+
+  defp write_export(id, format, workspace_root) do
+    fmt = if format in ["json", :json], do: :json, else: :markdown
+
+    with {:ok, data} <- Export.data(id) do
+      {ext, body} =
+        case fmt do
+          :json -> {"json", Export.to_json(data) <> "\n"}
+          :markdown -> {"md", Export.to_markdown(data)}
+        end
+
+      dir =
+        if is_binary(workspace_root) and File.dir?(workspace_root),
+          do: workspace_root,
+          else: Config.state_dir()
+
+      path = Path.join(dir, "#{id}.#{ext}")
+
+      case File.write(path, body) do
+        :ok -> {:ok, path}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
@@ -2167,18 +2479,24 @@ defmodule CodingAgent.UI.BreezeTui do
     items = palette.items
     index = Map.get(palette, :index, 0)
 
-    if items == [] do
-      ["(no entries)"]
-    else
-      start = max(index - 5, 0)
+    item_lines =
+      if items == [] do
+        ["(no entries)"]
+      else
+        start = max(index - 5, 0)
 
-      items
-      |> Enum.with_index()
-      |> Enum.slice(start, 11)
-      |> Enum.map(fn {item, i} ->
-        marker = if i == index, do: "›", else: " "
-        "#{marker} #{item.label}"
-      end)
+        items
+        |> Enum.with_index()
+        |> Enum.slice(start, 11)
+        |> Enum.map(fn {item, i} ->
+          marker = if i == index, do: "›", else: " "
+          "#{marker} #{item.label}"
+        end)
+      end
+
+    case palette_prompt(palette) do
+      nil -> item_lines
+      prompt -> [prompt, ""] ++ item_lines
     end
   end
 
@@ -2231,6 +2549,24 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_lines(_), do: []
+
+  defp palette_prompt(%{op: {:filter, buf}}), do: "filter: #{buf}"
+  defp palette_prompt(%{op: {:rename, id, buf}}), do: "rename #{id} → #{buf}"
+  defp palette_prompt(%{op: {:delete, id}}), do: "delete #{id}? (y confirms)"
+  defp palette_prompt(_), do: nil
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:filter, _}}}),
+    do: "type to filter · Enter apply · Esc clear"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:rename, _, _}}}),
+    do: "type new id · Enter rename · Esc cancel"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:delete, _}}}),
+    do: "y confirm delete · any other key cancels"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions}}),
+    do:
+      "/ filter · a all/workspace · ↑/↓ select · Enter switch · n new · e export · d delete · r rename · Esc close"
 
   defp overlay_hint(%{overlay: :files}),
     do: "type to filter · ↑/↓ select · Enter insert · Esc close"

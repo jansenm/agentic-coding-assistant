@@ -6,6 +6,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
   use ExUnit.Case, async: false
 
   alias CodingAgent.Core.{Session, Workspace}
+  alias CodingAgent.Core.Session.{State, Store}
   alias CodingAgent.Core.Workspace.Sandbox
   alias CodingAgent.UI.{BreezeTui, Tabs}
 
@@ -37,6 +38,22 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
   defp type(session, text) do
     Breeze.Test.input(session, %{"key" => text, "__batched_printable__" => true})
+  end
+
+  defp save_session!(id, workspace, sandboxes, model) do
+    state =
+      State.new(
+        id: id,
+        context: ReqLLM.Context.new(),
+        workspace: workspace,
+        sandboxes: sandboxes,
+        model: model,
+        status: :idle
+      )
+
+    :ok = Store.save(state)
+    on_exit(fn -> Store.delete(id) end)
+    id
   end
 
   defp entries(session) do
@@ -429,6 +446,148 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.render_text!(session) =~ "Esc again to quit"
 
     assert {:stop, "composer", true} = Breeze.Test.input(session, "Escape")
+  end
+
+  test "session picker filters live, toggles all workspaces and switches sessions" do
+    {session, _sid} = start_breeze()
+    meta = Breeze.Test.metadata(session).assigns
+    root = meta.workspace_root
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+
+    other_id =
+      save_session!(
+        "picker-other-#{System.unique_integer([:positive])}",
+        workspace,
+        [sandbox],
+        "other:model"
+      )
+
+    other_root = CodingAgent.TestScope.root!("breeze-other")
+    other_workspace = Workspace.from_root(other_root)
+    other_sandbox = Sandbox.from_root(other_root)
+
+    all_id =
+      save_session!(
+        "picker-all-#{System.unique_integer([:positive])}",
+        other_workspace,
+        [other_sandbox],
+        "elsewhere:model"
+      )
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/sessions")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    palette = Breeze.Test.metadata(session).assigns.palette
+    assert palette.kind == :sessions
+    assert Enum.any?(palette.items, &(&1.value == other_id))
+    refute Enum.any?(palette.items, &(&1.value == all_id))
+    refute Enum.any?(palette.items, &(&1.label =~ "elsewhere:model"))
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "a")
+    palette = Breeze.Test.metadata(session).assigns.palette
+    assert palette.all? == true
+    assert Enum.any?(palette.items, &(&1.value == other_id))
+    assert Enum.any?(palette.items, &(&1.value == all_id))
+    assert palette.title =~ "all workspaces"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "a")
+    palette = Breeze.Test.metadata(session).assigns.palette
+    assert palette.all? == false
+    assert Enum.any?(palette.items, &(&1.value == other_id))
+    refute Enum.any?(palette.items, &(&1.value == all_id))
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "/")
+    assert Breeze.Test.metadata(session).assigns.palette.op == {:filter, ""}
+    assert {:noreply, "overlay", true} = type(session, "other:model")
+
+    palette = Breeze.Test.metadata(session).assigns.palette
+    assert palette.filter == "other:model"
+    assert Enum.map(palette.items, & &1.value) == [other_id]
+    assert Breeze.Test.render_text!(session) =~ "filter: other:model"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    palette = Breeze.Test.metadata(session).assigns.palette
+    assert palette.op == nil
+    assert palette.filter == "other:model"
+    assert palette.title =~ "/other:model"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    assert Breeze.Test.metadata(session).assigns.session_id == other_id
+    assert Breeze.Test.metadata(session).assigns.palette == nil
+  end
+
+  test "session picker rename, delete, export and new session" do
+    {session, _sid} = start_breeze()
+    meta = Breeze.Test.metadata(session).assigns
+    root = meta.workspace_root
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+    suffix = System.unique_integer([:positive])
+    target_id = save_session!("picker-manage-#{suffix}", workspace, [sandbox], "manage:model")
+    Breeze.Test.render_text!(session)
+
+    open_sessions = fn id ->
+      assert {:noreply, "composer", true} = type(session, "/sessions")
+
+      assert {:noreply, "overlay", true} =
+               Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+      assert {:noreply, "overlay", true} = Breeze.Test.input(session, "/")
+      assert {:noreply, "overlay", true} = type(session, id)
+      assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+      assert [%{value: ^id}] = Breeze.Test.metadata(session).assigns.palette.items
+    end
+
+    # rename
+    _ = Breeze.Test.render_text!(session)
+    open_sessions.(target_id)
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "r")
+    assert Breeze.Test.metadata(session).assigns.palette.op == {:rename, target_id, ""}
+    renamed = "picker-renamed-#{suffix}"
+    assert {:noreply, "overlay", true} = type(session, renamed)
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert {:ok, ^renamed} = Store.resolve_id(renamed)
+    assert {:error, :enoent} = Store.resolve_id(target_id)
+    meta = Breeze.Test.metadata(session).assigns
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "renamed #{target_id}"))
+    assert Breeze.Test.metadata(session).assigns.palette.filter == target_id
+    assert Breeze.Test.metadata(session).assigns.palette.items == []
+
+    # the rename happened; the old filter matches nothing, so close and reopen
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    _ = Breeze.Test.render_text!(session)
+
+    # export the renamed session (md and json)
+    open_sessions.(renamed)
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "e")
+    assert File.exists?(Path.join(root, "#{renamed}.md"))
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "E")
+    assert File.exists?(Path.join(root, "#{renamed}.json"))
+
+    # delete with y confirmation
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "d")
+    assert Breeze.Test.metadata(session).assigns.palette.op == {:delete, renamed}
+    assert Breeze.Test.render_text!(session) =~ "y confirms"
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "y")
+    assert {:error, :enoent} = Store.resolve_id(renamed)
+    meta = Breeze.Test.metadata(session).assigns
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "deleted session #{renamed}"))
+    assert Breeze.Test.metadata(session).assigns.palette.op == nil
+
+    # new session from the picker closes it and switches
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "/")
+    assert {:noreply, "overlay", true} = type(session, "no-match")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    old_sid = Breeze.Test.metadata(session).assigns.session_id
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "n")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette == nil
+    assert meta.session_id != old_sid
+    on_exit(fn -> Session.stop(meta.session_id) end)
   end
 
   test "question overlay renders, supports single/multi-select and Enter/Esc semantics" do

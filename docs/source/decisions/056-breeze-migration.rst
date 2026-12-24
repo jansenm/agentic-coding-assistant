@@ -83,5 +83,10 @@ Consequences
   (`toggle_tool_output`, `switch_agent`, `history_prev`/`history_next`,
   `interrupt`, `abort`) and custom bindings are honored; Esc keeps the
   ExRatatui double-press semantics for stop/quit, and sent prompts feed a
-  recall history. The default `mix tui` remains ExRatatui until full parity
-  (session picker UX, real-terminal cutover gates) is complete.
+  recall history. The `/sessions` picker is a session manager now: live
+  metadata filtering (`/`), workspace/all-store scope (`a`), switch on
+  Enter, new session (`n`), Markdown/JSON export (`e`/`E`), rename (`r`)
+  and confirmed delete (`d` then `y`; the active session is protected and
+  a live non-active session is stopped before deletion). The default
+  `mix tui` remains ExRatatui until full parity (real-terminal cutover
+  gates) is complete.
