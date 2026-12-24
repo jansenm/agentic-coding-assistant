@@ -51,7 +51,9 @@ defmodule CodingAgent.Core.Session.ScratchTest do
     multi = Scratch.path(@id, "alpha")
     binding = Scratch.binding_path(@id, "binding-1", "alpha")
 
-    assert binding == Path.join([Scratch.base_dir(), "bindings", @id, "binding-1", "alpha"])
+    assert binding ==
+             Path.join([Scratch.base_dir(), ".bindings", @id, "binding-1", "alpha"])
+
     assert String.starts_with?(binding, Scratch.bindings_root(@id) <> "/")
     refute String.starts_with?(binding, legacy <> "/")
     refute String.starts_with?(binding, multi <> "/")
@@ -64,12 +66,22 @@ defmodule CodingAgent.Core.Session.ScratchTest do
     refute File.dir?(Scratch.bindings_root(@id))
   end
 
-  test "path segments reject traversal and separators" do
-    for bad <- ["", ".", "..", "../evil", "a/b", "a\\b", "a" <> <<0>>] do
+  test "path segments reject traversal, separators and the reserved namespace" do
+    for bad <- ["", ".", "..", ".bindings", "../evil", "a/b", "a\\b", "a" <> <<0>>] do
       assert_raise ArgumentError, fn -> Scratch.path(@id, bad) end
     end
 
     assert_raise ArgumentError, fn -> Scratch.path("../session") end
+  end
+
+  test "a session named bindings cannot collide with the binding scratch namespace" do
+    assert Scratch.valid_segment?("bindings")
+    refute Scratch.valid_segment?(".bindings")
+    assert Scratch.path("bindings") == Path.join(Scratch.base_dir(), "bindings")
+    refute String.starts_with?(Scratch.bindings_root("bindings"), Scratch.path("bindings"))
+
+    assert Scratch.bindings_root("bindings") ==
+             Path.join([Scratch.base_dir(), ".bindings", "bindings"])
   end
 
   test "ensure creates the directory (idempotent), remove drops it", %{dir: dir} do

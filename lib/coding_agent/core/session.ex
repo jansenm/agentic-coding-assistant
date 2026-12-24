@@ -4377,53 +4377,72 @@ defmodule CodingAgent.Core.Session do
   # the queue are process-local, and the test seam is a closure that
   # must never be serialized (Store.restore clears them too, belt and
   # braces for snapshots written by an older build).
-  defp persist_fork(fork_state, source_id) do
-    {result, started_pid} =
-      try do
-        case Store.save(fork_state) do
-          :ok ->
-            case resume(fork_state,
-                   test_mode: fork_state.test_mode,
-                   interactive: fork_state.interactive
-                 ) do
-              {:ok, pid} ->
-                case live_fork_state(fork_state) do
-                  {:ok, live} ->
-                    case {Store.save(live), Store.copy_display(source_id, fork_state.id)} do
-                      {:ok, :ok} ->
-                        {{:ok, live}, pid}
+  @doc false
+  def debug_persist_fork(fork_state, source_id, copy_display_fun)
+      when is_function(copy_display_fun, 2) do
+    persist_fork(fork_state, source_id, copy_display_fun)
+  end
 
-                      {{:error, reason}, _} ->
-                        {{:error, reason}, pid}
+  defp persist_fork(fork_state, source_id),
+    do: persist_fork(fork_state, source_id, &Store.copy_display/2)
 
-                      {_, {:error, reason}} ->
-                        {{:error, reason}, pid}
-                    end
+  defp persist_fork(fork_state, source_id, copy_display_fun) do
+    case save_and_start_fork(fork_state) do
+      {:ok, pid} ->
+        result =
+          try do
+            finalize_fork(fork_state, source_id, copy_display_fun)
+          rescue
+            error -> {:error, {:fork_failed, Exception.message(error)}}
+          catch
+            kind, reason -> {:error, {:fork_failed, {kind, reason}}}
+          end
 
-                  {:error, reason} ->
-                    {{:error, reason}, pid}
-                end
-
-              {:error, reason} ->
-                {{:error, reason}, nil}
-            end
+        case result do
+          {:ok, live} ->
+            {:ok, live}
 
           {:error, reason} ->
-            {{:error, reason}, nil}
+            cleanup_fork(fork_state, pid)
+            {:error, reason}
         end
-      rescue
-        error -> {{:error, {:fork_failed, Exception.message(error)}}, nil}
-      catch
-        kind, reason -> {{:error, {:fork_failed, {kind, reason}}}, nil}
-      end
-
-    case result do
-      {:ok, live} ->
-        {:ok, live}
 
       {:error, reason} ->
-        cleanup_fork(fork_state, started_pid)
+        cleanup_fork(fork_state, nil)
         {:error, reason}
+    end
+  end
+
+  # Only the save + start step is wrapped here. Once resume/2 returned a pid,
+  # the caller's finalize block catches its own errors WITH the pid in hand
+  # so a late exception can still stop the started process in cleanup_fork/2.
+  defp save_and_start_fork(fork_state) do
+    try do
+      case Store.save(fork_state) do
+        :ok ->
+          case resume(fork_state,
+                 test_mode: fork_state.test_mode,
+                 interactive: fork_state.interactive
+               ) do
+            {:ok, pid} -> {:ok, pid}
+            {:error, reason} -> {:error, reason}
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    rescue
+      error -> {:error, {:fork_failed, Exception.message(error)}}
+    catch
+      kind, reason -> {:error, {:fork_failed, {kind, reason}}}
+    end
+  end
+
+  defp finalize_fork(fork_state, source_id, copy_display_fun) do
+    with {:ok, live} <- live_fork_state(fork_state),
+         :ok <- Store.save(live),
+         :ok <- copy_display_fun.(source_id, fork_state.id) do
+      {:ok, live}
     end
   end
 

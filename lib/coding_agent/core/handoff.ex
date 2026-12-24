@@ -174,7 +174,7 @@ defmodule CodingAgent.Core.Handoff do
         delivered_session_id: nil
       }
 
-      with :ok <- Store.put_handoff(artifact) do
+      with :ok <- Store.insert_handoff(artifact) do
         {:ok, artifact}
       end
     end
@@ -299,8 +299,28 @@ defmodule CodingAgent.Core.Handoff do
     with {:ok, artifact} <- get(id),
          :ok <- deliverable(artifact),
          :ok <- ensure_new_session_id(new_id),
-         {:ok, state, meta} <- Transition.handoff(artifact, opts) do
+         :ok <- reserve_artifact(id) do
+      case deliver_reserved(artifact, opts) do
+        {:ok, live} ->
+          {:ok, live}
+
+        {:error, reason} ->
+          _ = Store.release_handoff(id)
+          {:error, reason}
+      end
+    end
+  end
+
+  defp deliver_reserved(artifact, opts) do
+    with {:ok, state, meta} <- Transition.handoff(artifact, opts) do
       persist_and_start(state, artifact, meta, opts)
+    end
+  end
+
+  defp reserve_artifact(id) do
+    case Store.reserve_handoff(id) do
+      :ok -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -323,8 +343,10 @@ defmodule CodingAgent.Core.Handoff do
   end
 
   defp deliverable(%Artifact{status: :reviewed}), do: :ok
+  defp deliverable(%Artifact{status: :delivering}), do: {:error, :delivery_in_progress}
   defp deliverable(%Artifact{status: status}), do: {:error, {:not_reviewed, status}}
 
+  defp ensure_not_delivered(%Artifact{status: :delivering}), do: {:error, :delivery_in_progress}
   defp ensure_not_delivered(%Artifact{delivered_session_id: nil}), do: :ok
   defp ensure_not_delivered(%Artifact{}), do: {:error, :already_delivered}
 
@@ -482,16 +504,21 @@ defmodule CodingAgent.Core.Handoff do
   end
 
   defp mark_delivered(artifact, session_id, meta) do
-    updated = %{
-      artifact
-      | delivered_session_id: session_id,
-        target_workspace_root: meta.workspace_root,
-        updated_at: DateTime.utc_now()
-    }
+    now = DateTime.utc_now()
 
-    case Store.put_handoff(updated) do
-      :ok -> {:ok, updated}
-      {:error, reason} -> {:error, reason}
+    case Store.complete_handoff(artifact.id, session_id, meta.workspace_root, now) do
+      :ok ->
+        {:ok,
+         %{
+           artifact
+           | status: :reviewed,
+             delivered_session_id: session_id,
+             target_workspace_root: meta.workspace_root,
+             updated_at: now
+         }}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

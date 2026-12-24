@@ -9,7 +9,7 @@ defmodule CodingAgent.Core.HandoffTest do
   alias CodingAgent.Core.Handoff.Artifact
   alias CodingAgent.Core.Session
   alias CodingAgent.Core.Session.{Export, Scratch, State, Store, Timing, Usage}
-  alias CodingAgent.Core.Workspace.{Sandbox, WriterLock}
+  alias CodingAgent.Core.Workspace.{Lifecycle, Sandbox, WriterLock}
 
   defp root!(name), do: CodingAgent.TestScope.root!(name)
 
@@ -623,6 +623,208 @@ defmodule CodingAgent.Core.HandoffTest do
     assert :ok = Handoff.delete_for_workspace(target.ws_root)
     assert {:error, :enoent} = Handoff.get(reviewed2.id)
     assert {:ok, _} = Store.load(delivered2.id)
+  end
+
+  test "draft/2 refuses an explicit id that collides with a draft or delivered artifact" do
+    source = workspace_fixture("handoff-id-collision-source", "source")
+    target = workspace_fixture("handoff-id-collision-target", "target")
+    source_id = "handoff-id-collision-source-#{System.unique_integer([:positive])}"
+    start_session(source_id, source.workspace, source.sandboxes)
+
+    fixed_id = "handoff-fixed-#{System.unique_integer([:positive])}"
+
+    assert {:ok, draft} =
+             Handoff.draft(source_id,
+               id: fixed_id,
+               title: "Original draft",
+               content: "# Handoff\n\n## Goal / Task\nORIGINAL\n"
+             )
+
+    assert draft.id == fixed_id
+
+    assert {:error, :exists} =
+             Handoff.draft(source_id,
+               id: fixed_id,
+               title: "Overwrite",
+               content: "# Handoff\n\n## Goal / Task\nOVERWRITE\n"
+             )
+
+    assert {:ok, unchanged} = Handoff.get(fixed_id)
+    assert unchanged.title == "Original draft"
+    assert unchanged.content =~ "ORIGINAL"
+
+    assert {:ok, _reviewed} =
+             Handoff.review(fixed_id, target_project: "target")
+
+    assert {:ok, delivered} =
+             Handoff.deliver(fixed_id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               model: "openai:gpt-4o",
+               test_mode: true
+             )
+
+    on_exit(fn -> Session.stop(delivered.id) end)
+
+    assert {:error, :exists} =
+             Handoff.draft(source_id,
+               id: fixed_id,
+               title: "Overwrite delivered",
+               content: "# Handoff\n\n## Goal / Task\nOVERWRITE-DELIVERED\n"
+             )
+
+    assert {:ok, delivered_artifact} = Handoff.get(fixed_id)
+    assert delivered_artifact.delivered_session_id == delivered.id
+    assert delivered_artifact.status == :reviewed
+    assert delivered_artifact.content =~ "ORIGINAL"
+  end
+
+  test "concurrent deliveries reserve the artifact once" do
+    source = workspace_fixture("handoff-parallel-source", "source")
+    target_a = workspace_fixture("handoff-parallel-target-a", "target")
+    target_b = workspace_fixture("handoff-parallel-target-b", "target")
+    source_id = "handoff-parallel-source-#{System.unique_integer([:positive])}"
+    start_session(source_id, source.workspace, source.sandboxes)
+
+    reviewed =
+      fixture_reviewed_artifact(source_id,
+        title: "Parallel delivery",
+        target_project: "target",
+        content: "# Handoff\n\n## Goal / Task\nPARALLEL\n"
+      )
+
+    targets = [{target_a, "a"}, {target_b, "b"}]
+
+    tasks =
+      Enum.map(targets, fn {target, suffix} ->
+        Task.async(fn ->
+          Handoff.deliver(reviewed.id,
+            id: "handoff-parallel-child-#{suffix}-#{System.unique_integer([:positive])}",
+            workspace: target.workspace,
+            sandboxes: target.sandboxes,
+            model: "openai:gpt-4o",
+            test_mode: true
+          )
+        end)
+      end)
+
+    results = Task.await_many(tasks, 5_000)
+    winners = for {:ok, state} <- results, do: state
+    errors = for {:error, reason} <- results, do: reason
+
+    assert length(winners) == 1
+    assert length(errors) == 1
+    assert hd(errors) in [:delivery_in_progress, :already_delivered]
+
+    [winner] = winners
+    on_exit(fn -> Session.stop(winner.id) end)
+
+    assert {:ok, artifact} = Handoff.get(reviewed.id)
+    assert artifact.status == :reviewed
+    assert artifact.delivered_session_id == winner.id
+    assert artifact.target_workspace_root == State.workspace_root(winner)
+
+    winner_root = State.workspace_root(winner)
+
+    for {target, _suffix} <- targets do
+      if Path.expand(target.ws_root) == winner_root do
+        assert Enum.any?(Store.list_in(target.workspace), &(&1.id == winner.id))
+      else
+        assert Store.list_in(target.workspace) == []
+      end
+    end
+  end
+
+  test "handoff rejects a malformed non-empty shape instead of the single-root fallback" do
+    source = workspace_fixture("handoff-bad-shape-source", "source")
+    source_id = "handoff-bad-shape-source-#{System.unique_integer([:positive])}"
+    start_session(source_id, source.workspace, source.sandboxes)
+
+    reviewed =
+      fixture_reviewed_artifact(source_id,
+        title: "Bad shape",
+        target_project: "target",
+        content: "# Handoff\n\n## Goal / Task\nBAD-SHAPE\n"
+      )
+
+    target_root =
+      CodingAgent.TestScope.declare_window!(root!("handoff-bad-shape-target"))
+
+    File.mkdir_p!(target_root)
+
+    workspace =
+      Workspace.new(
+        name: "bad-shape@topic",
+        project: "target",
+        topic: "topic",
+        root: target_root,
+        shape: ["not-a-map"],
+        members: []
+      )
+
+    sandbox =
+      Sandbox.from_root(target_root,
+        id: "local",
+        repo: "local",
+        member: "local",
+        name: "local",
+        ownership: "owned"
+      )
+
+    assert {:error, {:invalid_target, :unknown_workspace_shape}} =
+             Handoff.deliver(reviewed.id,
+               workspace: workspace,
+               sandboxes: [sandbox],
+               model: "openai:gpt-4o",
+               test_mode: true
+             )
+
+    assert {:ok, artifact} = Handoff.get(reviewed.id)
+    assert artifact.status == :reviewed
+    assert artifact.delivered_session_id == nil
+  end
+
+  test "workspace lifecycle purge stops live sessions and removes source handoffs" do
+    source = workspace_fixture("handoff-lifecycle-source", "source")
+    target = workspace_fixture("handoff-lifecycle-target", "target")
+    source_id = "handoff-lifecycle-source-#{System.unique_integer([:positive])}"
+    start_session(source_id, source.workspace, source.sandboxes)
+    {:ok, source_state} = Session.state(source_id)
+    :ok = Store.save(source_state)
+
+    {:ok, draft} =
+      Handoff.draft(source_id,
+        title: "Lifecycle draft",
+        content: "# Handoff\n\n## Goal / Task\nLIFECYCLE-DRAFT\n"
+      )
+
+    reviewed =
+      fixture_reviewed_artifact(source_id,
+        title: "Lifecycle delivery",
+        target_project: "target",
+        content: "# Handoff\n\n## Goal / Task\nLIFECYCLE-DELIVERED\n"
+      )
+
+    assert {:ok, delivered} =
+             Handoff.deliver(reviewed.id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               model: "openai:gpt-4o",
+               test_mode: true
+             )
+
+    on_exit(fn -> Session.stop(delivered.id) end)
+
+    assert {:ok, %{sessions: sessions, handoffs: handoffs}} =
+             Lifecycle.purge_deleted(source.workspace)
+
+    assert sessions == 1
+    assert handoffs == 2
+    assert {:error, :not_found} = Session.state(source_id)
+    assert {:error, :enoent} = Store.load(source_id)
+    assert {:error, :enoent} = Handoff.get(draft.id)
+    assert {:error, :enoent} = Handoff.get(reviewed.id)
+    assert {:ok, _} = Store.load(delivered.id)
   end
 
   test "renaming a session re-keys handoff source and delivery references" do

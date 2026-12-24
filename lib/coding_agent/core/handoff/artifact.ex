@@ -11,7 +11,7 @@ defmodule CodingAgent.Core.Handoff.Artifact do
   payload delivered into the target session; lineage fields are metadata.
   """
 
-  @type status :: :draft | :reviewed
+  @type status :: :draft | :reviewed | :delivering
 
   @type t :: %__MODULE__{
           id: String.t(),

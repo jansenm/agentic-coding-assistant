@@ -974,7 +974,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
       # touch the store (open runs the migrations)
       assert [] = Store.list()
 
-      assert {:ok, 6} = Store.debug_user_version()
+      assert {:ok, 7} = Store.debug_user_version()
     end
 
     test "an unversioned store is migrated up and stamped" do
@@ -986,7 +986,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
 
       # next open sees 0 < target and runs the (idempotent) migrations
       assert [%{id: ^id}] = Store.list()
-      assert {:ok, 6} = Store.debug_user_version()
+      assert {:ok, 7} = Store.debug_user_version()
       assert {:ok, _} = Store.load(id)
     end
 
@@ -996,7 +996,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
 
       :ok = Store.debug_set_user_version(999)
 
-      assert {:error, {:store_open_failed, {:store_schema_too_new, 999, 6}}} =
+      assert {:error, {:store_open_failed, {:store_schema_too_new, 999, 7}}} =
                Store.load(id)
     end
 

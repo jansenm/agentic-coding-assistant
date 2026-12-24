@@ -73,6 +73,19 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
     })
   end
 
+  @doc """
+  Atomically claims `roots` for a NEW session id. Unlike `claim/4`, an
+  existing registration under `session_id` is never replaced: it returns
+  `{:error, :exists}` so Fork/Handoff cannot clobber a live session's lock
+  before the caller's session-id collision check runs.
+  """
+  @spec claim_new(String.t(), [String.t()], pid() | nil) ::
+          :ok | {:error, :exists | {:conflict, [map()]} | term()}
+  def claim_new(session_id, roots, pid \\ nil)
+      when is_binary(session_id) and is_list(roots) do
+    call({:claim_new, session_id, normalize_roots(roots), pid})
+  end
+
   @doc "Removes `session_id` from every sandbox it owns."
   @spec release(String.t()) :: :ok | {:error, term()}
   def release(session_id) when is_binary(session_id), do: call({:release, session_id})
@@ -102,6 +115,10 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
   @spec reset() :: :ok | {:error, term()}
   def reset, do: call(:reset)
 
+  @doc false
+  @spec snapshot() :: {:ok, [{String.t(), [String.t()], pid() | nil}]} | {:error, term()}
+  def snapshot, do: call(:snapshot)
+
   defp call(message) do
     GenServer.call(@name, message)
   catch
@@ -117,7 +134,7 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
         if alive_or_unmonitored?(pid) do
           put_session(acc, session_id, MapSet.new(roots), pid, false)
         else
-          :ets.delete(Table.table(), session_id)
+          table_delete(session_id)
           acc
         end
       end)
@@ -136,13 +153,36 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
   def handle_call({:claim, session_id, roots, pid, except}, _from, state) do
     root_set = MapSet.new(roots)
 
-    case conflicts_for(state.sessions, roots, except) do
-      [] ->
-        state = put_session(state, session_id, root_set, pid, true)
-        {:reply, :ok, state}
+    cond do
+      Map.has_key?(state.sessions, session_id) and session_id != except ->
+        # A claim may replace a session's OWN entry (Move passes itself as
+        # :except), but must never silently steal another session's id.
+        {:reply, {:error, :exists}, state}
 
-      conflicts ->
-        {:reply, {:error, {:conflict, conflicts}}, state}
+      true ->
+        case conflicts_for(state.sessions, roots, except) do
+          [] ->
+            state = put_session(state, session_id, root_set, pid, true)
+            {:reply, :ok, state}
+
+          conflicts ->
+            {:reply, {:error, {:conflict, conflicts}}, state}
+        end
+    end
+  end
+
+  def handle_call({:claim_new, session_id, roots, pid}, _from, state) do
+    if Map.has_key?(state.sessions, session_id) do
+      {:reply, {:error, :exists}, state}
+    else
+      case conflicts_for(state.sessions, roots, nil) do
+        [] ->
+          state = put_session(state, session_id, MapSet.new(roots), pid, true)
+          {:reply, :ok, state}
+
+        conflicts ->
+          {:reply, {:error, {:conflict, conflicts}}, state}
+      end
     end
   end
 
@@ -168,8 +208,8 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
             monitors: monitors
         }
 
-        :ets.delete(Table.table(), old_id)
-        :ets.insert(Table.table(), {new_id, MapSet.to_list(roots), pid})
+        table_delete(old_id)
+        table_insert({new_id, MapSet.to_list(roots), pid})
         {:reply, :ok, new_state}
     end
   end
@@ -182,9 +222,18 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
     {:reply, {:ok, writers_for(state.sessions, root)}, state}
   end
 
+  def handle_call(:snapshot, _from, state) do
+    entries =
+      Enum.map(state.sessions, fn {session_id, %{roots: roots, pid: pid}} ->
+        {session_id, MapSet.to_list(roots), pid}
+      end)
+
+    {:reply, {:ok, entries}, state}
+  end
+
   def handle_call(:reset, _from, state) do
     Enum.each(Map.keys(state.monitors), &Process.demonitor(&1, [:flush]))
-    :ets.delete_all_objects(Table.table())
+    table_clear()
     {:reply, :ok, %{sessions: %{}, monitors: %{}}}
   end
 
@@ -198,7 +247,7 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
         sessions =
           case Map.get(state.sessions, session_id) do
             %{monitor: ^ref} ->
-              :ets.delete(Table.table(), session_id)
+              table_delete(session_id)
               Map.delete(state.sessions, session_id)
 
             _ ->
@@ -251,7 +300,7 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
     }
 
     if persist? do
-      :ets.insert(Table.table(), {session_id, MapSet.to_list(root_set), pid})
+      table_insert({session_id, MapSet.to_list(root_set), pid})
     end
 
     state
@@ -286,7 +335,7 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
   defp demonitor_existing(monitors, _existing), do: monitors
 
   defp drop_session(state, session_id) do
-    :ets.delete(Table.table(), session_id)
+    table_delete(session_id)
 
     case Map.pop(state.sessions, session_id) do
       {nil, _sessions} ->
@@ -299,6 +348,31 @@ defmodule CodingAgent.Core.Workspace.WriterLock do
         Process.demonitor(ref, [:flush])
         %{state | sessions: sessions, monitors: Map.delete(state.monitors, ref)}
     end
+  end
+
+  # The mirror table can disappear briefly while its owner restarts. A
+  # missed write is fine: WriterLock keeps the authoritative state and the
+  # Table process repopulates from snapshot/0 on restart. Never let a
+  # missing table crash a lock operation.
+  defp table_insert(entry) do
+    :ets.insert(Table.table(), entry)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp table_delete(key) do
+    :ets.delete(Table.table(), key)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp table_clear do
+    :ets.delete_all_objects(Table.table())
+    :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   defp normalize_roots(roots) do

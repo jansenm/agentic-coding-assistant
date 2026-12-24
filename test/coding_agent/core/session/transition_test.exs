@@ -575,7 +575,7 @@ defmodule CodingAgent.Core.Session.TransitionTest do
 
     assert String.starts_with?(
              scratch,
-             Path.join([Scratch.base_dir(), "bindings", id])
+             Path.join([Scratch.base_dir(), ".bindings", id])
            )
 
     refute String.starts_with?(scratch, Scratch.path(id) <> "/")
@@ -773,7 +773,7 @@ defmodule CodingAgent.Core.Session.TransitionTest do
 
     assert String.starts_with?(
              scratch,
-             Path.join([Scratch.base_dir(), "bindings", id])
+             Path.join([Scratch.base_dir(), ".bindings", id])
            )
 
     refute String.starts_with?(scratch, Scratch.path(id) <> "/")
@@ -948,6 +948,231 @@ defmodule CodingAgent.Core.Session.TransitionTest do
     assert length(current.bindings) == 1
     assert_writer(source.alpha_root, id)
     refute_writer(target.alpha_root, id)
+  end
+
+  test "move accepts a borrowed member outside the workspace root when the shape matches" do
+    source_root = CodingAgent.TestScope.declare_window!(root!("borrowed-source"))
+    target_root = CodingAgent.TestScope.declare_window!(root!("borrowed-target"))
+    ext_root = root!("borrowed-ext")
+    File.mkdir_p!(Path.join(source_root, "owned"))
+    File.mkdir_p!(Path.join(target_root, "owned"))
+    File.mkdir_p!(ext_root)
+
+    borrowed_shape = [
+      %{
+        "name" => "owned",
+        "repo_identity" => "github.com/example/owned",
+        "ownership" => "owned",
+        "role" => nil,
+        "location" => "owned"
+      },
+      %{
+        "name" => "ext",
+        "repo_identity" => "github.com/example/ext",
+        "ownership" => "borrowed",
+        "role" => nil,
+        "location" => Path.expand(ext_root)
+      }
+    ]
+
+    source_workspace =
+      Workspace.new(
+        name: "borrowed-source@topic",
+        project: "demo",
+        topic: "topic",
+        root: source_root,
+        shape: borrowed_shape,
+        members: []
+      )
+
+    target_workspace =
+      Workspace.new(
+        name: "borrowed-target@topic",
+        project: "demo",
+        topic: "topic",
+        root: target_root,
+        shape: borrowed_shape,
+        members: []
+      )
+
+    source_sandboxes = [
+      Sandbox.from_root(Path.join(source_root, "owned"),
+        id: "owned",
+        repo: "owned",
+        member: "owned",
+        name: "owned",
+        ownership: "owned"
+      ),
+      Sandbox.from_root(ext_root,
+        id: "ext",
+        repo: "ext",
+        member: "ext",
+        name: "ext",
+        ownership: "borrowed"
+      )
+    ]
+
+    target_sandboxes = [
+      Sandbox.from_root(Path.join(target_root, "owned"),
+        id: "owned",
+        repo: "owned",
+        member: "owned",
+        name: "owned",
+        ownership: "owned"
+      ),
+      hd(tl(source_sandboxes))
+    ]
+
+    id = "borrowed-move-#{System.unique_integer([:positive])}"
+    start_session(id, source_workspace, source_sandboxes)
+
+    assert {:ok, moved} =
+             Session.move(id,
+               workspace: target_workspace,
+               sandboxes: target_sandboxes,
+               on_dirty: :allow
+             )
+
+    assert State.workspace_root(moved) == Path.expand(target_root)
+    assert State.sandbox(moved, "ext").root == Path.expand(ext_root)
+    assert State.sandbox(moved, "ext").ownership == "borrowed"
+
+    :ok = Session.stop(id)
+
+    assert {:ok, forked} =
+             Session.fork(id,
+               workspace: source_workspace,
+               sandboxes: source_sandboxes,
+               on_dirty: :allow
+             )
+
+    on_exit(fn -> Session.stop(forked.id) end)
+    assert State.sandbox(forked, "ext").root == Path.expand(ext_root)
+  end
+
+  test "live fork id collision preserves source and existing session writer locks" do
+    source = workspace_fixture("fork-live-collision-source")
+    target = workspace_fixture("fork-live-collision-target")
+    other = workspace_fixture("fork-live-collision-other")
+    id = "fork-collision-source-#{System.unique_integer([:positive])}"
+    existing = "fork-collision-existing-#{System.unique_integer([:positive])}"
+    start_session(id, source.workspace, source.sandboxes)
+    start_session(existing, other.workspace, other.sandboxes)
+
+    assert_writer(source.alpha_root, id)
+    assert_writer(other.alpha_root, existing)
+
+    assert {:error, :exists} =
+             Session.fork(id,
+               id: existing,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    assert_writer(source.alpha_root, id)
+    assert_writer(other.alpha_root, existing)
+    refute_writer(target.alpha_root, existing)
+    refute_writer(target.alpha_root, id)
+    assert {:ok, _} = Session.state(id)
+    assert {:ok, _} = Session.state(existing)
+
+    assert {:error, :exists} =
+             Session.fork(id,
+               id: id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    assert_writer(source.alpha_root, id)
+    refute_writer(target.alpha_root, id)
+  end
+
+  test "fork cleanup stops a started process when an exception happens after resume" do
+    source = workspace_fixture("fork-late-error-source")
+    target = workspace_fixture("fork-late-error-target")
+    id = "fork-late-error-source-#{System.unique_integer([:positive])}"
+    fork_id = "fork-late-error-child-#{System.unique_integer([:positive])}"
+    start_session(id, source.workspace, source.sandboxes)
+
+    {:ok, state} = Session.state(id)
+
+    assert {:ok, fork_state, _meta} =
+             Transition.fork(state,
+               id: fork_id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    on_exit(fn ->
+      WriterLock.release(fork_id)
+      Session.stop(fork_id)
+    end)
+
+    assert_writer(target.alpha_root, fork_id)
+
+    assert {:error, {:fork_failed, "boom"}} =
+             Session.debug_persist_fork(fork_state, id, fn _, _ -> raise "boom" end)
+
+    assert {:error, :enoent} = Store.load(fork_id)
+    assert {:error, :not_found} = Session.state(fork_id)
+    refute_writer(target.alpha_root, fork_id)
+  end
+
+  test "store rename/delete carries binding-scoped scratch after a move" do
+    source = workspace_fixture("rename-binding-scratch-source")
+    target = workspace_fixture("rename-binding-scratch-target")
+    id = "rename-binding-#{System.unique_integer([:positive])}"
+    new_id = id <> "-renamed"
+    start_session(id, source.workspace, source.sandboxes)
+
+    assert {:ok, moved} =
+             Session.move(id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               on_dirty: :allow
+             )
+
+    old_scratch = State.sandbox(moved, "alpha").scratch
+    on_exit(fn -> Scratch.remove_session(new_id) end)
+    File.mkdir_p!(old_scratch)
+    :ok = Session.stop(id)
+
+    assert {:ok, ^new_id} = Store.rename(id, new_id)
+    assert {:ok, stored} = Store.load(new_id)
+    new_scratch = State.sandbox(stored, "alpha").scratch
+    assert new_scratch != old_scratch
+    assert File.dir?(new_scratch)
+    refute File.dir?(old_scratch)
+
+    :ok = Store.delete(new_id)
+    refute File.dir?(new_scratch)
+  end
+
+  test "writer lock table restart repopulates its mirror from the running registry" do
+    root = root!("writer-lock-table-#{System.unique_integer([:positive])}")
+    on_exit(fn -> WriterLock.release("table-recover") end)
+    :ok = WriterLock.set_owners("table-recover", [root], self())
+
+    table = CodingAgent.Core.Workspace.WriterLock.Table
+    old_table = Process.whereis(table)
+    ref = Process.monitor(old_table)
+    Process.exit(old_table, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^old_table, _reason}, 2_000
+    assert wait_until(fn -> Process.whereis(table) not in [nil, old_table] end)
+
+    assert wait_until(fn ->
+             :ets.lookup(WriterLock.Table.table(), "table-recover") != []
+           end)
+
+    old_lock = Process.whereis(WriterLock)
+    lock_ref = Process.monitor(old_lock)
+    Process.exit(old_lock, :kill)
+    assert_receive {:DOWN, ^lock_ref, :process, ^old_lock, _reason}, 2_000
+    assert wait_until(fn -> Process.whereis(WriterLock) not in [nil, old_lock] end)
+    assert wait_until(fn -> WriterLock.writers(root) == {:ok, ["table-recover"]} end)
   end
 
   defp message_text(%ReqLLM.Message{content: content}) when is_binary(content), do: content

@@ -8,6 +8,7 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
   import ExUnit.CaptureLog
 
   alias CodingAgent.Core.{Handoff, Workspace}
+  alias CodingAgent.Core.Handoff.Artifact
   alias CodingAgent.Core.Session.{State, Store}
   alias CodingAgent.Core.Workspace.Reaper
   alias ReqLLM.Context
@@ -227,10 +228,91 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     t2 = DateTime.add(six_days, 1, :hour)
     assert Reaper.run(now: t2, grace_ms: week) == %{sessions: 0, handoffs: 0, pending: 1}
     t3 = DateTime.add(t2, 7 * 24 * 60 * 60, :second)
-    assert Reaper.run(now: t3, grace_ms: week) == %{sessions: 1, handoffs: 1, pending: 0}
+    assert Reaper.run(now: t3, grace_ms: week) == %{sessions: 1, handoffs: 0, pending: 0}
     assert {:error, :enoent} = Store.load(id)
     assert {:error, :enoent} = Handoff.get(artifact.id)
     assert {:ok, []} = Store.list_missing_workspaces()
+  end
+
+  test "legacy rootless orphan artifacts wait for the grace period before deletion" do
+    now = ~U[2026-01-01 00:00:00Z]
+
+    artifact = %Artifact{
+      id: "legacy-orphan-#{System.unique_integer([:positive])}",
+      source_session_id: "gone-session-#{System.unique_integer([:positive])}",
+      source_workspace: "deleted-workspace",
+      source_workspace_root: nil,
+      source_project: nil,
+      target_project: nil,
+      target_workspace_root: nil,
+      title: "Legacy orphan",
+      content: "# Handoff\n\n## Goal / Task\nLEGACY-ORPHAN\n",
+      status: :reviewed,
+      created_at: now,
+      updated_at: now,
+      reviewed_at: now,
+      delivered_session_id: nil
+    }
+
+    :ok = Store.put_handoff(artifact)
+
+    week = 7 * 24 * 60 * 60 * 1000
+    t0 = ~U[2026-01-02 00:00:00Z]
+
+    first = Reaper.run(now: t0, grace_ms: week)
+    assert first == %{sessions: 0, handoffs: 0, pending: 1}
+    assert {:ok, _} = Handoff.get(artifact.id)
+
+    assert {:ok, [%{id: id, first_seen: seen}]} = Store.list_missing_handoffs()
+    assert id == artifact.id
+    assert DateTime.compare(seen, t0) == :eq
+
+    six_days = DateTime.add(t0, 6 * 24 * 60 * 60, :second)
+
+    assert Reaper.run(now: six_days, grace_ms: week) ==
+             %{sessions: 0, handoffs: 0, pending: 1}
+
+    assert {:ok, _} = Handoff.get(artifact.id)
+
+    after_grace = DateTime.add(t0, 7 * 24 * 60 * 60, :second)
+
+    assert Reaper.run(now: after_grace, grace_ms: week) ==
+             %{sessions: 0, handoffs: 1, pending: 0}
+
+    assert {:error, :enoent} = Handoff.get(artifact.id)
+    assert {:ok, []} = Store.list_missing_handoffs()
+  end
+
+  test "a liveness lookup failure aborts the destructive pass" do
+    dir = dir!("liveness-error")
+    id = "reaper-liveness-#{System.unique_integer([:positive])}"
+    st = state(id, dir)
+    :ok = Store.save(st)
+
+    {:ok, artifact} =
+      Handoff.draft_from_state(st,
+        title: "Liveness",
+        content: "# Handoff\n\n## Goal / Task\nLIVENESS\n"
+      )
+
+    File.rm_rf!(dir)
+
+    t0 = ~U[2026-01-01 00:00:00Z]
+
+    assert Reaper.run(
+             now: t0,
+             grace_ms: 0,
+             live?: fn _ -> raise "registry unavailable" end
+           ) == %{sessions: 0, handoffs: 0, pending: 0}
+
+    assert {:ok, _} = Store.load(id)
+    assert {:ok, _} = Handoff.get(artifact.id)
+    assert {:ok, [_]} = Store.list_missing_workspaces()
+
+    assert Reaper.run(now: t0, grace_ms: 0, live?: fn _ -> false end) ==
+             %{sessions: 1, handoffs: 0, pending: 0}
+
+    assert {:error, :enoent} = Store.load(id)
   end
 
   test "explicit workspace deletion and the reaper agree on the same roots" do

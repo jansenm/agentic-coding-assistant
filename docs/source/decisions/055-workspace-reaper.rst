@@ -29,7 +29,9 @@ Decision
 period:
 
 - Missing workspace roots are recorded in the store's
-  ``missing_workspaces`` table (schema v6) with ``first_seen``/``last_seen``.
+  ``missing_workspaces`` table (schema v6) with ``first_seen``/``last_seen``;
+  legacy rootless orphan handoff artifacts get their own
+  ``missing_handoffs`` tracking table (schema v7) with the same clocks.
   Nothing is deleted until the root has been continuously missing for
   ``grace_ms`` (default 7 days). If the directory reappears — a temporary
   mount or a workspace recreated from Gitspace mirrors — the tracking row
@@ -43,7 +45,13 @@ period:
   has been missing for the grace period are deleted. Artifacts related to a
   live session are skipped until a later pass. Legacy rows without roots
   fall back to the referenced session's workspace root; if all referenced
-  sessions are gone, the orphan artifact is deleted after the grace.
+  sessions are gone, the orphan artifact is tracked in ``missing_handoffs``
+  and is deleted only after the grace period, never on the first scan.
+- Result counts reflect rows actually removed: an artifact already deleted
+  by the session cascade is not counted a second time as a direct handoff
+  deletion. Session-liveness lookup failures (registry unavailable) abort
+  the destructive part of the pass instead of treating every session as
+  dead; missing-root/orphan tracking is still updated.
 - Tracking rows with no remaining store data are pruned. A store that
   cannot be listed fails safe (nothing is deleted).
 
@@ -67,4 +75,8 @@ Consequences
   the next startup/periodic pass without a Gitspace callback.
 - Existing explicit deletion APIs (``Store.delete/1``,
   ``Store.rename/2``, ``Handoff.delete_for_workspace/1``) remain the
-  immediate path when the host knows about the deletion.
+  immediate path when the host knows about the deletion. The host-facing
+  lifecycle hook is ``Core.Workspace.Lifecycle.purge_deleted/1`` (documented
+  in ADR 054): after a Gitspace workspace is deleted the host calls it to
+  stop live sessions, delete their rows and purge workspace handoffs
+  immediately.

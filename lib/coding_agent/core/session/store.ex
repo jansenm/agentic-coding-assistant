@@ -124,7 +124,7 @@ defmodule CodingAgent.Core.Session.Store do
   # of @format_version, which versions the agent-view BLOB's shape. This
   # one is stored in the DB header via `PRAGMA user_version` — the
   # idiomatic SQLite slot, no extra table.
-  @schema_version 6
+  @schema_version 7
 
   # -- Store location ---------------------------------------------------------
 
@@ -149,7 +149,8 @@ defmodule CodingAgent.Core.Session.Store do
       {3, &migrate_v3/1},
       {4, &migrate_v4/1},
       {5, &migrate_v5/1},
-      {6, &migrate_v6/1}
+      {6, &migrate_v6/1},
+      {7, &migrate_v7/1}
     ]
   end
 
@@ -222,6 +223,14 @@ defmodule CodingAgent.Core.Session.Store do
   @missing_workspaces_schema """
   CREATE TABLE IF NOT EXISTS missing_workspaces (
     root       TEXT PRIMARY KEY,
+    first_seen INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL
+  );
+  """
+
+  @missing_handoffs_schema """
+  CREATE TABLE IF NOT EXISTS missing_handoffs (
+    id         TEXT PRIMARY KEY,
     first_seen INTEGER NOT NULL,
     last_seen  INTEGER NOT NULL
   );
@@ -513,53 +522,42 @@ defmodule CodingAgent.Core.Session.Store do
 
   # -- Handoff artifacts (ADR 054) --------------------------------------------
 
+  @handoff_insert_sql """
+  INSERT INTO handoffs
+    (id, source_session_id, source_workspace, source_workspace_root,
+     source_project, target_project, target_workspace_root,
+     title, content, status, created_at, updated_at, reviewed_at,
+     delivered_session_id)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  """
+
+  @handoff_upsert_sql """
+  INSERT INTO handoffs
+    (id, source_session_id, source_workspace, source_workspace_root,
+     source_project, target_project, target_workspace_root,
+     title, content, status, created_at, updated_at, reviewed_at,
+     delivered_session_id)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET
+    source_session_id = excluded.source_session_id,
+    source_workspace = excluded.source_workspace,
+    source_workspace_root = excluded.source_workspace_root,
+    source_project = excluded.source_project,
+    target_project = excluded.target_project,
+    target_workspace_root = excluded.target_workspace_root,
+    title = excluded.title,
+    content = excluded.content,
+    status = excluded.status,
+    created_at = excluded.created_at,
+    updated_at = excluded.updated_at,
+    reviewed_at = excluded.reviewed_at,
+    delivered_session_id = excluded.delivered_session_id
+  """
+
   @doc "Creates or updates a handoff artifact."
   @spec put_handoff(Artifact.t()) :: :ok | {:error, term()}
   def put_handoff(%Artifact{} = artifact) do
-    result =
-      with_db(fn db ->
-        exec(
-          db,
-          """
-          INSERT INTO handoffs
-            (id, source_session_id, source_workspace, source_workspace_root,
-             source_project, target_project, target_workspace_root,
-             title, content, status, created_at, updated_at, reviewed_at,
-             delivered_session_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET
-            source_session_id = excluded.source_session_id,
-            source_workspace = excluded.source_workspace,
-            source_workspace_root = excluded.source_workspace_root,
-            source_project = excluded.source_project,
-            target_project = excluded.target_project,
-            target_workspace_root = excluded.target_workspace_root,
-            title = excluded.title,
-            content = excluded.content,
-            status = excluded.status,
-            created_at = excluded.created_at,
-            updated_at = excluded.updated_at,
-            reviewed_at = excluded.reviewed_at,
-            delivered_session_id = excluded.delivered_session_id
-          """,
-          [
-            artifact.id,
-            artifact.source_session_id,
-            artifact.source_workspace,
-            artifact.source_workspace_root,
-            artifact.source_project,
-            artifact.target_project,
-            artifact.target_workspace_root,
-            artifact.title,
-            artifact.content,
-            to_string(artifact.status),
-            to_ms(artifact.created_at),
-            to_ms(artifact.updated_at),
-            to_ms(artifact.reviewed_at),
-            artifact.delivered_session_id
-          ]
-        )
-      end)
+    result = with_db(fn db -> exec(db, @handoff_upsert_sql, handoff_params(artifact)) end)
 
     case result do
       :ok ->
@@ -569,6 +567,147 @@ defmodule CodingAgent.Core.Session.Store do
         Logger.warning("handoff store put failed: #{inspect(reason)}")
         {:error, reason}
     end
+  end
+
+  @doc """
+  Insert-only artifact create used by `Handoff.draft/2`. Refuses an existing
+  id, including a draft or delivered artifact, instead of overwriting it.
+  """
+  @spec insert_handoff(Artifact.t()) :: :ok | {:error, term()}
+  def insert_handoff(%Artifact{} = artifact) do
+    result =
+      with_db(fn db ->
+        case fetch_one(db, "SELECT 1 FROM handoffs WHERE id = ?", [artifact.id]) do
+          {:ok, nil} -> exec(db, @handoff_insert_sql, handoff_params(artifact))
+          {:ok, _row} -> {:error, :exists}
+          {:error, reason} -> {:error, reason}
+        end
+      end)
+
+    case result do
+      :ok ->
+        :ok
+
+      {:error, :exists} ->
+        {:error, :exists}
+
+      {:error, reason} ->
+        Logger.warning("handoff store insert failed: #{inspect(reason)}")
+        {:error, reason}
+    end
+  end
+
+  defp handoff_params(%Artifact{} = artifact) do
+    [
+      artifact.id,
+      artifact.source_session_id,
+      artifact.source_workspace,
+      artifact.source_workspace_root,
+      artifact.source_project,
+      artifact.target_project,
+      artifact.target_workspace_root,
+      artifact.title,
+      artifact.content,
+      to_string(artifact.status),
+      to_ms(artifact.created_at),
+      to_ms(artifact.updated_at),
+      to_ms(artifact.reviewed_at),
+      artifact.delivered_session_id
+    ]
+  end
+
+  @doc """
+  Atomically reserves a reviewed artifact for one delivery by moving it to
+  the transient `delivering` state. A concurrent delivery gets
+  `{:error, :delivery_in_progress}` (or `:already_delivered`).
+  """
+  @spec reserve_handoff(String.t()) :: :ok | {:error, term()}
+  def reserve_handoff(id) when is_binary(id) do
+    with_db(fn db ->
+      case fetch_one(db, "SELECT status, delivered_session_id FROM handoffs WHERE id = ?", [id]) do
+        {:ok, nil} ->
+          {:error, :enoent}
+
+        {:ok, [_status, delivered]} when is_binary(delivered) and delivered != "" ->
+          {:error, :already_delivered}
+
+        {:ok, ["delivering", _]} ->
+          {:error, :delivery_in_progress}
+
+        {:ok, ["reviewed", _]} ->
+          exec(
+            db,
+            """
+            UPDATE handoffs
+            SET status = 'delivering', updated_at = ?
+            WHERE id = ? AND status = 'reviewed' AND delivered_session_id IS NULL
+            """,
+            [now_ms(), id]
+          )
+
+        {:ok, [status, _]} ->
+          case decode_handoff_status(status) do
+            {:ok, atom} -> {:error, {:not_reviewed, atom}}
+            {:error, _} -> {:error, :corrupt_handoff}
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end)
+  end
+
+  @doc "Rolls back an unfinished delivery reservation."
+  @spec release_handoff(String.t()) :: :ok | {:error, term()}
+  def release_handoff(id) when is_binary(id) do
+    with_db(fn db ->
+      exec(
+        db,
+        """
+        UPDATE handoffs
+        SET status = 'reviewed'
+        WHERE id = ? AND status = 'delivering' AND delivered_session_id IS NULL
+        """,
+        [id]
+      )
+    end)
+  end
+
+  @doc """
+  Completes a reserved delivery: marks it delivered with the target workspace
+  root and returns the status to `reviewed`. Fails if the reservation is gone.
+  """
+  @spec complete_handoff(String.t(), String.t(), String.t() | nil, DateTime.t()) ::
+          :ok | {:error, term()}
+  def complete_handoff(id, session_id, target_root, now \\ DateTime.utc_now())
+      when is_binary(id) and is_binary(session_id) do
+    with_db(fn db ->
+      case fetch_one(db, "SELECT status, delivered_session_id FROM handoffs WHERE id = ?", [id]) do
+        {:ok, nil} ->
+          {:error, :enoent}
+
+        {:ok, ["delivering", nil]} ->
+          exec(
+            db,
+            """
+            UPDATE handoffs
+            SET status = 'reviewed', delivered_session_id = ?,
+                target_workspace_root = ?, updated_at = ?
+            WHERE id = ? AND status = 'delivering' AND delivered_session_id IS NULL
+            """,
+            [session_id, target_root, to_ms(now), id]
+          )
+
+        {:ok, [_status, delivered]} when is_binary(delivered) and delivered != "" ->
+          {:error, :already_delivered}
+
+        {:ok, _} ->
+          {:error, :not_reserved}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end)
   end
 
   @doc "Loads one handoff artifact, fail-closed on missing/corrupt rows."
@@ -689,6 +828,7 @@ defmodule CodingAgent.Core.Session.Store do
 
   defp decode_handoff_status("draft"), do: {:ok, :draft}
   defp decode_handoff_status("reviewed"), do: {:ok, :reviewed}
+  defp decode_handoff_status("delivering"), do: {:ok, :delivering}
   defp decode_handoff_status(other), do: {:error, {:corrupt_handoff_status, other}}
 
   defp to_ms(nil), do: nil
@@ -764,6 +904,73 @@ defmodule CodingAgent.Core.Session.Store do
   def clear_missing_workspace(root) when is_binary(root) do
     with_db(fn db ->
       exec(db, "DELETE FROM missing_workspaces WHERE root = ?", [Path.expand(root)])
+    end)
+  end
+
+  @doc "Records a legacy rootless orphan handoff artifact as missing now."
+  @spec mark_missing_handoff(String.t(), DateTime.t()) ::
+          {:ok, %{id: String.t(), first_seen: DateTime.t(), last_seen: DateTime.t()}}
+          | {:error, term()}
+  def mark_missing_handoff(id, now \\ DateTime.utc_now()) when is_binary(id) do
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    with_db(fn db ->
+      with :ok <-
+             exec(
+               db,
+               """
+               INSERT INTO missing_handoffs (id, first_seen, last_seen)
+               VALUES (?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen
+               """,
+               [id, now_ms, now_ms]
+             ),
+           {:ok, [first_seen, last_seen]} <-
+             fetch_one(
+               db,
+               "SELECT first_seen, last_seen FROM missing_handoffs WHERE id = ?",
+               [id]
+             ),
+           {:ok, first_seen} <- from_ms(first_seen),
+           {:ok, last_seen} <- from_ms(last_seen) do
+        {:ok, %{id: id, first_seen: first_seen, last_seen: last_seen}}
+      end
+    end)
+  end
+
+  @doc "All tracked missing legacy orphan handoff artifacts."
+  @spec list_missing_handoffs() ::
+          {:ok, [%{id: String.t(), first_seen: DateTime.t(), last_seen: DateTime.t()}]}
+          | {:error, term()}
+  def list_missing_handoffs do
+    with_db(fn db ->
+      with {:ok, rows} <-
+             fetch_all(
+               db,
+               "SELECT id, first_seen, last_seen FROM missing_handoffs ORDER BY id",
+               []
+             ) do
+        Enum.reduce_while(rows, {:ok, []}, fn [id, first_seen, last_seen], {:ok, acc} ->
+          with {:ok, first_seen} <- from_ms(first_seen),
+               {:ok, last_seen} <- from_ms(last_seen) do
+            {:cont, {:ok, [%{id: id, first_seen: first_seen, last_seen: last_seen} | acc]}}
+          else
+            error -> {:halt, error}
+          end
+        end)
+        |> case do
+          {:ok, list} -> {:ok, Enum.reverse(list)}
+          error -> error
+        end
+      end
+    end)
+  end
+
+  @doc "Forgets a tracked missing orphan handoff artifact."
+  @spec clear_missing_handoff(String.t()) :: :ok | {:error, term()}
+  def clear_missing_handoff(id) when is_binary(id) do
+    with_db(fn db ->
+      exec(db, "DELETE FROM missing_handoffs WHERE id = ?", [id])
     end)
   end
 
@@ -1657,6 +1864,9 @@ defmodule CodingAgent.Core.Session.Store do
 
   # v6 tracks workspaces seen missing across scans for the grace period.
   defp migrate_v6(db), do: Sqlite3.execute(db, @missing_workspaces_schema)
+
+  # v7 tracks legacy rootless orphan handoff artifacts for the same grace.
+  defp migrate_v7(db), do: Sqlite3.execute(db, @missing_handoffs_schema)
 
   # v5 records the source/target workspace roots on handoffs so workspace
   # deletion can cascade to the stored artifacts.

@@ -16,8 +16,11 @@ defmodule CodingAgent.Core.Session.Scratch do
       EVERY sandbox, including one named ``"local"``, so a member scratch
       directory is never the parent of its siblings;
     * later bindings (after Move): a sibling namespace
-      ``<tmp>/coding-agent/bindings/<session-id>/<binding-id>/<sandbox-id>/``
-      so old and new bindings never nest inside each other.
+      ``<tmp>/coding-agent/.bindings/<session-id>/<binding-id>/<sandbox-id>/``
+      so old and new bindings never nest inside each other. The leading dot
+      keeps the namespace outside the session-id grammar (session ids start
+      with an alphanumeric), so a session literally named ``bindings`` can
+      never own or delete every binding scratch tree.
 
   Segment values are validated: empty/relative/separator-bearing ids are
   rejected instead of being joined into a path. Elixir's
@@ -33,6 +36,7 @@ defmodule CodingAgent.Core.Session.Scratch do
   """
 
   @app "coding-agent"
+  @bindings_namespace ".bindings"
 
   @doc "The parent directory of all session scratch dirs (`<tmp>/coding-agent`)."
   @spec base_dir() :: String.t()
@@ -72,9 +76,10 @@ defmodule CodingAgent.Core.Session.Scratch do
 
   The first binding keeps the historical single-sandbox/per-sandbox layout
   (compatibility); every later binding (a Move) gets a sibling namespace
-  under `<base>/bindings/<session-id>/<binding-id>/<sandbox-id>` so it is
+  under `<base>/.bindings/<session-id>/<binding-id>/<sandbox-id>` so it is
   never nested inside the legacy `<base>/<session-id>` scratch tree (a
-  single-sandbox first binding uses exactly that directory).
+  single-sandbox first binding uses exactly that directory). The leading
+  dot keeps the top-level namespace out of the valid session-id grammar.
   """
   @spec for_binding(
           String.t(),
@@ -101,7 +106,7 @@ defmodule CodingAgent.Core.Session.Scratch do
       when is_binary(id) and is_binary(binding_id) and is_binary(sandbox_id) do
     Path.join([
       base_dir(),
-      "bindings",
+      @bindings_namespace,
       validate_segment!(id, "session id"),
       validate_segment!(binding_id, "binding id"),
       validate_segment!(sandbox_id, "sandbox id")
@@ -111,7 +116,7 @@ defmodule CodingAgent.Core.Session.Scratch do
   @doc "The parent directory of all binding-scoped scratch for one session."
   @spec bindings_root(String.t()) :: String.t()
   def bindings_root(id) when is_binary(id) do
-    Path.join([base_dir(), "bindings", validate_segment!(id, "session id")])
+    Path.join([base_dir(), @bindings_namespace, validate_segment!(id, "session id")])
   end
 
   @doc "Removes a session's legacy and binding-scoped scratch trees (best effort)."
@@ -188,7 +193,7 @@ defmodule CodingAgent.Core.Session.Scratch do
   @doc "Whether a value is a safe single path segment (id validation helper)."
   @spec valid_segment?(term()) :: boolean()
   def valid_segment?(value) when is_binary(value) do
-    value not in ["", ".", ".."] and
+    value not in ["", ".", "..", @bindings_namespace] and
       not String.contains?(value, ["/", "\\", <<0>>])
   end
 
@@ -196,7 +201,7 @@ defmodule CodingAgent.Core.Session.Scratch do
 
   defp validate_segment!(value, label) do
     cond do
-      not is_binary(value) or value in ["", ".", ".."] ->
+      not is_binary(value) or value in ["", ".", "..", @bindings_namespace] ->
         raise ArgumentError,
               "#{label} must be a non-empty, non-relative path segment: #{inspect(value)}"
 

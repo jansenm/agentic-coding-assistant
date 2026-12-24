@@ -143,7 +143,7 @@ defmodule CodingAgent.Core.Session.Transition do
          :ok <- validate_target(state, workspace, sandboxes),
          :ok <- check_dirty(state, opts),
          {:ok, built} <- safe_build_transition(state, workspace, sandboxes, opts, :fork),
-         :ok <- claim_locks(new_id, sandboxes, self(), except: nil) do
+         :ok <- claim_new_locks(new_id, sandboxes, self()) do
       source_workspace = State.workspace(state) || Workspace.from_root(State.root(state))
       first = hd(built.sandboxes)
 
@@ -244,7 +244,7 @@ defmodule CodingAgent.Core.Session.Transition do
          :ok <- validate_handoff_project(artifact, workspace),
          :ok <- validate_handoff_target(workspace, sandboxes),
          {:ok, built} <- safe_build_handoff(artifact, workspace, sandboxes, new_id, opts),
-         :ok <- claim_locks(new_id, sandboxes, self(), except: nil) do
+         :ok <- claim_new_locks(new_id, sandboxes, self()) do
       first = hd(built.sandboxes)
       handoff_message = Artifact.context_message(artifact)
 
@@ -533,7 +533,7 @@ defmodule CodingAgent.Core.Session.Transition do
 
   defp validate_sandboxes_for_handoff(%Workspace{} = workspace, sandboxes) do
     ws_root = Workspace.root(workspace)
-    shape = workspace.shape || []
+    shape = workspace.shape
     members = if is_list(workspace.members), do: workspace.members, else: []
 
     with :ok <- validate_sandbox_entries(sandboxes, ws_root) do
@@ -544,11 +544,16 @@ defmodule CodingAgent.Core.Session.Transition do
             :ok
           end
 
-        members != [] ->
+        # Only a missing/empty shape may use the single-root/member
+        # fallback. A non-empty MALFORMED shape is rejected fail-closed,
+        # exactly like Move/Fork, instead of being treated as absent.
+        shape in [nil, []] and members != [] ->
           validate_sandboxes_against_members(workspace, sandboxes)
 
-        fallback_handoff_sandbox?(sandboxes, ws_root) ->
-          :ok
+        shape in [nil, []] ->
+          if fallback_handoff_sandbox?(sandboxes, ws_root),
+            do: :ok,
+            else: {:error, {:invalid_target, :unknown_workspace_shape}}
 
         true ->
           {:error, {:invalid_target, :unknown_workspace_shape}}
@@ -589,7 +594,7 @@ defmodule CodingAgent.Core.Session.Transition do
           not Scratch.valid_segment?(id) ->
             {:halt, {:error, {:invalid_target, {:invalid_sandbox_id, id}}}}
 
-          not within_root?(root, ws_root) ->
+          sandbox.ownership == "owned" and not within_root?(root, ws_root) ->
             {:halt, {:error, {:invalid_target, {:sandbox_outside_workspace, label, root}}}}
 
           MapSet.member?(ids, id) ->
@@ -766,11 +771,7 @@ defmodule CodingAgent.Core.Session.Transition do
   defp member_name(_member), do: nil
 
   defp claim_locks(session_id, sandboxes, pid, opts) do
-    roots =
-      sandboxes
-      |> Enum.map(&Sandbox.root/1)
-      |> Enum.filter(&is_binary/1)
-      |> Enum.uniq()
+    roots = lock_roots(sandboxes)
 
     case WriterLock.claim(session_id, roots, pid, except: Keyword.get(opts, :except)) do
       :ok ->
@@ -779,12 +780,43 @@ defmodule CodingAgent.Core.Session.Transition do
       {:error, :not_running} ->
         {:error, :writer_lock_unavailable}
 
+      {:error, :exists} ->
+        {:error, :exists}
+
       {:error, {:conflict, conflicts}} ->
         {:error, {:conflict, :sandbox_locked, conflicts}}
 
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  defp claim_new_locks(session_id, sandboxes, pid) do
+    roots = lock_roots(sandboxes)
+
+    case WriterLock.claim_new(session_id, roots, pid) do
+      :ok ->
+        :ok
+
+      {:error, :not_running} ->
+        {:error, :writer_lock_unavailable}
+
+      {:error, :exists} ->
+        {:error, :exists}
+
+      {:error, {:conflict, conflicts}} ->
+        {:error, {:conflict, :sandbox_locked, conflicts}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp lock_roots(sandboxes) do
+    sandboxes
+    |> Enum.map(&Sandbox.root/1)
+    |> Enum.filter(&is_binary/1)
+    |> Enum.uniq()
   end
 
   defp check_dirty(%State{} = state, opts) do

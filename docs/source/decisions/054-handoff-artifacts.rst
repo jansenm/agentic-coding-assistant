@@ -34,11 +34,13 @@ timestamps and ``delivered_session_id``.
 
 ``Core.Handoff`` owns the workflow:
 
-- ``draft/2`` (or ``draft_from_state/2``) creates a draft; the default
-  content is a structure template with Goal/Task, Current state,
-  Decisions/Constraints, Relevant repositories, Open questions/Next steps
-  and Risks/Do not. The template names repo-relative paths and forbids
-  secrets.
+- ``draft/2`` (or ``draft_from_state/2``) creates a draft with an
+  insert-only store write, so an explicit ``:id`` that already exists
+  (draft or delivered) is refused with ``{:error, :exists}`` instead of
+  overwriting it; the default content is a structure template with
+  Goal/Task, Current state, Decisions/Constraints, Relevant repositories,
+  Open questions/Next steps and Risks/Do not. The template names
+  repo-relative paths and forbids secrets.
 - ``update/2`` edits title/content/target project and resets to ``:draft``
   (any edit requires a fresh human review). ``review/2`` applies optional
   edits and marks the artifact ``:reviewed`` with ``reviewed_at``.
@@ -55,13 +57,18 @@ its result tells the model that human review/approval is still required.
 **2. Delivery requires review and starts a fresh session.**
 
 ``Core.Handoff.deliver/2`` refuses drafts (``{:error, {:not_reviewed,
-status}}``), already delivered artifacts, and colliding session ids. It
-resolves the target like Move/Fork (explicit workspace/sandboxes, target map,
-manifest or manifest path, no resolver auto-detection/fallback), validates
-the target workspace/sandbox shape/members and target project (when
-``target_project`` is set), checks target config/agent definitions
-fail-closed, and atomically claims the target sandbox roots through
-``WriterLock``.
+status}}``), already delivered artifacts, concurrent delivery reservations
+(``{:error, :delivery_in_progress}``) and colliding session ids. Before
+target validation it atomically reserves the artifact in a transient
+``delivering`` state (``Store.reserve_handoff/1``); any failure rolls the
+reservation back to ``reviewed``. It resolves the target like Move/Fork
+(explicit workspace/sandboxes, target map, manifest or manifest path, no
+resolver auto-detection/fallback), validates the target workspace/sandbox
+shape/members and target project (when ``target_project`` is set), checks
+target config/agent definitions fail-closed, and atomically claims the
+fresh target session id and sandbox roots through ``WriterLock``
+(``claim_new/4``). A malformed non-empty shape is rejected like Move/Fork;
+only an absent/empty shape may use the single-root/member fallback.
 
 The new session is built by ``Core.Session.Transition.handoff/2`` with only:
 
@@ -95,8 +102,14 @@ Consequences
   source or delivery target, ``Store.rename/2`` re-keys those references,
   and ``Core.Handoff.delete_for_workspace/1`` purges artifacts whose source
   or target workspace root matches (including legacy artifacts resolved
-  through session workspace roots). A host that deletes a Gitspace
-  workspace calls the purge (or deletes the workspace's sessions) so
-  reviewed documents do not outlive their workspace.
+  through session workspace roots).
+- Integration contract host hook: when the host/orchestrator deletes a
+  Gitspace workspace (for example after ``gitspace workspace rm``), it
+  calls ``Core.Workspace.Lifecycle.purge_deleted/1`` with the workspace
+  root. That production entry point stops live sessions attached to the
+  root, deletes their store rows (cascading artifacts), and purges the
+  workspace's handoff artifacts so reviewed documents do not outlive the
+  workspace. Coding Agent remains standalone and never reads the Gitspace
+  index; the host makes this call at the lifecycle boundary.
 - Move/Fork remain same-project/shape operations; only reviewed handoffs may
   cross project boundaries.

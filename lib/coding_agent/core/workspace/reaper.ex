@@ -19,14 +19,22 @@ defmodule CodingAgent.Core.Workspace.Reaper do
     * handoff artifacts whose source or delivered target workspace root has
       been missing for at least the grace period are deleted (skipping
       artifacts related to a live session, and falling back to session
-      workspace roots for older rows).
+      workspace roots for older rows);
+    * legacy rootless orphan artifacts (no recorded roots and no surviving
+      referenced session row) are tracked separately in `missing_handoffs`
+      and get the same grace period instead of being deleted on the first
+      scan.
 
-  First-seen timestamps live in the store (`missing_workspaces`). A root
-  that reappears before the grace expires clears its tracking entry, so a
-  temporarily unavailable mount or a workspace recreated in time loses
-  nothing. The check is deliberately path-existence based and fail-safe for
-  unreadable stores (nothing is deleted when no rows can be listed).
+  First-seen timestamps live in the store (`missing_workspaces` and
+  `missing_handoffs`). A root that reappears before the grace expires clears
+  its tracking entry, so a temporarily unavailable mount or a workspace
+  recreated in time loses nothing. The check is deliberately path-existence
+  based and fail-safe for unreadable stores (nothing is deleted when no rows
+  can be listed). Liveness lookup failures abort the destructive part of a
+  pass rather than treating every session as dead.
   """
+
+  require Logger
 
   alias CodingAgent.Core.Session.Store
 
@@ -55,7 +63,8 @@ defmodule CodingAgent.Core.Workspace.Reaper do
     * `:grace_ms` — override the configured grace period.
 
   Returns `%{sessions:, handoffs:, pending:}` where `pending` is the count
-  of missing workspace roots still inside their grace period.
+  of missing workspace roots / rootless orphan artifacts still inside their
+  grace period.
   """
   @spec run(keyword()) :: %{
           sessions: non_neg_integer(),
@@ -94,43 +103,165 @@ defmodule CodingAgent.Core.Workspace.Reaper do
     |> Enum.reject(&MapSet.member?(missing_roots, &1))
     |> Enum.each(&Store.clear_missing_workspace/1)
 
-    first_seen =
-      Enum.reduce(missing_roots, %{}, fn root, acc ->
-        case Store.mark_missing_workspace(root, DateTime.from_unix!(now_ms, :millisecond)) do
-          {:ok, %{first_seen: seen}} ->
-            Map.put(acc, root, DateTime.to_unix(seen, :millisecond))
+    first_seen = mark_missing_roots(missing_roots, now_ms)
+    eligible_roots = eligible_map(first_seen, now_ms, grace)
 
-          {:error, _} ->
-            acc
+    orphan_ids =
+      handoffs
+      |> Enum.filter(&legacy_orphan?(&1, session_roots))
+      |> Map.new(&{&1.id, true})
+
+    tracked_handoffs =
+      case Store.list_missing_handoffs() do
+        {:ok, entries} ->
+          Map.new(entries, &{&1.id, DateTime.to_unix(&1.first_seen, :millisecond)})
+
+        {:error, _} ->
+          %{}
+      end
+
+    tracked_handoffs
+    |> Map.keys()
+    |> Enum.reject(&Map.has_key?(orphan_ids, &1))
+    |> Enum.each(&Store.clear_missing_handoff/1)
+
+    first_seen_handoffs = mark_missing_handoffs(orphan_ids, now_ms)
+
+    eligible_handoffs =
+      first_seen_handoffs
+      |> Enum.filter(fn {_id, seen} -> now_ms - seen >= grace end)
+      |> Map.new(fn {id, _seen} -> {id, true} end)
+
+    session_candidates =
+      Enum.filter(session_summaries, fn summary ->
+        Map.has_key?(eligible_roots, normalize_root(summary.workspace_root))
+      end)
+
+    handoff_candidates =
+      Enum.filter(
+        handoffs,
+        &stale_artifact?(&1, session_roots, eligible_roots, eligible_handoffs)
+      )
+
+    case liveness(session_candidates, handoff_candidates, live?) do
+      {:ok, session_live, handoff_live} ->
+        deleted_session_ids =
+          session_candidates
+          |> Enum.filter(fn summary -> Map.get(session_live, summary.id) == false end)
+          |> Enum.filter(fn summary -> Store.delete(summary.id) == :ok end)
+          |> Map.new(&{&1.id, true})
+
+        deleted_sessions = map_size(deleted_session_ids)
+
+        deleted_handoffs =
+          Enum.count(handoff_candidates, fn artifact ->
+            refs = artifact_refs(artifact)
+            live? = Enum.any?(refs, fn id -> Map.get(handoff_live, id, false) end)
+            cascaded? = Enum.any?(refs, &Map.has_key?(deleted_session_ids, &1))
+
+            cond do
+              live? -> false
+              cascaded? -> false
+              true -> Store.delete_handoff(artifact.id) == :ok
+            end
+          end)
+
+        prune_unreferenced_tracking()
+
+        %{
+          sessions: deleted_sessions,
+          handoffs: deleted_handoffs,
+          pending:
+            MapSet.size(missing_roots) - map_size(eligible_roots) +
+              map_size(orphan_ids) - map_size(eligible_handoffs)
+        }
+
+      :error ->
+        Logger.warning(
+          "workspace reaper: session liveness lookup unavailable; skipping destructive pass"
+        )
+
+        %{
+          sessions: 0,
+          handoffs: 0,
+          pending:
+            MapSet.size(missing_roots) - map_size(eligible_roots) +
+              map_size(orphan_ids) - map_size(eligible_handoffs)
+        }
+    end
+  end
+
+  defp mark_missing_roots(missing_roots, now_ms) do
+    Enum.reduce(missing_roots, %{}, fn root, acc ->
+      case Store.mark_missing_workspace(root, DateTime.from_unix!(now_ms, :millisecond)) do
+        {:ok, %{first_seen: seen}} ->
+          Map.put(acc, root, DateTime.to_unix(seen, :millisecond))
+
+        {:error, _} ->
+          acc
+      end
+    end)
+  end
+
+  defp mark_missing_handoffs(orphan_ids, now_ms) do
+    Enum.reduce(orphan_ids, %{}, fn {id, _}, acc ->
+      case Store.mark_missing_handoff(id, DateTime.from_unix!(now_ms, :millisecond)) do
+        {:ok, %{first_seen: seen}} ->
+          Map.put(acc, id, DateTime.to_unix(seen, :millisecond))
+
+        {:error, _} ->
+          acc
+      end
+    end)
+  end
+
+  defp eligible_map(first_seen, now_ms, grace) do
+    first_seen
+    |> Enum.filter(fn {_key, seen} -> now_ms - seen >= grace end)
+    |> Map.new(fn {key, _seen} -> {key, true} end)
+  end
+
+  # Check liveness for every candidate before deleting anything. A lookup
+  # failure (registry unavailable) aborts the destructive pass instead of
+  # misreading every session as not live.
+  defp liveness(session_candidates, handoff_candidates, live?) do
+    session_live =
+      Enum.reduce_while(session_candidates, {:ok, %{}}, fn summary, {:ok, acc} ->
+        case check_live(live?, summary.id) do
+          {:ok, live} -> {:cont, {:ok, Map.put(acc, summary.id, live)}}
+          :error -> {:halt, :error}
         end
       end)
 
-    eligible =
-      first_seen
-      |> Enum.filter(fn {_root, seen} -> now_ms - seen >= grace end)
-      |> Map.new(fn {root, _seen} -> {root, true} end)
+    with {:ok, session_live} <- session_live do
+      refs =
+        handoff_candidates
+        |> Enum.flat_map(&artifact_refs/1)
+        |> Enum.uniq()
 
-    deleted_sessions =
-      Enum.count(session_summaries, fn summary ->
-        root = normalize_root(summary.workspace_root)
-
-        Map.has_key?(eligible, root) and not live?.(summary.id) and
-          Store.delete(summary.id) == :ok
+      Enum.reduce_while(refs, {:ok, session_live, %{}}, fn id, {:ok, sl, acc} ->
+        case check_live(live?, id) do
+          {:ok, live} -> {:cont, {:ok, sl, Map.put(acc, id, live)}}
+          :error -> {:halt, :error}
+        end
       end)
+    end
+  end
 
-    deleted_handoffs =
-      Enum.count(handoffs, fn artifact ->
-        stale_artifact?(artifact, session_roots, eligible, live?) and
-          Store.delete_handoff(artifact.id) == :ok
-      end)
-
-    prune_unreferenced_tracking()
-
-    %{
-      sessions: deleted_sessions,
-      handoffs: deleted_handoffs,
-      pending: MapSet.size(missing_roots) - map_size(eligible)
-    }
+  defp check_live(live?, id) do
+    try do
+      case live?.(id) do
+        true -> {:ok, true}
+        false -> {:ok, false}
+        :error -> :error
+        {:error, _} -> :error
+        other -> {:ok, other not in [nil, false]}
+      end
+    rescue
+      _ -> :error
+    catch
+      _, _ -> :error
+    end
   end
 
   defp missing_session_roots(summaries, exists?) do
@@ -163,29 +294,32 @@ defmodule CodingAgent.Core.Workspace.Reaper do
     Enum.uniq(direct ++ fallback)
   end
 
-  defp stale_artifact?(artifact, session_roots, eligible, live?) do
-    refs =
-      [artifact.source_session_id, artifact.delivered_session_id]
-      |> Enum.reject(&is_nil/1)
-      |> Enum.uniq()
+  defp artifact_refs(artifact) do
+    [artifact.source_session_id, artifact.delivered_session_id]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+  end
 
-    if Enum.any?(refs, live?) do
-      false
-    else
-      roots = artifact_roots(artifact, session_roots)
+  defp legacy_orphan?(artifact, session_roots) do
+    refs = artifact_refs(artifact)
 
-      cond do
-        roots != [] ->
-          Enum.any?(roots, &Map.has_key?(eligible, &1))
+    refs != [] and artifact_roots(artifact, session_roots) == [] and
+      Enum.all?(refs, fn id -> not Map.has_key?(session_roots, id) end)
+  end
 
-        refs != [] ->
-          # Legacy artifact with no recorded root: stale only when none of
-          # the referenced session rows still exist to resolve a root.
-          Enum.all?(refs, fn id -> not Map.has_key?(session_roots, id) end)
+  defp stale_artifact?(artifact, session_roots, eligible_roots, eligible_handoffs) do
+    refs = artifact_refs(artifact)
+    roots = artifact_roots(artifact, session_roots)
 
-        true ->
-          false
-      end
+    cond do
+      roots != [] ->
+        Enum.any?(roots, &Map.has_key?(eligible_roots, &1))
+
+      refs != [] ->
+        legacy_orphan?(artifact, session_roots) and Map.has_key?(eligible_handoffs, artifact.id)
+
+      true ->
+        false
     end
   end
 
@@ -209,6 +343,22 @@ defmodule CodingAgent.Core.Workspace.Reaper do
       {:error, _} ->
         :ok
     end
+
+    remaining_orphans =
+      remaining_handoffs
+      |> Enum.filter(&legacy_orphan?(&1, remaining_roots))
+      |> Map.new(&{&1.id, true})
+
+    case Store.list_missing_handoffs() do
+      {:ok, entries} ->
+        entries
+        |> Enum.map(& &1.id)
+        |> Enum.reject(&Map.has_key?(remaining_orphans, &1))
+        |> Enum.each(&Store.clear_missing_handoff/1)
+
+      {:error, _} ->
+        :ok
+    end
   end
 
   defp normalize_root(root) when is_binary(root) and root != "", do: Path.expand(root)
@@ -219,12 +369,20 @@ defmodule CodingAgent.Core.Workspace.Reaper do
   defp normalize_now(nil), do: DateTime.to_unix(DateTime.utc_now(), :millisecond)
 
   defp live_session?(id) do
-    case Registry.lookup(CodingAgent.Registry, {:session, id}) do
-      [{pid, _}] -> Process.alive?(pid)
-      _ -> false
+    case Process.whereis(CodingAgent.Registry) do
+      nil ->
+        :error
+
+      _registry ->
+        case Registry.lookup(CodingAgent.Registry, {:session, id}) do
+          [{pid, _}] -> Process.alive?(pid)
+          _ -> false
+        end
     end
   rescue
-    _ -> false
+    _ -> :error
+  catch
+    _, _ -> :error
   end
 
   defp config, do: Application.get_env(:coding_agent, :workspace_reaper, [])
