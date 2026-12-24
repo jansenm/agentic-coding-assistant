@@ -375,6 +375,45 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute Breeze.Test.render_text!(session) =~ "tool line 8"
   end
 
+  test "composer starts tall and grows with multiline input up to its cap" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert Breeze.Test.element!(session, "composer").height == 6
+    assert Breeze.Test.element!(session, "transcript").height == 18
+
+    for i <- 1..8 do
+      if i > 1,
+        do: assert({:noreply, "composer", true} = Breeze.Test.input(session, %{"key" => "Enter"}))
+
+      assert {:noreply, "composer", true} = type(session, "line #{i}")
+      _ = Breeze.Test.render_text!(session)
+    end
+
+    assert Breeze.Test.element!(session, "composer").height == 8
+    assert Breeze.Test.element!(session, "transcript").height == 16
+
+    for i <- 9..25 do
+      assert {:noreply, "composer", true} = Breeze.Test.input(session, %{"key" => "Enter"})
+      assert {:noreply, "composer", true} = type(session, "line #{i}")
+      _ = Breeze.Test.render_text!(session)
+    end
+
+    assert Breeze.Test.element!(session, "composer").height == 12
+    assert Breeze.Test.element!(session, "transcript").height == 12
+  end
+
+  test "composer grows when long unwrapped text wraps across lines" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} =
+             type(session, String.duplicate("word ", 80))
+
+    _ = Breeze.Test.render_text!(session)
+    assert Breeze.Test.element!(session, "composer").height > 6
+  end
+
   test "panel mode confines the transcript to the right column and keeps the sidebar fixed" do
     {session, sid} = start_breeze()
     Breeze.Test.render_text!(session)
@@ -383,7 +422,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert transcript.left == 38
     assert transcript.width == 62
     assert transcript.top == 0
-    assert transcript.height == 22
+    assert transcript.height == 18
 
     assert {:noreply, _} =
              Breeze.Test.info(session, {:agent, sid, {:llm_message, "first log line"}})
@@ -612,7 +651,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     overlay = Breeze.Test.element!(session, "overlay")
     assert overlay.top == 0
-    assert overlay.height == 22
+    assert overlay.height == 18
 
     text = Breeze.Test.render_text!(session)
     assert text =~ "commands"
@@ -654,7 +693,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     overlay = Breeze.Test.element!(session, "overlay")
     assert overlay.top == 0
-    assert overlay.height == 22
+    assert overlay.height == 18
 
     text = Breeze.Test.render_text!(session)
     assert text =~ "Agent"
@@ -675,7 +714,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     sessions_overlay = Breeze.Test.element!(session, "overlay")
     assert sessions_overlay.top == 0
-    assert sessions_overlay.height == 22
+    assert sessions_overlay.height == 18
     assert Breeze.Test.render_text!(session) =~ "Sessions"
   end
 
@@ -1381,9 +1420,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     send(pid, {reader, {:data, "abc"}})
     typed = collect_until("", "abc", 2_000)
 
-    # The composer starts at row 26 in a 100x30 panel; the cursor overlay
+    # The composer starts at row 22 in a 100x30 panel; the cursor overlay
     # must stay there instead of drifting to the top of the live region.
-    assert typed =~ ~r/\e\[26;\d+H\e\[48;5;/
+    assert typed =~ ~r/\e\[22;\d+H\e\[48;5;/
     refute typed =~ ~r/\e\[1;\d+H\e\[48;5;/
   end
 

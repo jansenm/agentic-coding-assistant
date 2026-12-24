@@ -34,6 +34,9 @@ defmodule CodingAgent.UI.BreezeTui do
   @stop_confirm_window 1_500
   @quit_confirm_window 3_000
   @menu_timeout 1_000
+  @composer_base_height 8
+  @composer_max_height 14
+  @composer_chrome 2
 
   @impl true
   def mount(opts, term) do
@@ -181,13 +184,14 @@ defmodule CodingAgent.UI.BreezeTui do
   def render(assigns) do
     screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
     screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
-    deck_height = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
 
     sidebar_visible? =
       Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
 
     sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
     content_width = max(screen_width - sidebar_width, 20)
+    composer_height = composer_height(assigns, content_width)
+    deck_height = deck_height_for(assigns, content_width)
     header_visible? = assigns.mode == :panel and not sidebar_visible?
     header_height = if header_visible?, do: 1, else: 0
     transcript_height = max(screen_height - header_height - deck_height, 1)
@@ -224,6 +228,7 @@ defmodule CodingAgent.UI.BreezeTui do
             else: "width-full bg-panel padding-left-1 padding-right-1 height-#{deck_height}"
           ),
         transcript_height: transcript_height,
+        composer_height: composer_height,
         sidebar_visible: sidebar_visible?,
         sidebar_lines:
           if(sidebar_visible?,
@@ -333,7 +338,12 @@ defmodule CodingAgent.UI.BreezeTui do
             >
               {@debug_text}
             </box>
-            <.composer value={@composer} send_spec={@send_spec} keymap={@keymap} />
+            <.composer
+              value={@composer}
+              send_spec={@send_spec}
+              keymap={@keymap}
+              composer_height={@composer_height}
+            />
             <box class="inline width-full height-1 overflow-hidden">
               <.keybinding_bar keybindings={@footer_keybindings} />
             </box>
@@ -347,10 +357,11 @@ defmodule CodingAgent.UI.BreezeTui do
   attr(:value, :string, default: "")
   attr(:send_spec, :string, default: "ctrl-enter,shift-enter,alt-enter")
   attr(:keymap, :any, default: nil)
+  attr(:composer_height, :integer, default: 8)
 
   defp composer(assigns) do
     ~H"""
-    <box class="width-full height-4 border-rounded border-stroke bg-panel padding-left-1 padding-right-1">
+    <box class={"width-full height-#{@composer_height} border-rounded border-stroke bg-panel padding-left-1 padding-right-1"}>
       <box
         id="composer"
         focusable
@@ -3305,10 +3316,36 @@ defmodule CodingAgent.UI.BreezeTui do
   defp panel_transcript_height(assigns) do
     screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
     screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
-    deck_height = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
     sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
+    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
+    content_width = max(screen_width - sidebar_width, 20)
+    deck_height = deck_height_for(assigns, content_width)
     header_height = if sidebar_visible?, do: 0, else: 1
     max(screen_height - header_height - deck_height, 1)
+  end
+
+  defp deck_height_for(assigns, content_width) do
+    base = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
+    base + (composer_height(assigns, content_width) - 4)
+  end
+
+  defp composer_height(assigns, content_width) do
+    text_width = max(content_width - 6, 8)
+    needed = composer_line_count(Map.get(assigns, :composer, ""), text_width)
+    min_lines = @composer_base_height - @composer_chrome
+    max_lines = @composer_max_height - @composer_chrome
+    lines = needed |> max(min_lines) |> min(max_lines)
+    lines + @composer_chrome
+  end
+
+  defp composer_line_count(value, width) do
+    value
+    |> to_string()
+    |> String.split("\n")
+    |> Enum.reduce(0, fn line, acc ->
+      line_width = BackBreeze.Utils.string_length(line)
+      acc + max(div(line_width + width - 1, width), 1)
+    end)
   end
 
   defp fit_overlay_text(text, assigns) do
