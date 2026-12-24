@@ -72,6 +72,56 @@ Service mode can also be selected with ``CODING_AGENT_MODE=service``. A
 ``--store`` option (or ``AGENT_STORE``) selects the same session store as the
 TUI.
 
+Test the setup locally
+-----------------------
+
+Without systemd (containers, WSL, or before enabling the unit), run the
+installed release in the foreground against a throw-away store and runtime
+file:
+
+.. code-block:: sh
+
+   tmp="$(mktemp -d)"
+   RELEASE_DISTRIBUTION=none \
+   ERL_EPMD_ADDRESS=127.0.0.1 \
+   ELIXIR_ERL_OPTIONS='-kernel inet_dist_use_interface {127,0,0,1}' \
+     ~/.local/opt/coding-agent/current/bin/coding_agent start service \
+       --store "$tmp/store.db" --runtime-file "$tmp/control.node"
+
+The process should log ``coding agent service listening on
+coding_agent_<user>@<host> ...``. In another terminal check the runtime file
+(mode must be ``600``) and stop it with ``Ctrl-C``:
+
+.. code-block:: sh
+
+   cat "$tmp/control.node"        # coding_agent_<user>@<host>
+   stat -c '%a' "$tmp/control.node"   # 600
+
+With the systemd unit installed and started, verify:
+
+.. code-block:: sh
+
+   systemctl --user status coding-agent.service --no-pager
+   journalctl --user -u coding-agent.service -n 50 --no-pager
+   cat ~/.local/state/coding_agent/control.node
+   stat -c '%a' ~/.local/state/coding_agent/control.node   # 600
+   ss -ltn | grep 4369   # EPMD is on 127.0.0.1 only
+
+To check the running service from a checkout (same OS user/HOME/cookie), use
+the node transport from the runtime file:
+
+.. code-block:: sh
+
+   mix run -e '
+   {:ok, node} = CodingAgent.Control.Transport.connect()
+   IO.inspect(CodingAgent.Control.Remote.list_sessions(node))
+   CodingAgent.Control.Transport.disconnect()
+   '
+
+The list should print without an RPC error. A session created/attached
+through that node keeps running after the client exits; stop the service
+with ``systemctl --user stop coding-agent.service``.
+
 What the service does
 ----------------------
 
