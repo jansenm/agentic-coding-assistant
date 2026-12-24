@@ -638,6 +638,42 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.metadata(session).assigns.menu_pending? == false
   end
 
+  test "palettes render in the transcript area with width-fitted text" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "/agent")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    overlay = Breeze.Test.element!(session, "overlay")
+    assert overlay.top == 0
+    assert overlay.height == 22
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Agent"
+    assert text =~ "› build — The default agent."
+    assert text =~ "…"
+
+    assert text
+           |> String.split("\n")
+           |> Enum.all?(&(BackBreeze.Utils.string_length(&1) <= 100))
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    _ = Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "/sessions")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    sessions_overlay = Breeze.Test.element!(session, "overlay")
+    assert sessions_overlay.top == 0
+    assert sessions_overlay.height == 22
+    assert Breeze.Test.render_text!(session) =~ "Sessions"
+  end
+
   test "Ctrl-P/Ctrl-N navigate sent prompt history" do
     {session, _sid} = start_breeze()
     Breeze.Test.render_text!(session)

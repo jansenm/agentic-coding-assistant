@@ -245,13 +245,13 @@ defmodule CodingAgent.UI.BreezeTui do
         note_text: note_text(assigns),
         stream_preview: stream_preview(assigns),
         debug_text: debug_text(assigns),
-        overlay_title: overlay_title(assigns),
-        overlay_lines: Map.get(assigns, :overlay_lines) || overlay_lines(assigns),
-        overlay_hint: overlay_hint(assigns),
-        overlay_in_transcript?: assigns.mode == :panel and assigns.overlay == :menu,
-        deck_overlay?:
-          assigns.overlay != nil and
-            not (assigns.mode == :panel and assigns.overlay == :menu)
+        overlay_title: fit_overlay_text(overlay_title(assigns), assigns),
+        overlay_lines:
+          (Map.get(assigns, :overlay_lines) || overlay_lines(assigns))
+          |> Enum.map(&fit_overlay_text(&1, assigns)),
+        overlay_hint: fit_overlay_text(overlay_hint(assigns), assigns),
+        overlay_in_transcript?: assigns.mode == :panel and assigns.overlay != nil,
+        deck_overlay?: assigns.overlay != nil and assigns.mode != :panel
       })
 
     ~H"""
@@ -3140,17 +3140,18 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_lines(%{overlay: :files, file_popup: %{loading: true}}), do: ["loading…"]
 
-  defp overlay_lines(%{overlay: :files, file_popup: popup}) do
+  defp overlay_lines(%{overlay: :files, file_popup: popup} = assigns) do
     case popup.matches do
       [] ->
         ["(no matches)"]
 
       matches ->
-        start = max(popup.index - 5, 0)
+        visible = overlay_list_rows(assigns, 0)
+        start = list_window_start(popup.index, length(matches), visible)
 
         matches
         |> Enum.with_index()
-        |> Enum.slice(start, 11)
+        |> Enum.slice(start, visible)
         |> Enum.map(fn {path, i} ->
           marker = if i == popup.index, do: "›", else: " "
           "#{marker} #{path}"
@@ -3158,18 +3159,19 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp overlay_lines(%{overlay: :commands, command_popup: popup}) do
+  defp overlay_lines(%{overlay: :commands, command_popup: popup} = assigns) do
     items = popup.matches
     index = Map.get(popup, :index, 0)
 
     if items == [] do
       ["(no matching command)"]
     else
-      start = max(index - 5, 0)
+      visible = overlay_list_rows(assigns, 0)
+      start = list_window_start(index, length(items), visible)
 
       items
       |> Enum.with_index()
-      |> Enum.slice(start, 11)
+      |> Enum.slice(start, visible)
       |> Enum.map(fn {command, i} ->
         marker = if i == index, do: "›", else: " "
         "#{marker}#{command.usage}  —  #{command.summary}"
@@ -3177,26 +3179,28 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp overlay_lines(%{overlay: :palette, palette: palette}) do
+  defp overlay_lines(%{overlay: :palette, palette: palette} = assigns) do
     items = palette.items
     index = Map.get(palette, :index, 0)
+    prompt = palette_prompt(palette)
+    visible = overlay_list_rows(assigns, if(prompt == nil, do: 0, else: 2))
 
     item_lines =
       if items == [] do
         ["(no entries)"]
       else
-        start = max(index - 5, 0)
+        start = list_window_start(index, length(items), visible)
 
         items
         |> Enum.with_index()
-        |> Enum.slice(start, 11)
+        |> Enum.slice(start, visible)
         |> Enum.map(fn {item, i} ->
           marker = if i == index, do: "›", else: " "
           "#{marker} #{item.label}"
         end)
       end
 
-    case palette_prompt(palette) do
+    case prompt do
       nil -> item_lines
       prompt -> [prompt, ""] ++ item_lines
     end
@@ -3210,7 +3214,7 @@ defmodule CodingAgent.UI.BreezeTui do
     if items == [] do
       ["(no commands)"]
     else
-      start = menu_window_start(index, length(items), visible)
+      start = list_window_start(index, length(items), visible)
 
       items
       |> Enum.with_index()
@@ -3278,24 +3282,58 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_lines(_), do: []
 
-  defp menu_window_start(index, count, visible) do
+  defp list_window_start(index, count, visible) do
     centered = index - div(visible, 2)
     centered |> max(0) |> min(max(count - visible, 0))
   end
 
   defp menu_visible_lines(assigns) do
     case Map.get(assigns, :mode) do
-      :panel ->
-        screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
-        screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
-        deck_height = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
-        sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
-        header_height = if sidebar_visible?, do: 0, else: 1
-        transcript_height = max(screen_height - header_height - deck_height, 1)
-        max(transcript_height - 5, 1)
+      :panel -> max(panel_transcript_height(assigns) - 5, 1)
+      _ -> 5
+    end
+  end
 
-      _ ->
-        5
+  defp overlay_list_rows(assigns, reserved) do
+    case Map.get(assigns, :mode) do
+      :panel -> max(panel_transcript_height(assigns) - 6 - reserved, 1)
+      _ -> max(5 - reserved, 1)
+    end
+  end
+
+  defp panel_transcript_height(assigns) do
+    screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
+    screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
+    deck_height = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
+    sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
+    header_height = if sidebar_visible?, do: 0, else: 1
+    max(screen_height - header_height - deck_height, 1)
+  end
+
+  defp fit_overlay_text(text, assigns) do
+    text = if is_nil(text), do: "", else: to_string(text)
+    width = overlay_text_width(assigns)
+
+    if BackBreeze.Utils.string_length(text) <= width do
+      text
+    else
+      ellipsis =
+        text
+        |> BackBreeze.String.truncate(max(width - 1, 0))
+
+      ellipsis <> "…"
+    end
+  end
+
+  defp overlay_text_width(assigns) do
+    screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
+    sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
+    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
+    main_width = max(screen_width - sidebar_width, 20)
+
+    case Map.get(assigns, :mode) do
+      :panel -> max(main_width - 4, 8)
+      _ -> max(main_width - 6, 8)
     end
   end
 
