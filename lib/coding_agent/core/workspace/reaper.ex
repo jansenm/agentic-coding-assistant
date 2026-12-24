@@ -63,14 +63,17 @@ defmodule CodingAgent.Core.Workspace.Reaper do
     * `:now` — `DateTime` or unix milliseconds (default `DateTime.utc_now/0`);
     * `:grace_ms` — override the configured grace period.
 
-  Returns `%{sessions:, handoffs:, pending:}` where `pending` is the count
-  of missing session workspace roots / rootless orphan artifacts still inside
-  their grace period.
+  Returns `%{sessions:, handoffs:, pending:, pending_roots:, pending_handoffs:}`
+  where `pending` is the total still inside grace, split into missing session
+  workspace roots (`pending_roots`) and legacy rootless orphan handoff
+  artifacts (`pending_handoffs`).
   """
   @spec run(keyword()) :: %{
           sessions: non_neg_integer(),
           handoffs: non_neg_integer(),
-          pending: non_neg_integer()
+          pending: non_neg_integer(),
+          pending_roots: non_neg_integer(),
+          pending_handoffs: non_neg_integer()
         }
   def run(opts \\ []) do
     exists? = Keyword.get(opts, :exists?, &File.dir?/1)
@@ -86,8 +89,10 @@ defmodule CodingAgent.Core.Workspace.Reaper do
     session_roots = Map.new(session_summaries, &{&1.id, &1.workspace_root})
     handoffs = Store.list_handoffs()
 
+    missing_session_root_list = missing_session_roots(session_summaries, exists?)
+
     missing_roots =
-      (missing_session_roots(session_summaries, exists?) ++
+      (missing_session_root_list ++
          Enum.flat_map(handoffs, &missing_artifact_roots(&1, session_roots, exists?)))
       |> Enum.uniq()
       |> MapSet.new()
@@ -173,12 +178,19 @@ defmodule CodingAgent.Core.Workspace.Reaper do
 
         prune_unreferenced_tracking()
 
+        pending_roots =
+          Enum.count(Enum.uniq(missing_session_root_list), fn root ->
+            not Map.has_key?(eligible_roots, root)
+          end)
+
+        pending_handoffs = map_size(orphan_ids) - map_size(eligible_handoffs)
+
         %{
           sessions: deleted_sessions,
           handoffs: deleted_handoffs,
-          pending:
-            MapSet.size(missing_roots) - map_size(eligible_roots) +
-              map_size(orphan_ids) - map_size(eligible_handoffs)
+          pending: pending_roots + pending_handoffs,
+          pending_roots: pending_roots,
+          pending_handoffs: pending_handoffs
         }
 
       :error ->
@@ -186,12 +198,19 @@ defmodule CodingAgent.Core.Workspace.Reaper do
           "workspace reaper: session liveness lookup unavailable; skipping destructive pass"
         )
 
+        pending_roots =
+          Enum.count(Enum.uniq(missing_session_root_list), fn root ->
+            not Map.has_key?(eligible_roots, root)
+          end)
+
+        pending_handoffs = map_size(orphan_ids) - map_size(eligible_handoffs)
+
         %{
           sessions: 0,
           handoffs: 0,
-          pending:
-            MapSet.size(missing_roots) - map_size(eligible_roots) +
-              map_size(orphan_ids) - map_size(eligible_handoffs)
+          pending: pending_roots + pending_handoffs,
+          pending_roots: pending_roots,
+          pending_handoffs: pending_handoffs
         }
     end
   end

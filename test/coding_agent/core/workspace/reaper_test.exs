@@ -215,6 +215,34 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     refute log =~ "missing workspace root"
   end
 
+  test "server logs orphan handoff artifacts separately from session roots" do
+    test_pid = self()
+    previous_level = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: previous_level) end)
+
+    log =
+      capture_log(fn ->
+        {:ok, pid} =
+          Reaper.Server.start_link(
+            name: nil,
+            initial_delay_ms: 0,
+            interval_ms: :never,
+            runner: fn ->
+              send(test_pid, :scan_ran)
+              %{sessions: 0, handoffs: 0, pending: 2, pending_roots: 0, pending_handoffs: 2}
+            end
+          )
+
+        assert_receive :scan_ran, 1_000
+        _ = :sys.get_state(pid)
+        GenServer.stop(pid)
+      end)
+
+    assert log =~ "workspace reaper: 2 orphan handoff artifact(s) in grace period"
+    refute log =~ "missing session workspace root"
+  end
+
   test "waits for the grace period and clears tracking when the workspace reappears" do
     dir = dir!("grace")
     id = "reaper-grace-#{System.unique_integer([:positive])}"
@@ -233,7 +261,7 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     week = 7 * 24 * 60 * 60 * 1000
 
     first = Reaper.run(now: t0, grace_ms: week)
-    assert first == %{sessions: 0, handoffs: 0, pending: 1}
+    assert first == %{sessions: 0, handoffs: 0, pending: 1, pending_roots: 1, pending_handoffs: 0}
     assert {:ok, _} = Store.load(id)
     assert {:ok, _} = Handoff.get(artifact.id)
 
@@ -244,11 +272,16 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     assert DateTime.compare(first_seen, t0) == :eq
 
     six_days = DateTime.add(t0, 6 * 24 * 60 * 60, :second)
-    assert Reaper.run(now: six_days, grace_ms: week) == %{sessions: 0, handoffs: 0, pending: 1}
+
+    assert Reaper.run(now: six_days, grace_ms: week) ==
+             %{sessions: 0, handoffs: 0, pending: 1, pending_roots: 1, pending_handoffs: 0}
 
     # Reappears in time: tracking clears, nothing is deleted.
     File.mkdir_p!(dir)
-    assert Reaper.run(now: six_days, grace_ms: week) == %{sessions: 0, handoffs: 0, pending: 0}
+
+    assert Reaper.run(now: six_days, grace_ms: week) ==
+             %{sessions: 0, handoffs: 0, pending: 0, pending_roots: 0, pending_handoffs: 0}
+
     assert {:ok, []} = Store.list_missing_workspaces()
     assert {:ok, _} = Store.load(id)
     assert {:ok, _} = Handoff.get(artifact.id)
@@ -256,9 +289,15 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     # Missing again starts a fresh grace window; deletion only after it.
     File.rm_rf!(dir)
     t2 = DateTime.add(six_days, 1, :hour)
-    assert Reaper.run(now: t2, grace_ms: week) == %{sessions: 0, handoffs: 0, pending: 1}
+
+    assert Reaper.run(now: t2, grace_ms: week) ==
+             %{sessions: 0, handoffs: 0, pending: 1, pending_roots: 1, pending_handoffs: 0}
+
     t3 = DateTime.add(t2, 7 * 24 * 60 * 60, :second)
-    assert Reaper.run(now: t3, grace_ms: week) == %{sessions: 1, handoffs: 0, pending: 0}
+
+    assert Reaper.run(now: t3, grace_ms: week) ==
+             %{sessions: 1, handoffs: 0, pending: 0, pending_roots: 0, pending_handoffs: 0}
+
     assert {:error, :enoent} = Store.load(id)
     assert {:error, :enoent} = Handoff.get(artifact.id)
     assert {:ok, []} = Store.list_missing_workspaces()
@@ -290,7 +329,7 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     t0 = ~U[2026-01-02 00:00:00Z]
 
     first = Reaper.run(now: t0, grace_ms: week)
-    assert first == %{sessions: 0, handoffs: 0, pending: 1}
+    assert first == %{sessions: 0, handoffs: 0, pending: 1, pending_roots: 0, pending_handoffs: 1}
     assert {:ok, _} = Handoff.get(artifact.id)
 
     assert {:ok, [%{id: id, first_seen: seen}]} = Store.list_missing_handoffs()
@@ -300,14 +339,14 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     six_days = DateTime.add(t0, 6 * 24 * 60 * 60, :second)
 
     assert Reaper.run(now: six_days, grace_ms: week) ==
-             %{sessions: 0, handoffs: 0, pending: 1}
+             %{sessions: 0, handoffs: 0, pending: 1, pending_roots: 0, pending_handoffs: 1}
 
     assert {:ok, _} = Handoff.get(artifact.id)
 
     after_grace = DateTime.add(t0, 7 * 24 * 60 * 60, :second)
 
     assert Reaper.run(now: after_grace, grace_ms: week) ==
-             %{sessions: 0, handoffs: 1, pending: 0}
+             %{sessions: 0, handoffs: 1, pending: 0, pending_roots: 0, pending_handoffs: 0}
 
     assert {:error, :enoent} = Handoff.get(artifact.id)
     assert {:ok, []} = Store.list_missing_handoffs()
@@ -335,7 +374,8 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
                  now: t0,
                  grace_ms: 0,
                  live?: fn _ -> raise "registry unavailable" end
-               ) == %{sessions: 0, handoffs: 0, pending: 0}
+               ) ==
+                 %{sessions: 0, handoffs: 0, pending: 0, pending_roots: 0, pending_handoffs: 0}
       end)
 
     assert log =~
@@ -346,7 +386,7 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     assert {:ok, [_]} = Store.list_missing_workspaces()
 
     assert Reaper.run(now: t0, grace_ms: 0, live?: fn _ -> false end) ==
-             %{sessions: 1, handoffs: 0, pending: 0}
+             %{sessions: 1, handoffs: 0, pending: 0, pending_roots: 0, pending_handoffs: 0}
 
     assert {:error, :enoent} = Store.load(id)
   end
@@ -373,7 +413,7 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     now = ~U[2026-01-02 00:00:00Z]
 
     assert Reaper.run(now: now, grace_ms: 7 * 24 * 60 * 60 * 1000) ==
-             %{sessions: 0, handoffs: 0, pending: 0}
+             %{sessions: 0, handoffs: 0, pending: 0, pending_roots: 0, pending_handoffs: 0}
 
     assert {:ok, %{status: :reviewed}} = Handoff.get(reviewed.id)
   end

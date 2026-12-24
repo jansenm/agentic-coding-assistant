@@ -97,6 +97,13 @@ defmodule CodingAgent.Core.Workspace.Resolver do
     {:ok, Map.put(resolved, :env, %{})}
   end
 
+  # The GITSPACE_* fallback context already IS the environment source; asking
+  # `gitspace env` again here would make a missing/old CLI fail closed even
+  # though the caller intentionally used the environment fallback.
+  defp attach_environment(%{source: :env} = resolved, _opts) do
+    {:ok, Map.put(resolved, :env, %{})}
+  end
+
   defp attach_environment(%{} = resolved, opts) do
     case Environment.resolve(resolved, opts) do
       {:ok, env} -> {:ok, Map.put(resolved, :env, env)}

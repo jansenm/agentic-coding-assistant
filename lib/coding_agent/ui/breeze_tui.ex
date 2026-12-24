@@ -150,7 +150,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
     term =
       if startup_picker_root do
-        palette = new_session_palette(startup_picker_root)
+        palette = new_session_palette(startup_picker_root, mode == :inline)
         term = assign(term, palette: palette)
         term = reload_session_palette(term, palette)
         focus_overlay(term)
@@ -164,7 +164,7 @@ defmodule CodingAgent.UI.BreezeTui do
       end
 
     if prompt = Keyword.get(opts, :initial_prompt) do
-      if not startup_picker_root do
+      if is_nil(startup_picker_root) do
         send(self(), {:__run__, prompt})
       end
     end
@@ -1080,23 +1080,33 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  def handle_info({:__sessions_deleted__, count}, term) do
+  def handle_info({:__sessions_deleted__, count, failed}, term) do
     palette = term.assigns.palette
+
+    note =
+      if failed > 0,
+        do: "· deleted #{count} session(s), #{failed} failed",
+        else: "· deleted #{count} session(s)"
 
     term =
       term
-      |> append_entry(%{role: :info, text: "· deleted #{count} session(s)"})
+      |> append_entry(%{role: :info, text: note})
       |> then(fn t -> if palette, do: reload_session_palette(t, palette), else: t end)
 
     {:noreply, term}
   end
 
-  def handle_info({:__sessions_pruned__, count}, term) do
+  def handle_info({:__sessions_pruned__, count, failed}, term) do
     palette = term.assigns.palette
+
+    note =
+      if failed > 0,
+        do: "· pruned #{count} session(s), #{failed} failed",
+        else: "· pruned #{count} session(s)"
 
     term =
       term
-      |> append_entry(%{role: :info, text: "· pruned #{count} session(s)"})
+      |> append_entry(%{role: :info, text: note})
       |> then(fn t -> if palette, do: reload_session_palette(t, palette), else: t end)
 
     {:noreply, term}
@@ -1333,7 +1343,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp open_session_palette(term) do
     workspace = term.assigns.workspace_root || File.cwd!()
-    palette = new_session_palette(workspace)
+    palette = new_session_palette(workspace, term.assigns.mode == :inline)
 
     term
     |> assign(palette: palette)
@@ -1341,7 +1351,7 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
-  defp new_session_palette(root) do
+  defp new_session_palette(root, compact?) do
     %{
       kind: :sessions,
       title: "Sessions",
@@ -1352,35 +1362,13 @@ defmodule CodingAgent.UI.BreezeTui do
       search: nil,
       all?: false,
       workspace: root,
+      compact?: compact?,
       header_lines: []
     }
   end
 
   defp reload_session_palette(term, palette) do
-    search = palette |> Map.get(:search) |> to_string() |> String.trim()
-    filter = palette.filter |> to_string() |> String.trim()
-
-    sessions =
-      if search != "" do
-        Store.search(search)
-      else
-        if Map.get(palette, :all?, false) do
-          Store.list()
-        else
-          Store.list_in(Map.get(palette, :workspace))
-        end
-      end
-
-    filtered =
-      if filter == "" do
-        sessions
-      else
-        needle = String.downcase(filter)
-
-        Enum.filter(sessions, fn s ->
-          String.downcase("#{session_search_text(s)}") |> String.contains?(needle)
-        end)
-      end
+    filtered = session_palette_filtered(palette)
 
     items =
       filtered
@@ -1397,6 +1385,32 @@ defmodule CodingAgent.UI.BreezeTui do
       |> Map.put(:header_lines, session_palette_header(palette, filtered))
 
     assign(term, palette: palette)
+  end
+
+  defp session_palette_filtered(palette) do
+    search = palette |> Map.get(:search) |> to_string() |> String.trim()
+    filter = palette.filter |> to_string() |> String.trim()
+
+    sessions =
+      if search != "" do
+        Store.search(search)
+      else
+        if Map.get(palette, :all?, false) do
+          Store.list()
+        else
+          Store.list_in(Map.get(palette, :workspace))
+        end
+      end
+
+    if filter == "" do
+      sessions
+    else
+      needle = String.downcase(filter)
+
+      Enum.filter(sessions, fn s ->
+        String.downcase("#{session_search_text(s)}") |> String.contains?(needle)
+      end)
+    end
   end
 
   defp session_search_text(s) do
@@ -1463,12 +1477,19 @@ defmodule CodingAgent.UI.BreezeTui do
 
     tail = if extras == [], do: "", else: "  " <> Enum.join(extras, "  ")
 
-    [
-      "store: #{Store.path()}",
-      "#{length(filtered)} session(s), #{format_size(total)}  [#{scope}]#{tail}",
-      "enter=resume  n=new  a=all/dir  /=filter  s=search  q=quit",
-      "d=del  D=del all  r=rename  e/E=export  P=age  S=size"
-    ]
+    if Map.get(palette, :compact?, false) do
+      [
+        "store: #{Store.path()} · #{length(filtered)} session(s), #{format_size(total)} " <>
+          "[#{scope}]#{tail}"
+      ]
+    else
+      [
+        "store: #{Store.path()}",
+        "#{length(filtered)} session(s), #{format_size(total)}  [#{scope}]#{tail}",
+        "enter=resume  n=new  a=all/dir  /=filter  s=search  q=quit",
+        "d=del  D=del all  r=rename  e/E=export  P=age  S=size"
+      ]
+    end
   end
 
   defp session_palette_title(palette) do
@@ -1879,7 +1900,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp reopen_session_palette(term) do
     root = term.assigns.workspace_root || File.cwd!()
-    palette = new_session_palette(root)
+    palette = new_session_palette(root, term.assigns.mode == :inline)
 
     term
     |> assign(palette: palette)
@@ -1893,19 +1914,11 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp digit_key?(_key), do: false
 
-  defp session_palette_source(palette) do
-    if Map.get(palette, :all?, false) do
-      Store.list()
-    else
-      Store.list_in(Map.get(palette, :workspace))
-    end
-  end
-
   defp prune_candidates(term, palette, days) do
     cutoff = DateTime.add(DateTime.utc_now(), -days * 86_400)
 
     palette
-    |> session_palette_source()
+    |> session_palette_filtered()
     |> Enum.filter(&(DateTime.compare(Map.get(&1, :saved_at), cutoff) == :lt))
     |> Enum.map(& &1.id)
     |> Enum.reject(&(&1 == term.assigns.session_id))
@@ -1913,7 +1926,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp size_prune_candidates(term, palette, max_bytes) do
     palette
-    |> session_palette_source()
+    |> session_palette_filtered()
     |> Enum.filter(&(Map.get(&1, :size, 0) > max_bytes))
     |> Enum.sort_by(&Map.get(&1, :size, 0), :desc)
     |> Enum.map(& &1.id)
@@ -1964,14 +1977,8 @@ defmodule CodingAgent.UI.BreezeTui do
     term
     |> assign(palette: palette)
     |> run_ui_task(:delete_many, fn ->
-      ids
-      |> Enum.reject(&(&1 == active_id))
-      |> Enum.each(fn id ->
-        Session.stop(id)
-        Store.delete(id)
-      end)
-
-      send(parent, {:__sessions_deleted__, length(Enum.reject(ids, &(&1 == active_id)))})
+      {deleted, failed} = delete_sessions(ids, active_id)
+      send(parent, {:__sessions_deleted__, deleted, failed})
     end)
   end
 
@@ -1983,14 +1990,25 @@ defmodule CodingAgent.UI.BreezeTui do
     term
     |> assign(palette: palette)
     |> run_ui_task(:prune, fn ->
-      ids
-      |> Enum.reject(&(&1 == active_id))
-      |> Enum.each(fn id ->
-        Session.stop(id)
-        Store.delete(id)
-      end)
+      {deleted, failed} = delete_sessions(ids, active_id)
+      send(parent, {:__sessions_pruned__, deleted, failed})
+    end)
+  end
 
-      send(parent, {:__sessions_pruned__, length(Enum.reject(ids, &(&1 == active_id)))})
+  defp delete_sessions(ids, active_id) do
+    ids
+    |> Enum.reject(&(&1 == active_id))
+    |> Enum.reduce({0, 0}, fn id, {deleted, failed} ->
+      Session.stop(id)
+
+      try do
+        :ok = Store.delete(id)
+        {deleted + 1, failed}
+      rescue
+        _error -> {deleted, failed + 1}
+      catch
+        _kind, _reason -> {deleted, failed + 1}
+      end
     end)
   end
 
@@ -2335,10 +2353,6 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp switch_to_session(term, state, note) do
     old_id = term.assigns.session_id
-    old_startup? = Map.get(term.assigns, :startup_picker?, false)
-
-    picker_prompt =
-      if old_startup?, do: Keyword.get(term.assigns.picker_opts || [], :initial_prompt)
 
     if is_binary(old_id) and old_id != "" and old_id != state.id do
       Session.unsubscribe(old_id)
@@ -2403,10 +2417,6 @@ defmodule CodingAgent.UI.BreezeTui do
       term
       |> append_entry(%{role: :info, text: note})
       |> focus_composer()
-
-    if old_startup? and is_binary(picker_prompt) and picker_prompt != "" do
-      send(self(), {:__run__, picker_prompt})
-    end
 
     maybe_check_provider_health(term)
   end
@@ -3816,7 +3826,8 @@ defmodule CodingAgent.UI.BreezeTui do
 
     header = header |> Enum.reject(&(&1 in [nil, ""]))
     available = overlay_list_rows(assigns, length(header))
-    header ++ palette_item_lines(items, index, available)
+    compact? = Map.get(assigns, :mode) == :inline
+    header ++ palette_item_lines(items, index, available, compact?)
   end
 
   defp overlay_lines(%{overlay: :menu, menu_popup: popup} = assigns) do
@@ -3895,10 +3906,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_lines(_), do: []
 
-  defp palette_item_lines([], _index, _available), do: ["(no entries)"]
+  defp palette_item_lines([], _index, _available, _compact?), do: ["(no entries)"]
 
-  defp palette_item_lines(items, index, available) do
-    multi? = Enum.any?(items, fn item -> Map.get(item, :detail) not in [nil, ""] end)
+  defp palette_item_lines(items, index, available, compact?) do
+    multi? =
+      not compact? and Enum.any?(items, fn item -> Map.get(item, :detail) not in [nil, ""] end)
+
     available = max(available, 1)
     visible = if multi?, do: max(div(available, 2), 1), else: available
     start = list_window_start(index, length(items), visible)
@@ -3911,7 +3924,7 @@ defmodule CodingAgent.UI.BreezeTui do
       label = "#{marker} #{Map.get(item, :label, "")}"
       detail = Map.get(item, :detail)
 
-      if detail in [nil, ""] do
+      if compact? or detail in [nil, ""] do
         [label]
       else
         [label, "  #{detail}"]
@@ -3934,7 +3947,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay_list_rows(assigns, reserved) do
     case Map.get(assigns, :mode) do
       :panel -> max(panel_transcript_height(assigns) - 6 - reserved, 1)
-      _ -> max(5 - reserved, 1)
+      _ -> max(7 - reserved, 1)
     end
   end
 
@@ -4104,7 +4117,8 @@ defmodule CodingAgent.UI.BreezeTui do
   defp picker_start_root(opts, test_mode?) do
     force? = Keyword.get(opts, :picker, false) in [true, "true"]
 
-    if opts[:resume_id] == nil and opts[:session_id] == nil and (force? or not test_mode?) do
+    if opts[:resume_id] == nil and opts[:session_id] == nil and
+         opts[:initial_prompt] in [nil, ""] and (force? or not test_mode?) do
       workspace = Keyword.get(opts, :workspace) || Workspace.from_root(File.cwd!())
       root = Workspace.root(workspace) || File.cwd!()
 

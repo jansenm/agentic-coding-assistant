@@ -166,22 +166,40 @@ defmodule CodingAgent.Core.Session.Subagent do
           :ok
 
         {:DOWN, ^ref, :process, ^owner, _reason} ->
-          retire_after_owner_down(child_id, 3)
+          retire_after_owner_down(child_id)
       end
     end)
   end
 
-  # A short retry loop covers an owner killed while start_session/1 is still
-  # completing in the supervisor; cleanup is idempotent.
-  defp retire_after_owner_down(child_id, attempts) do
-    retire(child_id)
+  # An owner can be killed while start_session/1 is still completing in the
+  # supervisor. Keep retiring until the child becomes live and is cleaned up,
+  # or until a generous deadline proves the start never produced a process.
+  @owner_down_cleanup_ms 5_000
+  @owner_down_poll_ms 25
 
-    if attempts > 1 do
-      Process.sleep(10)
-      retire_after_owner_down(child_id, attempts - 1)
+  defp retire_after_owner_down(child_id) do
+    retire_after_owner_down(
+      child_id,
+      System.monotonic_time(:millisecond) + @owner_down_cleanup_ms
+    )
+  end
+
+  defp retire_after_owner_down(child_id, deadline) do
+    case Session.state(child_id) do
+      {:ok, _} ->
+        retire(child_id)
+        :ok
+
+      _ ->
+        retire(child_id)
+
+        if System.monotonic_time(:millisecond) >= deadline do
+          :ok
+        else
+          Process.sleep(@owner_down_poll_ms)
+          retire_after_owner_down(child_id, deadline)
+        end
     end
-
-    :ok
   end
 
   # A crashed child (a `:noproc` exit, a worker crash) must not take the

@@ -317,19 +317,28 @@ defmodule CodingAgent.Core.Control do
   # -- Context/validation helpers --------------------------------------------
 
   defp resolve_context(%Workspace{} = workspace, opts) do
-    runtime_env = Keyword.get(opts, :runtime_env, %{})
-
     cond do
       Keyword.has_key?(opts, :sandboxes) ->
-        {:ok, workspace, List.wrap(Keyword.get(opts, :sandboxes)), runtime_env}
+        sandboxes = List.wrap(Keyword.get(opts, :sandboxes))
+
+        with {:ok, runtime_env} <- workspace_runtime_env(workspace, sandboxes, opts) do
+          {:ok, workspace, sandboxes, runtime_env}
+        end
 
       workspace.shape not in [nil, []] ->
         {:error, {:missing_sandboxes, workspace.name}}
 
       true ->
         case Workspace.root(workspace) do
-          nil -> {:error, :invalid_workspace}
-          root -> {:ok, workspace, [Sandbox.from_root(root)], runtime_env}
+          nil ->
+            {:error, :invalid_workspace}
+
+          root ->
+            sandboxes = [Sandbox.from_root(root)]
+
+            with {:ok, runtime_env} <- workspace_runtime_env(workspace, sandboxes, opts) do
+              {:ok, workspace, sandboxes, runtime_env}
+            end
         end
     end
   end
@@ -366,6 +375,16 @@ defmodule CodingAgent.Core.Control do
   end
 
   defp resolve_context(nil, _opts), do: {:error, :invalid_workspace}
+
+  defp workspace_runtime_env(workspace, sandboxes, opts) do
+    case Keyword.get(opts, :runtime_env) do
+      env when is_map(env) and map_size(env) > 0 ->
+        {:ok, env}
+
+      _ ->
+        Environment.resolve_for_workspace(workspace, sandboxes, opts)
+    end
+  end
 
   defp validate_sandboxes([]), do: {:error, :no_sandboxes}
 

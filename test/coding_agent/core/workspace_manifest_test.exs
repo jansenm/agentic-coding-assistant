@@ -357,10 +357,12 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
                  cwd: ws_root,
                  env: env,
                  gitspace_runner: runner,
-                 gitspace_env_runner: env_runner()
+                 gitspace_env_runner: fn _target, _env, _cwd ->
+                   flunk("source :env must not resolve gitspace env again")
+                 end
                )
 
-      assert env_map == %{"agent" => %{"DEMO_ENV" => "resolved"}}
+      assert env_map == %{}
 
       assert workspace.name == "demo@topic"
       assert workspace.project == "demo"

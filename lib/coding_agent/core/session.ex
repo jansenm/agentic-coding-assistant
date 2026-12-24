@@ -1464,6 +1464,13 @@ defmodule CodingAgent.Core.Session do
   # While a turn is in flight the switch is DEFERRED: the worker took a
   # snapshot at turn start and would otherwise clobber the switch when
   # its state merges back. It applies at the boundary.
+  # A boundary task (undo/move/fork) owns the worktree and state snapshot
+  # until it finishes; a model/agent switch applied now would be clobbered
+  # when finish_boundary installs the snapshot. Reject it like a turn.
+  def handle_call({:set_model, _model}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, {:error, :busy}, state}
+
   def handle_call({:set_model, model}, _from, %{worker_ref: ref} = state)
       when is_reference(ref) do
     {:reply, :ok, %{state | pending_model: model}}
@@ -1483,6 +1490,10 @@ defmodule CodingAgent.Core.Session do
     persist(new_state)
     {:reply, :ok, new_state}
   end
+
+  def handle_call({:set_agent, _name}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, {:error, :busy}, state}
 
   def handle_call({:set_agent, name}, _from, %{worker_ref: ref} = state)
       when is_reference(ref) do
@@ -4977,23 +4988,41 @@ defmodule CodingAgent.Core.Session do
           :ok
 
         {:DOWN, ^ref, :process, ^owner, _reason} ->
-          cleanup_fork_after_owner_down(fork_id, 3)
+          cleanup_fork_after_owner_down(fork_id)
       end
     end)
   end
 
-  # One extra pass after a short pause covers an owner killed while
-  # Session.Supervisor.start_session/1 is still completing; cleanup is
-  # idempotent.
-  defp cleanup_fork_after_owner_down(fork_id, attempts) do
-    cleanup_fork_by_id(fork_id)
+  # An owner can be killed while Session.Supervisor.start_session/1 is
+  # still completing (config/agent/prompt load can take longer than a few
+  # milliseconds). Keep cleaning until the fork appears and is stopped, or
+  # until a generous deadline proves the start never produced a process.
+  @owner_down_cleanup_ms 5_000
+  @owner_down_poll_ms 25
 
-    if attempts > 1 do
-      Process.sleep(10)
-      cleanup_fork_after_owner_down(fork_id, attempts - 1)
+  defp cleanup_fork_after_owner_down(fork_id) do
+    cleanup_fork_after_owner_down(
+      fork_id,
+      System.monotonic_time(:millisecond) + @owner_down_cleanup_ms
+    )
+  end
+
+  defp cleanup_fork_after_owner_down(fork_id, deadline) do
+    case state(fork_id) do
+      {:ok, _} ->
+        cleanup_fork_by_id(fork_id)
+        :ok
+
+      _ ->
+        cleanup_fork_by_id(fork_id)
+
+        if System.monotonic_time(:millisecond) >= deadline do
+          :ok
+        else
+          Process.sleep(@owner_down_poll_ms)
+          cleanup_fork_after_owner_down(fork_id, deadline)
+        end
     end
-
-    :ok
   end
 
   # Only the save + start step is wrapped here. Once resume/2 returned a pid,

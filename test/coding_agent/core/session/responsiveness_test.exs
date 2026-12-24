@@ -150,6 +150,8 @@ defmodule CodingAgent.Core.Session.ResponsivenessTest do
       assert {:error, :busy} = Session.budget_decision(id, :stop)
       assert {:error, :busy} = Session.doom_decision(id, :continue)
       assert {:error, :busy} = Session.answer_question(id, [])
+      assert {:error, :busy} = Session.set_model(id, "anthropic:claude-sonnet-4")
+      assert {:error, :busy} = Session.set_agent(id, "plan")
 
       assert {:ok, 0} = Task.await(task, 10_000)
     end)

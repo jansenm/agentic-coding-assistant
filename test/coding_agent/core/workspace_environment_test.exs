@@ -97,6 +97,37 @@ defmodule CodingAgent.Core.WorkspaceEnvironmentTest do
              )
   end
 
+  test "create_session with a direct Gitspace Workspace resolves runtime env", %{
+    workspace: workspace,
+    sandboxes: sandboxes
+  } do
+    parent = self()
+
+    runner = fn target, _env, _cwd ->
+      send(parent, {:env_target, target})
+      {:ok, env_payload([{"WS_MEMBER", target}])}
+    end
+
+    assert {:ok, state} =
+             Control.create_session(workspace,
+               sandboxes: sandboxes,
+               model: "openai:gpt-4o",
+               agent: "build",
+               test_mode: true,
+               gitspace_env_runner: runner
+             )
+
+    on_exit(fn ->
+      Control.stop_session(state.id)
+      Store.delete(state.id)
+    end)
+
+    assert_received {:env_target, "demo@topic:alpha"}
+    assert_received {:env_target, "demo@topic:beta"}
+    assert Environment.runtime_env(state.id)["alpha"] == %{"WS_MEMBER" => "demo@topic:alpha"}
+    assert Environment.runtime_env(state.id)["beta"] == %{"WS_MEMBER" => "demo@topic:beta"}
+  end
+
   test "attach re-resolves the ephemeral env and stop clears it", %{
     workspace: workspace,
     sandboxes: sandboxes

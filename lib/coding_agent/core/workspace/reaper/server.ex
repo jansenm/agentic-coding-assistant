@@ -59,7 +59,8 @@ defmodule CodingAgent.Core.Workspace.Reaper.Server do
     if is_map(result) do
       sessions = Map.get(result, :sessions, 0)
       handoffs = Map.get(result, :handoffs, 0)
-      pending = Map.get(result, :pending, 0)
+      pending_roots = Map.get(result, :pending_roots, Map.get(result, :pending, 0))
+      pending_handoffs = Map.get(result, :pending_handoffs, 0)
 
       if sessions + handoffs > 0 do
         Logger.info(
@@ -67,9 +68,15 @@ defmodule CodingAgent.Core.Workspace.Reaper.Server do
         )
       end
 
-      if pending > 0 do
+      if pending_roots > 0 do
         Logger.info(
-          "workspace reaper: #{pending} missing session workspace root(s) in grace period"
+          "workspace reaper: #{pending_roots} missing session workspace root(s) in grace period"
+        )
+      end
+
+      if pending_handoffs > 0 do
+        Logger.info(
+          "workspace reaper: #{pending_handoffs} orphan handoff artifact(s) in grace period"
         )
       end
     end
