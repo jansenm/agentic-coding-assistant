@@ -63,6 +63,9 @@ Consequences
   Ctrl+Shift+Enter-send from the `ui.toml` keymap spec, and the opt-in
   `mix tui --breeze` view provides the inline-scrollback command deck,
   streaming status, transcript events, tool output and approval/budget/doom/
-  question prompts. The default `mix tui` remains ExRatatui until parity
-  (session picker, slash commands, subagent tabs, stats, file picker,
-  export) and real-terminal cutover gates are complete.
+  question prompts. Slash commands `/help`, `/stats`, `/agent`, `/model`,
+  `/sessions`, `/new`, `/export`, `/undo`, `/compact`, `/catalog` and
+  `/quit` (plus in-flow palettes/overlays) are wired in the Breeze view.
+  The default `mix tui` remains ExRatatui until full parity (subagent tabs,
+  file picker, remaining command actions) and real-terminal cutover gates
+  are complete.

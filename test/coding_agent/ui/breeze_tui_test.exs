@@ -165,6 +165,59 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert text =~ "○ idle"
   end
 
+  test "slash commands: help/stats overlays, agent palette and model switch" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "/help")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "help"
+    assert text =~ "/agent"
+    assert Breeze.Test.focused(session) == "overlay"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    assert Breeze.Test.focused(session) == "composer"
+
+    assert {:noreply, "composer", true} = type(session, "/stats")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "stats"
+    assert text =~ "rounds"
+    assert text =~ "session"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+
+    assert {:noreply, "composer", true} = type(session, "/agent")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Agent"
+    assert text =~ "build"
+    assert text =~ "plan"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "ArrowDown")
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.agent == "plan"
+    assert meta.palette == nil
+
+    _ = Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/model openai:gpt-4o")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert Breeze.Test.metadata(session).assigns.model == "openai:gpt-4o"
+  end
+
   test "approval overlay renders and y/n decisions close it" do
     {session, sid} = start_breeze()
     Breeze.Test.render_text!(session)

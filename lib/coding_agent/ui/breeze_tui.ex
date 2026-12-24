@@ -21,12 +21,13 @@ defmodule CodingAgent.UI.BreezeTui do
   use Breeze.View
   import Breeze.Blocks
 
-  alias CodingAgent.Core.{Config, ToolCall}
+  alias CodingAgent.Core.{Agent, Config, ToolCall}
+  alias CodingAgent.Core.Providers.{Catalog, Discovery}
   alias CodingAgent.Core.Session
-  alias CodingAgent.Core.Session.Store
+  alias CodingAgent.Core.Session.{Export, State, Store}
   alias CodingAgent.Core.Workspace
   alias CodingAgent.UI.Breeze.Transcript
-  alias CodingAgent.UI.{Display, Keymap}
+  alias CodingAgent.UI.{Commands, Display, Keymap, Stats}
 
   @impl true
   def mount(opts, term) do
@@ -63,6 +64,9 @@ defmodule CodingAgent.UI.BreezeTui do
       doom_prompt: doom_prompt(state),
       question_prompt: question_prompt(state),
       question_state: nil,
+      palette: nil,
+      overlay_lines: nil,
+      overlay_title_override: nil,
       note: nil,
       test_mode?: test_mode?
     }
@@ -112,7 +116,7 @@ defmodule CodingAgent.UI.BreezeTui do
         status_text: status_text(assigns),
         stream_preview: stream_preview(assigns),
         overlay_title: overlay_title(assigns),
-        overlay_lines: overlay_lines(assigns),
+        overlay_lines: Map.get(assigns, :overlay_lines) || overlay_lines(assigns),
         overlay_hint: overlay_hint(assigns)
       })
 
@@ -201,21 +205,35 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   def handle_event("send", %{value: value}, term) do
-    {:noreply, send_prompt(term, value)}
+    case send_prompt(term, value) do
+      {:stop, term} -> {:stop, term}
+      term -> {:noreply, term}
+    end
   end
 
   def handle_event(:input, event, term) do
-    next =
-      case Map.get(event, "key") do
-        "y" -> overlay_decision(term, :yes)
-        "n" -> overlay_decision(term, :no)
-        "e" -> overlay_decision(term, :edit)
-        "Escape" -> overlay_decision(term, :escape)
-        key when is_binary(key) -> question_key(term, key)
-        _ -> term
-      end
+    key = Map.get(event, "key")
 
-    {:noreply, next}
+    cond do
+      term.assigns.palette != nil ->
+        {:noreply, palette_key(term, key)}
+
+      key == "Escape" and term.assigns.overlay_lines != nil ->
+        {:noreply, close_overlay(term)}
+
+      true ->
+        next =
+          case key do
+            "y" -> overlay_decision(term, :yes)
+            "n" -> overlay_decision(term, :no)
+            "e" -> overlay_decision(term, :edit)
+            "Escape" -> overlay_decision(term, :escape)
+            k when is_binary(k) -> question_key(term, k)
+            _ -> term
+          end
+
+        {:noreply, next}
+    end
   end
 
   def handle_event(_, _, term), do: {:noreply, term}
@@ -391,7 +409,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   def handle_info({:agent, {:provider_status, :up}}, term), do: {:noreply, term}
 
-  def handle_info({:__run__, prompt}, term), do: {:noreply, send_prompt(term, prompt)}
+  def handle_info({:__run__, prompt}, term) do
+    case send_prompt(term, prompt) do
+      {:stop, term} -> {:stop, term}
+      term -> {:noreply, term}
+    end
+  end
 
   def handle_info({:__decided__, {:error, reason}}, term) do
     {:noreply,
@@ -409,30 +432,440 @@ defmodule CodingAgent.UI.BreezeTui do
   defp send_prompt(term, raw) do
     text = String.trim(to_string(raw))
 
-    if text == "" do
-      term
-    else
-      session_id = term.assigns.session_id
-
-      term =
+    cond do
+      text == "" ->
         term
-        |> append_entry(%{role: :user, text: text})
-        |> touch()
-        |> assign(composer: "", status: :running, stream: "", reasoning: "", active_tool: nil)
+
+      match?({:command, _, _}, Commands.parse(text)) ->
+        {:command, command, args} = Commands.parse(text)
+        run_command(%{term | assigns: Map.put(term.assigns, :composer, "")}, command, args)
+
+      true ->
+        session_id = term.assigns.session_id
+
+        term =
+          term
+          |> append_entry(%{role: :user, text: text})
+          |> touch()
+          |> assign(composer: "", status: :running, stream: "", reasoning: "", active_tool: nil)
+          |> focus_composer()
+
+        if term.assigns.test_mode? do
+          term
+        else
+          parent = self()
+
+          Task.start(fn ->
+            result = Session.run(session_id, text)
+            send(parent, {:__ran__, result})
+          end)
+
+          term
+        end
+    end
+  end
+
+  # -- Slash commands ----------------------------------------------------------
+
+  defp run_command(term, %{action: :quit}, _args), do: {:stop, term}
+
+  defp run_command(term, %{action: :help}, _args) do
+    term
+    |> assign(overlay_lines: Commands.help_lines(), overlay_title_override: "help")
+    |> focus_overlay()
+  end
+
+  defp run_command(term, %{action: :switch_agent}, []), do: open_agent_palette(term)
+  defp run_command(term, %{action: :switch_agent}, [name | _]), do: set_agent(term, name)
+
+  defp run_command(term, %{action: :switch_model}, []), do: open_model_palette(term)
+  defp run_command(term, %{action: :switch_model}, [model | _]), do: set_model(term, model)
+
+  defp run_command(term, %{action: :switch_session}, _args), do: open_session_palette(term)
+
+  defp run_command(term, %{action: :new_session}, _args), do: start_new_session(term)
+
+  defp run_command(term, %{action: :export}, args) do
+    format = List.first(args) || "md"
+    export_session(term, format)
+  end
+
+  defp run_command(term, %{action: :undo}, _args) do
+    note =
+      case Session.undo(term.assigns.session_id) do
+        {:ok, 0} -> "· undone — no earlier checkpoint left"
+        {:ok, n} -> "· undone — #{n} earlier checkpoint(s) left"
+        {:error, :nothing_to_undo} -> "· nothing to undo"
+        {:error, :busy} -> "· cannot undo while a turn runs"
+        {:error, reason} -> "· undo failed: #{inspect(reason)}"
+      end
+
+    term |> append_entry(%{role: :info, text: note}) |> focus_composer()
+  end
+
+  defp run_command(term, %{action: :compact}, _args) do
+    note =
+      case Session.compact(term.assigns.session_id) do
+        :started -> "· compacting context…"
+        :nothing -> "· nothing to compact"
+        :turn_running -> "· cannot compact while a turn runs"
+        :already_compacting -> "· already compacting"
+        {:error, reason} -> "· compact failed: #{inspect(reason)}"
+      end
+
+    term |> append_entry(%{role: :info, text: note}) |> focus_composer()
+  end
+
+  defp run_command(term, %{action: :show_stats}, _args) do
+    lines =
+      case Session.state(term.assigns.session_id) do
+        {:ok, state} ->
+          Stats.new(
+            session_id: state.id,
+            timing: Map.get(state, :timing),
+            usage: Map.get(state, :usage)
+          )
+          |> Stats.lines()
+
+        _ ->
+          ["session unavailable"]
+      end
+
+    term
+    |> assign(overlay_lines: lines, overlay_title_override: "stats")
+    |> focus_overlay()
+  end
+
+  defp run_command(term, %{action: :refresh_catalog}, _args) do
+    _ = Catalog.refresh()
+
+    term
+    |> append_entry(%{role: :info, text: "· refreshing the model catalog…"})
+    |> focus_composer()
+  end
+
+  defp run_command(term, %{action: action}, _args) do
+    note = "· /#{action} is not migrated to the Breeze view yet"
+    term |> append_entry(%{role: :info, text: note}) |> focus_composer()
+  end
+
+  defp open_agent_palette(term) do
+    agents = primary_agents(term)
+
+    items =
+      Enum.map(agents, fn agent ->
+        %{value: agent.name, label: "#{agent.name} — #{agent.description || ""}"}
+      end)
+
+    open_palette(term, :agents, "Agent", items)
+  end
+
+  defp open_model_palette(term) do
+    state = current_state(term)
+    provider_config = Map.get(state || %{}, :provider_config, %{})
+    current = term.assigns.model
+
+    entries =
+      case Discovery.all_models_cached(provider_config) do
+        {:ok, %{entries: entries}} -> Enum.map(entries, & &1.id)
+        _ -> []
+      end
+
+    ids =
+      ([current] ++ entries)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+      |> Enum.take(80)
+
+    items = Enum.map(ids, fn id -> %{value: id, label: id} end)
+    open_palette(term, :models, "Model", items)
+  end
+
+  defp open_session_palette(term) do
+    workspace = term.assigns.workspace_root || File.cwd!()
+
+    sessions =
+      case Store.list_in(workspace) do
+        [] -> Store.list()
+        list -> list
+      end
+
+    items =
+      sessions
+      |> Enum.take(50)
+      |> Enum.map(fn s ->
+        label =
+          "#{s.id}  #{s.model || "-"}  #{s.status}  #{s.workspace_name || s.workspace_root || ""}"
+
+        %{value: s.id, label: label}
+      end)
+
+    open_palette(term, :sessions, "Sessions", items)
+  end
+
+  defp open_palette(term, kind, title, items) do
+    term
+    |> assign(palette: %{kind: kind, title: title, items: items, index: 0})
+    |> focus_overlay()
+  end
+
+  defp palette_key(term, "ArrowUp") do
+    idx = max(Map.get(term.assigns.palette, :index, 0) - 1, 0)
+    assign(term, palette: Map.put(term.assigns.palette, :index, idx))
+  end
+
+  defp palette_key(term, "ArrowDown") do
+    palette = term.assigns.palette
+    last = max(length(palette.items) - 1, 0)
+    idx = min(Map.get(palette, :index, 0) + 1, last)
+    assign(term, palette: Map.put(palette, :index, idx))
+  end
+
+  defp palette_key(term, "Escape"), do: close_overlay(term)
+
+  defp palette_key(term, "Enter") do
+    palette = term.assigns.palette
+
+    case Enum.at(palette.items, Map.get(palette, :index, 0)) do
+      nil ->
+        close_overlay(term)
+
+      %{value: value} ->
+        term = assign(term, palette: nil)
+        palette_selected(term, palette.kind, value)
+    end
+  end
+
+  defp palette_key(term, _key), do: term
+
+  defp palette_selected(term, :agents, name), do: set_agent(term, name)
+  defp palette_selected(term, :models, model), do: set_model(term, model)
+  defp palette_selected(term, :sessions, id), do: switch_session(term, id)
+  defp palette_selected(term, _kind, _value), do: focus_composer(term)
+
+  defp set_agent(term, name) do
+    case Session.set_agent(term.assigns.session_id, name) do
+      {:ok, state} ->
+        term
+        |> assign(
+          agent: agent_name(Map.get(state, :agent)),
+          active_agent: agent_name(Map.get(state, :agent)),
+          palette: nil
+        )
+        |> append_entry(%{role: :info, text: "· agent → #{name}"})
         |> focus_composer()
 
-      if term.assigns.test_mode? do
+      {:error, reason} ->
         term
+        |> assign(palette: nil)
+        |> append_entry(%{role: :info, text: "· agent switch failed: #{inspect(reason)}"})
+        |> focus_composer()
+    end
+  end
+
+  defp set_model(term, model) do
+    case Session.set_model(term.assigns.session_id, model) do
+      :ok ->
+        term
+        |> assign(model: model, palette: nil)
+        |> append_entry(%{role: :info, text: "· model → #{model}"})
+        |> focus_composer()
+
+      {:error, reason} ->
+        term
+        |> assign(palette: nil)
+        |> append_entry(%{role: :info, text: "· model switch failed: #{inspect(reason)}"})
+        |> focus_composer()
+    end
+  end
+
+  defp export_session(term, format) do
+    fmt = if format == "json", do: :json, else: :markdown
+    id = term.assigns.session_id
+
+    case Export.data(id) do
+      {:ok, data} ->
+        {ext, body} =
+          case fmt do
+            :json -> {"json", Export.to_json(data) <> "\n"}
+            :markdown -> {"md", Export.to_markdown(data)}
+          end
+
+        dir = term.assigns.workspace_root || Config.state_dir()
+        dir = if File.dir?(dir), do: dir, else: Config.state_dir()
+        path = Path.join(dir, "#{id}.#{ext}")
+
+        case File.write(path, body) do
+          :ok ->
+            term
+            |> append_entry(%{role: :info, text: "· exported #{id} → #{path}"})
+            |> focus_composer()
+
+          {:error, reason} ->
+            term
+            |> append_entry(%{role: :info, text: "· export failed: #{inspect(reason)}"})
+            |> focus_composer()
+        end
+
+      {:error, reason} ->
+        term
+        |> append_entry(%{role: :info, text: "· export failed: #{inspect(reason)}"})
+        |> focus_composer()
+    end
+  end
+
+  defp start_new_session(term) do
+    state = current_state(term)
+
+    cond do
+      is_nil(state) ->
+        term
+        |> append_entry(%{
+          role: :info,
+          text: "· cannot start a new session: current state unavailable"
+        })
+        |> focus_composer()
+
+      true ->
+        workspace =
+          State.workspace(state) ||
+            Workspace.from_root(term.assigns.workspace_root || File.cwd!())
+
+        sandboxes = State.sandboxes(state)
+        model = term.assigns.model || Map.get(state, :model)
+
+        new_id = Session.new_id()
+
+        session_opts = [
+          id: new_id,
+          workspace: workspace,
+          sandboxes: sandboxes,
+          model: model,
+          agent: term.assigns.agent,
+          interactive: true,
+          test_mode: term.assigns.test_mode?
+        ]
+
+        case Session.Supervisor.start_session(session_opts) do
+          {:ok, _pid} ->
+            {:ok, new_state} = Session.state(new_id)
+            switch_to_session(term, new_state, "· new session #{new_id}")
+
+          {:error, reason} ->
+            term
+            |> append_entry(%{role: :info, text: "· new session failed: #{inspect(reason)}"})
+            |> focus_composer()
+        end
+    end
+  end
+
+  defp switch_session(term, id) do
+    if id == term.assigns.session_id do
+      focus_composer(term)
+    else
+      state =
+        case Session.state(id) do
+          {:ok, state} ->
+            state
+
+          _ ->
+            with {:ok, loaded} <- Store.load(id),
+                 {:ok, _pid} <-
+                   Session.resume(loaded, interactive: true, test_mode: term.assigns.test_mode?) do
+              elem(Session.state(id), 1)
+            else
+              _ -> nil
+            end
+        end
+
+      if state do
+        switch_to_session(term, state, "· switched to session #{id}")
       else
-        parent = self()
-
-        Task.start(fn ->
-          result = Session.run(session_id, text)
-          send(parent, {:__ran__, result})
-        end)
-
         term
+        |> append_entry(%{role: :info, text: "· could not load session #{id}"})
+        |> focus_composer()
       end
+    end
+  end
+
+  defp switch_to_session(term, state, note) do
+    old_id = term.assigns.session_id
+    if old_id != state.id, do: Session.unsubscribe(old_id)
+    Session.subscribe(state.id)
+
+    term =
+      assign(term, %{
+        session_id: state.id,
+        title: Map.get(state, :title) || workspace_name(state),
+        workspace: workspace_name(state),
+        workspace_root: workspace_root(state),
+        sandbox_label: active_sandbox_label(state),
+        model: Map.get(state, :model),
+        agent: agent_name(Map.get(state, :agent)),
+        active_agent: agent_name(Map.get(state, :agent)),
+        status: Map.get(state, :status, :idle),
+        stream: "",
+        reasoning: "",
+        active_tool: nil,
+        todos: Map.get(state, :todos, []),
+        pending: Map.get(state, :pending_tool_calls, []),
+        budget_prompt: budget_prompt(state),
+        doom_prompt: doom_prompt(state),
+        question_prompt: question_prompt(state),
+        question_state: nil,
+        palette: nil,
+        overlay_lines: nil,
+        overlay_title_override: nil,
+        composer: ""
+      })
+
+    term = seed_history_after_switch(term, state.id)
+
+    term
+    |> append_entry(%{role: :info, text: note})
+    |> focus_composer()
+  end
+
+  defp seed_history_after_switch(%{assigns: %{mode: :panel}} = term, session_id) do
+    entries = session_id |> Store.display() |> Enum.map(&Transcript.from_display/1)
+    assign(term, entries: entries)
+  end
+
+  defp seed_history_after_switch(%{assigns: %{mode: :inline}} = term, session_id) do
+    if is_pid(Map.get(term, :server)) do
+      Enum.reduce(Store.display(session_id), term, fn row, acc ->
+        Breeze.View.append_scrollback(
+          acc,
+          Transcript.format_for_scrollback(Transcript.from_display(row))
+        )
+      end)
+    else
+      term
+    end
+  end
+
+  defp close_overlay(term) do
+    term
+    |> assign(palette: nil, overlay_lines: nil, overlay_title_override: nil)
+    |> focus_composer()
+  end
+
+  defp current_state(term) do
+    case Session.state(term.assigns.session_id) do
+      {:ok, state} -> state
+      _ -> nil
+    end
+  end
+
+  defp primary_agents(term) do
+    state = current_state(term)
+
+    case Config.agents(
+           state && State.workspace(state),
+           state && State.sandbox(state)
+         ) do
+      {:ok, definitions} -> Enum.filter(definitions, &Agent.selectable?/1)
+      _ -> []
     end
   end
 
@@ -683,6 +1116,8 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay(assigns) do
     cond do
+      assigns.palette != nil -> :palette
+      Map.get(assigns, :overlay_lines) != nil -> :text_overlay
       assigns.pending != [] -> :approval
       assigns.budget_prompt != nil -> :budget
       assigns.doom_prompt != nil -> :doom
@@ -690,6 +1125,11 @@ defmodule CodingAgent.UI.BreezeTui do
       true -> nil
     end
   end
+
+  defp overlay_title(%{overlay: :palette, palette: palette}), do: palette.title
+
+  defp overlay_title(%{overlay: :text_overlay, overlay_title_override: title}),
+    do: title || "info"
 
   defp overlay_title(%{overlay: :approval}), do: "Approval required"
 
@@ -699,6 +1139,25 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay_title(%{overlay: :doom, doom_prompt: tool}), do: "Repeated call detected: #{tool}"
   defp overlay_title(%{overlay: :question}), do: "Question from the agent"
   defp overlay_title(_), do: nil
+
+  defp overlay_lines(%{overlay: :palette, palette: palette}) do
+    items = palette.items
+    index = Map.get(palette, :index, 0)
+
+    if items == [] do
+      ["(no entries)"]
+    else
+      start = max(index - 5, 0)
+
+      items
+      |> Enum.with_index()
+      |> Enum.slice(start, 11)
+      |> Enum.map(fn {item, i} ->
+        marker = if i == index, do: "›", else: " "
+        "#{marker} #{item.label}"
+      end)
+    end
+  end
 
   defp overlay_lines(%{overlay: :approval, pending: pending}) do
     pending
@@ -732,6 +1191,8 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_lines(_), do: []
 
+  defp overlay_hint(%{overlay: :palette}), do: "↑/↓ select · Enter choose · Esc close"
+  defp overlay_hint(%{overlay: :text_overlay}), do: "Esc close"
   defp overlay_hint(%{overlay: :approval}), do: "y approve · n reject · e edit · Esc reject"
   defp overlay_hint(%{overlay: :budget}), do: "y continue · n stop"
   defp overlay_hint(%{overlay: :doom}), do: "y continue · n reject"
