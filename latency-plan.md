@@ -751,3 +751,64 @@ Startup time, `mix test` wall time (≈ 98 s, its own topic), the sandbox's
 process-spawn cost as a general question, a benchmarking harness, and any
 rewrite of the turn loop. This plan is about *this* asymmetry: the same
 work costing more turns, or slower turns, than a peer harness.
+
+---
+
+## 11. Addendum 2026-12-25 — same model, new "feels slower" report
+
+The owner reported again that the coding agent with the same model
+(`ollama_cloud:deepseek-v4.1-flash`) feels much slower than opencode and
+takes visibly more tool rounds ("let me check this, check that"). The
+counters in §6 were read before the UI work; this is a fresh config/prompt
+comparison, **not yet a controlled A/B**. Deferred: the owner wants to
+finish the concept/UI phases first before spending live rounds on this.
+
+**Verified config differences (read from the host today):**
+
+| | coding-agent (`~/.config/coding-agent/config.toml`) | opencode (`~/.config/opencode/*`, `~/.local/state/opencode/model.json`) |
+|---|---|---|
+| model | `ollama_cloud:deepseek-v4.1-flash` | recent: `ollama-cloud/deepseek-v4.1-flash:1214` |
+| reasoning / variant | `reasoning_effort = "high"` (global, sent as req_llm's `:reasoning_effort`) | per-model variant: `deepseek-v4.1-flash:1214` → `default` (bare `deepseek-v4.1-flash` and `:1017` are set to `high`) |
+| round budget | `max_tool_rounds = 200` | not set |
+| compaction | soft `300000`, hard `450000` | `auto: true`, `prune: true`, `reserved: 150000` |
+| UI verbosity | full transcript | `verbosity: "medium"` |
+
+The model IDs also differ by suffix (`:1214` in opencode's state). The
+reasoning-variant mapping is the first thing to pin down: opencode's
+`default` variant for the model opencode was actually running, against our
+explicit `high`, is the largest single config-level lever and is a
+config-only A/B.
+
+**Hypotheses, ranked by expected effect × cost:** (each needs an A/B or
+measurement; do not promote to fact)
+
+1. **Reasoning effort is higher here (config).** Our explicit `high` against
+   opencode's `default` variant for `:1214` would inflate hidden reasoning
+   and the number of "let me check" steps. *Test:* start the coding agent
+   with `reasoning_effort = "default"` (or `medium`) and repeat the same
+   task; compare rounds, output tokens, reasoning chars, wall time.
+2. **Prompts push exploratory behaviour (H6/H7).**
+   `priv/coding-agent/agents/build.md` says "Work directly and verify after
+   acting: read before editing, run the tests, check the diff" and "When
+   something is uncertain, look it up in the code rather than guessing";
+   `priv/coding-agent/prompts/default.txt` says "Read the full file before
+   editing it" and "Search the codebase to understand the task". Together
+   with `high`, this rewards more read/verify loops than direct action.
+   *Test:* prompt tightening (F4) is already open; add "batch independent
+   calls", "stop exploring when enough context is present" and remove
+   repeated reassurance prose.
+3. **Tool calls still run sequentially (H2/F2).** `ToolRunner.execute/3` is
+   one `Enum.reduce`; opencode runs independent calls of a round
+   concurrently. Every read/search spawns its own `bwrap` process, so the
+   serial sum is visible. *Test:* F2 (bounded parallel auto calls, stable
+   result order).
+4. **Tool outputs stay in context until compaction.** Opencode's
+   `compaction.prune = true` discards old tool outputs; our harness keeps
+   large outputs until the soft/hard line. Larger contexts slow every
+   round and encourage re-verification. *Test:* measure average context /
+   cached tokens per round and compare with pruning old tool results.
+
+**Order if resumed:** (1) config-only reasoning-effort A/B first, then
+prompt tightening, then F2 parallel tools, then tool-output pruning. The
+config/UI phases of `05-ui-navigation.md` stay the priority until the
+owner can use the coding agent comfortably again.
