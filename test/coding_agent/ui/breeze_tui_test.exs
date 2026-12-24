@@ -192,6 +192,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.render_text!(session) =~ "⠋ thinking"
     assert Breeze.Test.metadata(session).assigns.last_activity_at != nil
 
+    assert {:noreply, _} = Breeze.Test.info(session, {:__spin_tick__, make_ref()})
+    assert Breeze.Test.render_text!(session) =~ "⠋ thinking"
+
     assert {:noreply, _} = Breeze.Test.info(session, :__spin_tick__)
     assert Breeze.Test.render_text!(session) =~ "⠙ thinking"
 
@@ -274,6 +277,37 @@ defmodule CodingAgent.UI.BreezeTuiTest do
              )
 
     assert Breeze.Test.render_text!(session) =~ "the agent asked a question"
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:provider_status, :down, "offline"}})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status == :interrupted
+    assert meta.question_prompt != nil
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "the agent asked a question"
+    assert text =~ "provider unavailable"
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:provider_status, :up}})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status == :interrupted
+    assert meta.question_prompt != nil
+    refute Breeze.Test.render_text!(session) =~ "provider unavailable"
+  end
+
+  test "provider health probe runs in the view task pool and is cached per session/model" do
+    parent = self()
+
+    runner = fn model, session_id ->
+      send(parent, {:health_probe, model, session_id})
+    end
+
+    {session, sid} = start_breeze(provider_health_runner: runner)
+
+    assert_receive {:health_probe, "openai:gpt-4o", ^sid}, 1_000
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert MapSet.member?(meta.health_checked, {sid, "openai:gpt-4o"})
   end
 
   test "slash commands: help/stats overlays, agent palette and model switch" do

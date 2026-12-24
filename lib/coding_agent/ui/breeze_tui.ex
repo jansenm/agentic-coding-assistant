@@ -72,9 +72,12 @@ defmodule CodingAgent.UI.BreezeTui do
     workspace = workspace_name(state)
     questions = question_prompt(state)
 
+    health_runner = Keyword.get(opts, :provider_health_runner)
+
     health_check? =
-      not test_mode? and not Keyword.has_key?(opts, :turn_runner) and
-        Keyword.get(opts, :provider_health, true) not in [false, "false"]
+      is_function(health_runner, 2) or
+        (not test_mode? and not Keyword.has_key?(opts, :turn_runner) and
+           Keyword.get(opts, :provider_health, true) not in [false, "false"])
 
     assigns = %{
       mode: mode,
@@ -132,6 +135,8 @@ defmodule CodingAgent.UI.BreezeTui do
       quit_armed_at: 0,
       test_mode?: test_mode?,
       health_check?: health_check?,
+      health_runner: health_runner,
+      health_checked: MapSet.new(),
       last_activity_at: nil,
       tool_started_at: nil,
       spin_frame: 0,
@@ -812,8 +817,14 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   def handle_info({:agent, {:provider_status, :down, reason}}, term) do
+    # Provider health is orthogonal to pauses/busy turns: only an idle
+    # (or already-error) view becomes :error, while an open approval/question
+    # pause keeps its own status and dialog.
     status =
-      if busy_status?(term.assigns.status), do: term.assigns.status, else: :error
+      case term.assigns.status do
+        :idle -> :error
+        _ -> term.assigns.status
+      end
 
     msg = "✖ provider unavailable: #{reason} — turns will fail until it is reachable"
 
@@ -845,16 +856,28 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply, term}
   end
 
-  def handle_info(:__spin_tick__, term) do
+  def handle_info(
+        {:__spin_tick__, ref},
+        %{assigns: %{spin_timer: {ref, _timer}}} = term
+      ) do
     term =
-      term
-      |> assign(
+      assign(term,
         spin_timer: nil,
         spin_frame: rem(Map.get(term.assigns, :spin_frame, 0) + 1, length(@spinner_frames))
       )
 
     term = if busy_status?(term.assigns.status), do: ensure_spin_timer(term), else: term
     {:noreply, term}
+  end
+
+  def handle_info({:__spin_tick__, _ref}, term), do: {:noreply, term}
+
+  # Manual tick for tests (test_mode does not arm wall-clock timers).
+  def handle_info(:__spin_tick__, term) do
+    {:noreply,
+     assign(term,
+       spin_frame: rem(Map.get(term.assigns, :spin_frame, 0) + 1, length(@spinner_frames))
+     )}
   end
 
   def handle_info(
@@ -3449,8 +3472,9 @@ defmodule CodingAgent.UI.BreezeTui do
       term
     else
       if busy_status?(term.assigns.status) and is_nil(Map.get(term.assigns, :spin_timer)) do
-        ref = Process.send_after(self(), :__spin_tick__, @spin_ms)
-        assign(term, spin_timer: ref)
+        ref = make_ref()
+        timer = Process.send_after(self(), {:__spin_tick__, ref}, @spin_ms)
+        assign(term, spin_timer: {ref, timer})
       else
         term
       end
@@ -3459,7 +3483,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp cancel_spin_timer(term) do
     case Map.get(term.assigns, :spin_timer) do
-      ref when is_reference(ref) -> Process.cancel_timer(ref)
+      {_ref, timer} when is_reference(timer) -> Process.cancel_timer(timer)
       _ -> :ok
     end
 
@@ -3470,13 +3494,22 @@ defmodule CodingAgent.UI.BreezeTui do
     if Map.get(term.assigns, :health_check?, false) and
          is_binary(term.assigns.session_id) and term.assigns.session_id != "" do
       model = term.assigns.model
+      key = {term.assigns.session_id, model}
+      checked = Map.get(term.assigns, :health_checked, MapSet.new())
 
-      if is_binary(model) and model != "" do
-        ProviderHealth.check_async(model, term.assigns.session_id)
+      if is_binary(model) and model != "" and not MapSet.member?(checked, key) do
+        runner = Map.get(term.assigns, :health_runner) || (&ProviderHealth.check/2)
+        session_id = term.assigns.session_id
+
+        term
+        |> assign(health_checked: MapSet.put(checked, key))
+        |> run_ui_task(:provider_health, fn -> runner.(model, session_id) end)
+      else
+        term
       end
+    else
+      term
     end
-
-    term
   end
 
   defp update_in_assigns(%{assigns: assigns} = term, fun) do
@@ -3596,7 +3629,12 @@ defmodule CodingAgent.UI.BreezeTui do
         true -> ""
       end
 
-    "#{status}#{elapsed} · #{assigns.active_agent || assigns.agent} · #{assigns.model}" <>
+    provider =
+      if Map.get(assigns, :provider_down?, false) and assigns.status != :error,
+        do: " · ✖ provider unavailable",
+        else: ""
+
+    "#{status}#{elapsed}#{provider} · #{assigns.active_agent || assigns.agent} · #{assigns.model}" <>
       "#{todo}#{view}#{confirm}"
   end
 

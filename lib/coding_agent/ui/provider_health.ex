@@ -43,15 +43,22 @@ defmodule CodingAgent.UI.ProviderHealth do
   await it.
   """
   def check_async(model, session_id) do
-    Task.start(fn ->
-      case probe_model(model, session_id) do
-        :ok ->
-          broadcast(session_id, {:provider_status, :up})
+    Task.start(fn -> check(model, session_id) end)
+  end
 
-        {:error, reason} ->
-          broadcast(session_id, {:provider_status, :down, reason})
-      end
-    end)
+  @doc """
+  Runs the probe and broadcasts the result synchronously in the caller.
+  The Breeze view runs this inside its supervised UI task pool so the probe is
+  cancelled with the view and cannot outlive it.
+  """
+  def check(model, session_id) do
+    case probe_model(model, session_id) do
+      :ok ->
+        broadcast(session_id, {:provider_status, :up})
+
+      {:error, reason} ->
+        broadcast(session_id, {:provider_status, :down, reason})
+    end
   end
 
   @doc """
