@@ -21,10 +21,10 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.{Agent, Config, ToolCall}
   alias CodingAgent.Core.Providers.{Catalog, Discovery}
   alias CodingAgent.Core.Session
-  alias CodingAgent.Core.Session.{Export, State, Store, ToolRunner}
+  alias CodingAgent.Core.Session.{Export, State, Store, Timing, ToolRunner, Usage}
   alias CodingAgent.Core.Tools.ListFiles
   alias CodingAgent.Core.Workspace
-  alias CodingAgent.UI.Breeze.{ComposerImplicit, Transcript}
+  alias CodingAgent.UI.Breeze.{ComposerImplicit, Sidebar, Transcript}
   alias CodingAgent.UI.{Commands, Display, Keymap, Stats, Tabs}
 
   # Esc confirmation windows: a lone Esc never stops or quits, a second
@@ -63,6 +63,16 @@ defmodule CodingAgent.UI.BreezeTui do
       send_spec: Keymap.spec(keymap, :send_input),
       active_tool: nil,
       todos: Map.get(state, :todos, []),
+      sidebar_visible?: Keyword.get(opts, :sidebar, true),
+      usage: Usage.from_map(Map.get(state, :usage)),
+      timing: Timing.restore(Map.get(state, :timing)),
+      session_effort: Map.get(state, :reasoning_effort),
+      compaction_window: Map.get(state, :context_window, 0),
+      compaction_soft: Map.get(state, :compaction_soft_limit, 0),
+      compaction_hard: Map.get(state, :compaction_hard_limit, 0),
+      context_window_source: Map.get(state, :context_window_source),
+      trailer_bytes: 0,
+      provider_down?: false,
       pending: Map.get(state, :pending_tool_calls, []),
       budget_prompt: budget_prompt(state),
       doom_prompt: doom_prompt(state),
@@ -168,10 +178,27 @@ defmodule CodingAgent.UI.BreezeTui do
     deck_height = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
     transcript_height = max(screen_height - 1 - deck_height, 1)
 
+    sidebar_visible? =
+      Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
+
+    sidebar_width = if sidebar_visible?, do: Sidebar.default_width(), else: 0
+    content_width = max(screen_width - sidebar_width, 20)
+
     assigns = Map.put(assigns, :overlay, overlay(assigns))
 
     assigns =
       assign(assigns, %{
+        row_class:
+          if(assigns.mode == :panel,
+            do: "inline width-full height-full bg",
+            else: "inline width-full"
+          ),
+        main_class: if(assigns.mode == :panel, do: "width-full height-full", else: "width-full"),
+        sidebar_class:
+          if(assigns.mode == :panel,
+            do: "width-36 height-full bg-panel padding-left-1 padding-right-1 overflow-hidden",
+            else: "width-36 bg-panel padding-left-1 padding-right-1 overflow-hidden"
+          ),
         root_class:
           if(assigns.mode == :panel, do: "width-full height-full bg", else: "width-full"),
         deck_class:
@@ -180,10 +207,12 @@ defmodule CodingAgent.UI.BreezeTui do
             else: "width-full bg-panel padding-left-1 padding-right-1"
           ),
         transcript_height: transcript_height,
+        sidebar_visible: sidebar_visible?,
+        sidebar_lines: if(sidebar_visible?, do: sidebar_lines(assigns), else: []),
         header_text:
           BackBreeze.String.truncate(
             "#{assigns.title}  ·  #{assigns.workspace}  ·  #{assigns.agent} / #{assigns.model}",
-            max(screen_width - 2, 1)
+            max(content_width - 2, 1)
           ),
         entry_views:
           if(assigns.mode == :panel,
@@ -203,57 +232,66 @@ defmodule CodingAgent.UI.BreezeTui do
 
     ~H"""
     <box class={@root_class}>
-      <box
-        :if={@mode == :panel}
-        class="inline width-full height-1 bg-panel padding-left-1 padding-right-1"
-      >
-        <box class="inline bold">{@header_text}</box>
-      </box>
-      <box :if={@mode == :panel} class="width-full bg" style={%{height: @transcript_height}}>
-        <.scroll
-          id="transcript"
-          scroll-autoscroll="bottom"
-          class="width-full height-full padding-left-1 padding-right-1"
-        >
-          <box :for={entry <- @entry_views} class="width-full height-auto padding-bottom-1">
-            <box class={entry.label_class <> " width-full height-auto"}>{entry.label}</box>
-            <box class={entry.body_class <> " width-full height-auto"}>{entry.text}</box>
+      <box class={@row_class}>
+        <box :if={@sidebar_visible} class={@sidebar_class}>
+          <box :for={line <- @sidebar_lines} class="width-full height-1 overflow-hidden text-muted">
+            {line}
           </box>
-        </.scroll>
-      </box>
-      <box class={@deck_class}>
-        <box
-          :if={@overlay != nil}
-          id="overlay"
-          focusable
-          class="width-full border-rounded border-warning padding-left-1 padding-right-1 padding-top-1 padding-bottom-1"
-        >
-          <box class="bold text-warning">{@overlay_title}</box>
-          <box :for={line <- @overlay_lines} class="text-muted">{line}</box>
-          <box class="text-muted">{@overlay_hint}</box>
         </box>
-        <box class="inline width-full height-1 overflow-hidden">
-          <box class={if @status == :interrupted or @status == :error do
+        <box class={@main_class}>
+          <box
+            :if={@mode == :panel}
+            class="inline width-full height-1 bg-panel padding-left-1 padding-right-1"
+          >
+            <box class="inline bold">{@header_text}</box>
+          </box>
+          <box :if={@mode == :panel} class="width-full bg" style={%{height: @transcript_height}}>
+            <.scroll
+              id="transcript"
+              scroll-autoscroll="bottom"
+              class="width-full height-full padding-left-1 padding-right-1"
+            >
+              <box :for={entry <- @entry_views} class="width-full height-auto padding-bottom-1">
+                <box class={entry.label_class <> " width-full height-auto"}>{entry.label}</box>
+                <box class={entry.body_class <> " width-full height-auto"}>{entry.text}</box>
+              </box>
+            </.scroll>
+          </box>
+          <box class={@deck_class}>
+            <box
+              :if={@overlay != nil}
+              id="overlay"
+              focusable
+              class="width-full border-rounded border-warning padding-left-1 padding-right-1 padding-top-1 padding-bottom-1"
+            >
+              <box class="bold text-warning">{@overlay_title}</box>
+              <box :for={line <- @overlay_lines} class="text-muted">{line}</box>
+              <box class="text-muted">{@overlay_hint}</box>
+            </box>
+            <box class="inline width-full height-1 overflow-hidden">
+              <box class={if @status == :interrupted or @status == :error do
       "bold text-warning"
     else
       "text"
     end}>
-            {@status_text}
+                {@status_text}
+              </box>
+            </box>
+            <box class="width-full height-1 overflow-hidden text-muted">
+              <box :if={@stream_preview != ""} class="text">{@stream_preview}</box>
+              <box :if={@stream_preview == ""} class="text-muted"></box>
+            </box>
+            <box
+              :if={@debug_visible?}
+              class="width-full height-1 overflow-hidden text-muted"
+            >
+              {@debug_text}
+            </box>
+            <.composer value={@composer} send_spec={@send_spec} keymap={@keymap} />
+            <box class="inline width-full height-1 overflow-hidden">
+              <.keybinding_bar keybindings={@breeze.keybindings} />
+            </box>
           </box>
-        </box>
-        <box class="width-full height-1 overflow-hidden text-muted">
-          <box :if={@stream_preview != ""} class="text">{@stream_preview}</box>
-          <box :if={@stream_preview == ""} class="text-muted"></box>
-        </box>
-        <box
-          :if={@debug_visible?}
-          class="width-full height-1 overflow-hidden text-muted"
-        >
-          {@debug_text}
-        </box>
-        <.composer value={@composer} send_spec={@send_spec} keymap={@keymap} />
-        <box class="inline width-full height-1 overflow-hidden">
-          <.keybinding_bar keybindings={@breeze.keybindings} />
         </box>
       </box>
     </box>
@@ -576,14 +614,45 @@ defmodule CodingAgent.UI.BreezeTui do
      |> append_entry(%{role: :info, text: "· subagent finished: #{inspect(outcome)}"})}
   end
 
+  def handle_info({:agent, {:usage_updated, usage}}, term) do
+    {:noreply, assign(term, usage: Usage.from_map(usage))}
+  end
+
+  def handle_info({:agent, {:timing, timing}}, term) do
+    {:noreply, assign(term, timing: Timing.restore(timing))}
+  end
+
+  def handle_info({:agent, {:trailer_bytes, bytes}}, term) do
+    {:noreply, assign(term, trailer_bytes: bytes)}
+  end
+
+  def handle_info({:agent, {:context_window, window, soft, hard}}, term) do
+    source =
+      case Session.state(term.assigns.session_id) do
+        {:ok, state} -> Map.get(state, :context_window_source)
+        _ -> term.assigns.context_window_source
+      end
+
+    {:noreply,
+     assign(term,
+       compaction_window: window,
+       compaction_soft: soft,
+       compaction_hard: hard,
+       context_window_source: source
+     )}
+  end
+
   def handle_info({:agent, {:provider_status, :down, reason}}, term) do
     {:noreply,
      term
      |> touch()
+     |> assign(provider_down?: true)
      |> append_entry(%{role: :info, text: "✖ provider unavailable: #{reason}"})}
   end
 
-  def handle_info({:agent, {:provider_status, :up}}, term), do: {:noreply, term}
+  def handle_info({:agent, {:provider_status, :up}}, term) do
+    {:noreply, assign(term, provider_down?: false)}
+  end
 
   def handle_info({:__run__, prompt}, term) do
     case send_prompt(term, prompt) do
@@ -947,18 +1016,9 @@ defmodule CodingAgent.UI.BreezeTui do
   defp run_command(term, %{action: :toggle_tool_output}, _args), do: toggle_tool_output(term)
 
   defp run_command(term, %{action: :toggle_sidebar}, _args) do
-    if term.assigns.overlay_lines != nil and term.assigns.overlay_title_override == "sidebar" do
-      close_overlay(term)
-    else
-      term
-      |> assign(
-        overlay_lines: sidebar_lines(term),
-        overlay_title_override: "sidebar",
-        palette: nil,
-        file_popup: nil
-      )
-      |> focus_overlay()
-    end
+    term
+    |> assign(sidebar_visible?: not Map.get(term.assigns, :sidebar_visible?, true))
+    |> focus_composer()
   end
 
   defp run_command(term, %{action: :toggle_debug}, _args) do
@@ -1727,6 +1787,15 @@ defmodule CodingAgent.UI.BreezeTui do
         reasoning: "",
         active_tool: nil,
         todos: Map.get(state, :todos, []),
+        usage: Usage.from_map(Map.get(state, :usage)),
+        timing: Timing.restore(Map.get(state, :timing)),
+        session_effort: Map.get(state, :reasoning_effort),
+        compaction_window: Map.get(state, :context_window, 0),
+        compaction_soft: Map.get(state, :compaction_soft_limit, 0),
+        compaction_hard: Map.get(state, :compaction_hard_limit, 0),
+        context_window_source: Map.get(state, :context_window_source),
+        trailer_bytes: 0,
+        provider_down?: false,
         pending: Map.get(state, :pending_tool_calls, []),
         budget_prompt: budget_prompt(state),
         doom_prompt: doom_prompt(state),
@@ -2626,71 +2695,30 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp sidebar_lines(term) do
-    identity = [
-      "session   #{term.assigns.session_id}",
-      "workspace #{term.assigns.workspace || "-"}",
-      "root      #{term.assigns.workspace_root || "-"}",
-      "sandbox   #{term.assigns.sandbox_label || "single root"}",
-      "agent     #{term.assigns.active_agent || term.assigns.agent || "-"}",
-      "model     #{term.assigns.model || "-"}",
-      "status    #{term.assigns.status}"
-    ]
-
-    live = sidebar_live_lines(term)
-    if live == [], do: identity, else: identity ++ ["" | live]
-  end
-
-  defp sidebar_live_lines(term) do
-    todos =
-      case Map.get(term.assigns, :todos, []) do
-        [] ->
-          []
-
-        list ->
-          lines = list |> Enum.take(8) |> Enum.map(&sidebar_todo_line/1)
-          extra = if length(list) > 8, do: ["… +#{length(list) - 8} more"], else: []
-          ["todos"] ++ lines ++ extra
-      end
-
-    subagents =
-      case term.assigns.tabs.subagents
-           |> Enum.reject(fn {_id, child} -> Map.get(child, :finished?, false) end) do
-        [] ->
-          []
-
-        list ->
-          lines =
-            list
-            |> Enum.take(8)
-            |> Enum.map(fn {id, child} ->
-              active? = term.assigns.tabs.active == id
-              marker = if active?, do: "▸ ", else: "· "
-              "#{marker}#{Map.get(child, :agent) || "?"} · #{Map.get(child, :model) || "-"}"
-            end)
-
-          ["subagents"] ++ lines
-      end
-
-    case Enum.reject([todos, subagents], &(&1 == [])) do
-      [] -> []
-      [only] -> only
-      [first, second] -> first ++ [""] ++ second
-    end
-  end
-
-  defp sidebar_todo_line(todo) do
-    status = to_string(todo["status"] || todo[:status] || "pending")
-    content = to_string(todo["content"] || todo[:content] || "")
-
-    glyph =
-      case status do
-        "completed" -> "✓"
-        "in_progress" -> "◐"
-        _ -> "○"
-      end
-
-    "#{glyph} #{content}"
+  defp sidebar_lines(assigns) do
+    Sidebar.new(
+      scope_root: assigns.workspace_root,
+      workspace: assigns.workspace,
+      sandbox: assigns.sandbox_label,
+      session_id: assigns.session_id,
+      running_agent: assigns.active_agent,
+      next_agent: assigns.agent,
+      busy?: assigns.status in [:running, :streaming],
+      model: assigns.model,
+      effort: Map.get(assigns, :session_effort),
+      usage: Usage.from_map(Map.get(assigns, :usage)),
+      window: Map.get(assigns, :compaction_window, 0),
+      soft: Map.get(assigns, :compaction_soft, 0),
+      hard: Map.get(assigns, :compaction_hard, 0),
+      window_source: Map.get(assigns, :context_window_source),
+      timing: Map.get(assigns, :timing) || Timing.new(),
+      todos: Map.get(assigns, :todos, []),
+      subagents: assigns.tabs.subagents,
+      active_tab: Tabs.active_id(assigns.tabs),
+      provider_down?: Map.get(assigns, :provider_down?, false),
+      width: Sidebar.default_width()
+    )
+    |> Sidebar.lines()
   end
 
   defp debug_text(assigns) do
@@ -2704,10 +2732,11 @@ defmodule CodingAgent.UI.BreezeTui do
         _ -> "-"
       end
 
-    "debug · #{String.slice(to_string(assigns.session_id), 0, 12)} · mode=#{assigns.mode}" <>
+    "debug · mode=#{assigns.mode} · #{size_text}" <>
+      " · session=#{String.slice(to_string(assigns.session_id), 0, 12)}" <>
       " · entries=#{length(assigns.entries)} · pending=#{length(assigns.pending)}" <>
       " · tabs=#{map_size(tabs.subagents)} · stream=#{byte_size(to_string(assigns.stream))}" <>
-      " · focus=#{focus} · #{size_text}"
+      " · focus=#{focus}"
   end
 
   defp status_text(assigns) do

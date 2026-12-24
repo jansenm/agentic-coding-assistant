@@ -370,30 +370,39 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute Breeze.Test.render_text!(session) =~ "tool line 8"
   end
 
-  test "/sidebar opens the session card overlay and Esc closes it" do
+  test "sidebar panel is visible by default and /sidebar toggles it" do
     {session, sid} = start_breeze()
-    Breeze.Test.render_text!(session)
+    text = Breeze.Test.render_text!(session)
+
+    assert text =~ "workspace  breeze-tui"
+    assert text =~ ~r/session\s+#{Regex.escape(String.slice(sid, 0, 22))}/
+    assert text =~ ~r/model\s+gpt-4o/
+    assert text =~ ~r/provider\s+openai/
+    assert text =~ ~r/tokens in\s+0/
+    assert text =~ ~r/context\s+0/
+    assert text =~ ~r/soft at\s+250\.0k tok/
+    assert text =~ ~r/hard at\s+436\.0k tok/
+    assert Breeze.Test.metadata(session).assigns.sidebar_visible? == true
 
     assert {:noreply, "composer", true} = type(session, "/sidebar")
 
-    assert {:noreply, "overlay", true} =
+    assert {:noreply, "composer", true} =
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
 
-    meta = Breeze.Test.metadata(session).assigns
-    assert meta.overlay_title_override == "sidebar"
-    assert Enum.any?(meta.overlay_lines, &(&1 =~ "session   #{sid}"))
-    assert Enum.any?(meta.overlay_lines, &(&1 =~ "workspace"))
-    assert Enum.any?(meta.overlay_lines, &(&1 =~ "model     openai:gpt-4o"))
+    assert Breeze.Test.metadata(session).assigns.sidebar_visible? == false
+    refute Breeze.Test.render_text!(session) =~ "tokens in"
 
-    text = Breeze.Test.render_text!(session)
-    assert text =~ "sidebar"
-    assert text =~ "sandbox"
+    _ = Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/sidebar")
 
-    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
-    assert Breeze.Test.metadata(session).assigns.overlay_lines == nil
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert Breeze.Test.metadata(session).assigns.sidebar_visible? == true
+    assert Breeze.Test.render_text!(session) =~ "tokens in"
   end
 
-  test "/sidebar shows live todos and active subagents" do
+  test "sidebar shows live todos, subagents, usage, timing and context updates" do
     {session, sid} = start_breeze()
     Breeze.Test.render_text!(session)
 
@@ -410,15 +419,38 @@ defmodule CodingAgent.UI.BreezeTuiTest do
                {:agent, sid, {:subagent_started, "child-1", "explore", "openai:gpt-4o"}}
              )
 
-    assert {:noreply, "composer", true} = type(session, "/sidebar")
+    usage = %CodingAgent.Core.Session.Usage{
+      input_tokens: 12_345,
+      output_tokens: 678,
+      cached_tokens: 500,
+      cost: 0.0123
+    }
 
-    assert {:noreply, "overlay", true} =
-             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+    timing = %CodingAgent.Core.Session.Timing{
+      rounds: 2,
+      llm_ms: 1_500,
+      tool_ms: 500,
+      last: %{llm_ms: 800, tool_ms: 200}
+    }
 
-    lines = Breeze.Test.metadata(session).assigns.overlay_lines
-    assert Enum.any?(lines, &(&1 =~ "✓ write tests"))
-    assert Enum.any?(lines, &(&1 =~ "◐ ship it"))
-    assert Enum.any?(lines, &(&1 =~ "explore · openai:gpt-4o"))
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:usage_updated, usage}})
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:timing, timing}})
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:context_window, 200_000, 100_000, 164_000}}
+             )
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "✓ write tests"
+    assert text =~ "◐ ship it"
+    assert text =~ "explore · openai:gpt-4o"
+    assert text =~ "12.3k"
+    assert text =~ "678"
+    assert text =~ "800 ms + 200 ms"
+    assert text =~ "100.0k tok"
+    assert text =~ "164.0k tok"
   end
 
   test "/debug toggles the debug line" do
