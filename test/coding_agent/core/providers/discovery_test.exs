@@ -6,6 +6,7 @@ defmodule CodingAgent.Core.Providers.DiscoveryTest do
   use ExUnit.Case, async: false
 
   alias CodingAgent.Core.Providers.Discovery
+  alias CodingAgent.TestCatalog
 
   # one raw gen_tcp responder per test: replies to the first request
   # with `body`, records the request bytes for assertions
@@ -209,7 +210,7 @@ defmodule CodingAgent.Core.Providers.DiscoveryTest do
       # for the process lifetime. This owns the global llm_db store for its
       # duration and reloads on exit so later sync tests still see a catalog.
       LLMDB.Catalog.clear!()
-      on_exit(fn -> LLMDB.load() end)
+      on_exit(fn -> TestCatalog.load!() end)
       refute CodingAgent.Core.Providers.Catalog.ready?()
 
       # a FRESH process: the cache lives in the process dictionary
@@ -223,7 +224,7 @@ defmodule CodingAgent.Core.Providers.DiscoveryTest do
       assert cached? == nil
 
       # once ready, the fetch is cached as before
-      LLMDB.load()
+      TestCatalog.load!()
       assert CodingAgent.Core.Providers.Catalog.ready?()
 
       cached? =

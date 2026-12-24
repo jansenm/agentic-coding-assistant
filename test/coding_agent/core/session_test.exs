@@ -165,7 +165,7 @@ defmodule CodingAgent.Core.SessionTest do
   describe "session process" do
     test "starts with idle status and system message in context" do
       id = "test-#{System.unique_integer()}"
-      start_supervised!({Session, id: id, model: "anthropic:claude-haiku-4-5"})
+      start_supervised!({Session, id: id, model: "anthropic:claude-haiku-4-5", test_mode: true})
 
       {:ok, %State{} = state} = Session.state(id)
       assert state.status == :idle
@@ -178,7 +178,7 @@ defmodule CodingAgent.Core.SessionTest do
 
       default = CodingAgent.model() || "ollama:test-model"
 
-      start_supervised!({Session, id: id, model: default})
+      start_supervised!({Session, id: id, model: default, test_mode: true})
 
       assert {:ok, %State{} = state} = Session.state(id)
       assert state.model == default
@@ -210,7 +210,7 @@ defmodule CodingAgent.Core.SessionTest do
       # subscribing from the test process must not register the test in
       # the event registry more than once, and DOWN cleanup must not crash
       id = "test-#{System.unique_integer()}"
-      start_supervised!({Session, id: id, model: "anthropic:claude-haiku-4-5"})
+      start_supervised!({Session, id: id, model: "anthropic:claude-haiku-4-5", test_mode: true})
       assert :ok = Session.subscribe(id)
       assert {:ok, %State{}} = Session.state(id)
     end
@@ -231,6 +231,7 @@ defmodule CodingAgent.Core.SessionTest do
         {Session,
          id: id,
          model: "anthropic:claude-haiku-4-5",
+         test_mode: true,
          usage: usage,
          compaction_warned: true,
          compaction_backoff: 2}
@@ -269,6 +270,7 @@ defmodule CodingAgent.Core.SessionTest do
         {Session,
          id: id,
          model: "anthropic:claude-haiku-4-5",
+         test_mode: true,
          context: context,
          usage: %{input_tokens: 123_456, output_tokens: 7, last_input_tokens: 50_000, cost: nil}}
       )

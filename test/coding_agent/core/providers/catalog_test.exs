@@ -5,15 +5,16 @@
 defmodule CodingAgent.Core.Providers.CatalogTest do
   @moduledoc """
   Unit tests for the catalog boundary (ADR 039): the non-blocking window
-  lookup and the subscribe/notify contract. These run against the real
-  (bundled) llm_db snapshot; the app's warm makes it ready within a few
-  seconds, which `wait_ready/0` covers.
+  lookup and the subscribe/notify contract. These run against the small test
+  catalog fixture (`CodingAgent.TestCatalog`); the app's warm makes it ready
+  quickly, which `wait_ready/0` covers.
   """
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
 
   alias CodingAgent.Core.Providers.Catalog
+  alias CodingAgent.TestCatalog
 
   # The catalog warms in a `handle_continue` after app start, so it may
   # still be loading when the first test runs. Poll briefly for readiness
@@ -24,6 +25,16 @@ defmodule CodingAgent.Core.Providers.CatalogTest do
       System.monotonic_time(:millisecond) >= deadline -> flunk("catalog never became ready")
       true -> Process.sleep(20) && wait_ready(deadline)
     end
+  end
+
+  test "the test catalog fixture carries the models and windows the suite relies on" do
+    document = TestCatalog.document()
+    models = document["providers"]["openai"]["models"]
+
+    assert models["gpt-4o"]["limits"]["context"] == 128_000
+    assert models["gpt-3.5-turbo"]["limits"]["context"] == 16_385
+    refute Map.has_key?(models, "gpt-9")
+    assert is_binary(document["generated_at"])
   end
 
   test "a cataloged model resolves its window" do
@@ -52,7 +63,7 @@ defmodule CodingAgent.Core.Providers.CatalogTest do
   # is missing from a snapshot cut 2026-08-23, and its window is a guess).
   # The date comes from the snapshot's own `:meta.source_generated_at`,
   # not from when this process loaded it.
-  test "snapshot_age dates the packaged snapshot (N106)" do
+  test "snapshot_age dates the test fixture snapshot (N106)" do
     wait_ready()
     assert age = Catalog.snapshot_age()
     assert age =~ ~r/^\d{4}-\d{2}-\d{2} \(\d+d\)$/
@@ -64,7 +75,7 @@ defmodule CodingAgent.Core.Providers.CatalogTest do
 
   test "snapshot_age is \"unknown\" while the catalog is cold" do
     LLMDB.Catalog.clear!()
-    on_exit(fn -> LLMDB.load() end)
+    on_exit(fn -> TestCatalog.load!() end)
 
     assert Catalog.snapshot_age() == "unknown"
   end
@@ -76,7 +87,7 @@ defmodule CodingAgent.Core.Providers.CatalogTest do
   # later sync tests still see a catalog.
   test "while loading, the window is :loading and Config falls back" do
     LLMDB.Catalog.clear!()
-    on_exit(fn -> LLMDB.load() end)
+    on_exit(fn -> TestCatalog.load!() end)
 
     refute Catalog.ready?()
     assert :loading = Catalog.context_window("openai:gpt-4o")
@@ -93,7 +104,7 @@ defmodule CodingAgent.Core.Providers.CatalogTest do
     alias CodingAgent.Core.Session
 
     LLMDB.Catalog.clear!()
-    on_exit(fn -> LLMDB.load() end)
+    on_exit(fn -> TestCatalog.load!() end)
 
     id = "catalog-resolve-#{System.unique_integer([:positive])}"
     {:ok, pid} = CodingAgent.Core.Session.Supervisor.start_session(id: id, model: "openai:gpt-4o")
@@ -103,7 +114,7 @@ defmodule CodingAgent.Core.Providers.CatalogTest do
     assert {:ok, %{context_window: 500_000}} = Session.state(id)
 
     # the catalog finishes: the session re-resolves and broadcasts
-    LLMDB.load()
+    TestCatalog.load!()
     send(pid, {:catalog, :updated})
 
     assert_receive {:agent, ^id, {:context_window, window, soft, hard}}, 2000
@@ -127,7 +138,7 @@ defmodule CodingAgent.Core.Providers.CatalogTest do
     alias CodingAgent.Core.Session
 
     LLMDB.Catalog.clear!()
-    on_exit(fn -> LLMDB.load() end)
+    on_exit(fn -> TestCatalog.load!() end)
 
     id = "catalog-source-flip-#{System.unique_integer([:positive])}"
 
@@ -145,7 +156,7 @@ defmodule CodingAgent.Core.Providers.CatalogTest do
     # and is part of this test's contract
     log =
       capture_log(fn ->
-        LLMDB.load()
+        TestCatalog.load!()
         send(pid, {:catalog, :updated})
 
         assert_receive {:agent, ^id, {:context_window, window, soft, hard}}, 2000

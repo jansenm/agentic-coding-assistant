@@ -21,7 +21,7 @@ defmodule CodingAgent.Core.Providers.CatalogLifecycleTest do
 
     * the catalog is a process-wide SINGLETON over a process-wide store
       (`:persistent_term`), so each test states the starting point it needs
-      (``reset_to_packaged/0``) and hands the store back on the way out. A test
+      (``reset_to_fixture/0``) and hands the store back on the way out. A test
       that restarted the child instead made an unrelated sync test see a cold
       catalog — the store is shared with every other file in the suite;
     * the timer is OFF for the whole run (`config/test.exs`:
@@ -36,6 +36,7 @@ defmodule CodingAgent.Core.Providers.CatalogLifecycleTest do
   import ExUnit.CaptureLog
 
   alias CodingAgent.Core.Providers.Catalog
+  alias CodingAgent.TestCatalog
 
   @release_cut "2026-10-17T00:00:00Z"
 
@@ -61,13 +62,13 @@ defmodule CodingAgent.Core.Providers.CatalogLifecycleTest do
     CodingAgent.TestCatalogFetch.respond(release_document())
 
     # Known starting point: the store is process-wide, so a previous test's
-    # artifact would otherwise still be what this one reads. The packaged
-    # snapshot is exactly what a fresh boot sees.
-    reset_to_packaged()
+    # artifact would otherwise still be what this one reads. The small fixture
+    # snapshot is what the test-configured warm loads.
+    reset_to_fixture()
 
     on_exit(fn ->
       configure(interval_ms: :never)
-      reset_to_packaged()
+      reset_to_fixture()
       Application.put_env(:coding_agent, :catalog_refresh, previous_refresh)
       CodingAgent.TestCatalogFetch.restore(previous_response)
       File.rm_rf!(dir)
@@ -83,8 +84,8 @@ defmodule CodingAgent.Core.Providers.CatalogLifecycleTest do
     Application.put_env(:coding_agent, :catalog_refresh, Keyword.merge(current, values))
   end
 
-  defp reset_to_packaged do
-    {:ok, _snapshot} = LLMDB.load(snapshot_source: :packaged)
+  defp reset_to_fixture do
+    TestCatalog.load!()
     :ok
   end
 
@@ -133,9 +134,8 @@ defmodule CodingAgent.Core.Providers.CatalogLifecycleTest do
     }
   end
 
-  defp packaged_cut do
-    {:ok, document} = LLMDB.Snapshot.read(LLMDB.Snapshot.packaged_path())
-    document["generated_at"]
+  defp fixture_cut do
+    TestCatalog.document()["generated_at"]
   end
 
   defp loaded_cut do
@@ -165,8 +165,8 @@ defmodule CodingAgent.Core.Providers.CatalogLifecycleTest do
 
   test "a refresh re-loads the catalog, and the window a model only the new cut knows follows",
        %{artifact: artifact, dir: dir} do
-    # the setup put the store back on the packaged snapshot
-    assert loaded_cut() == packaged_cut()
+    # the setup put the store back on the small test fixture
+    assert loaded_cut() == fixture_cut()
     assert :unknown = Catalog.context_window("openai:gpt-9")
 
     assert :started = Catalog.refresh()

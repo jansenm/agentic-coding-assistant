@@ -729,15 +729,22 @@ defmodule CodingAgent.Core.CompactionTest do
     s = state(usage: %{last_input_tokens: 1_000}, id: "n43-#{System.unique_integer()}")
     Interrupt.clear(s.id)
 
+    parent = self()
+
     task =
       Task.async(fn ->
         Compactor.compact_now(s, :user, fn _state, _span, _prior ->
-          Process.sleep(3_000)
-          {:ok, "too late"}
+          send(parent, {:summarize_started, self()})
+
+          receive do
+            :release -> {:ok, "too late"}
+          after
+            2_000 -> {:ok, "too late"}
+          end
         end)
       end)
 
-    Process.sleep(300)
+    assert_receive {:summarize_started, _worker}, 1_000
     Interrupt.request(s.id)
 
     assert {^s, :interrupted} = Task.await(task, 2_000)

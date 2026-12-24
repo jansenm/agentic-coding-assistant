@@ -63,6 +63,34 @@ defmodule CodingAgent.Core.Session.StreamCloseTest do
 
   defp connections(counter), do: :counters.get(counter, 1)
 
+  # Wait until the socket count has been stable long enough that an abandoned
+  # transport retry would have shown up. 500ms is still far below the old
+  # fixed 2s and avoids slowing the whole suite down.
+  defp settled_connections(counter, stable_ms \\ 500, timeout_ms \\ 2_500) do
+    now = System.monotonic_time(:millisecond)
+    settle_loop(counter, stable_ms, now + timeout_ms, connections(counter), now)
+  end
+
+  defp settle_loop(counter, stable_ms, deadline, last, last_change) do
+    now = System.monotonic_time(:millisecond)
+    current = connections(counter)
+
+    cond do
+      current != last ->
+        settle_loop(counter, stable_ms, deadline, current, now)
+
+      now - last_change >= stable_ms ->
+        current
+
+      now >= deadline ->
+        current
+
+      true ->
+        Process.sleep(50)
+        settle_loop(counter, stable_ms, deadline, last, last_change)
+    end
+  end
+
   test "a failed turn does not leave req_llm transport retries running (N29)" do
     root = Path.join(System.tmp_dir!(), "n29-#{System.unique_integer([:positive])}")
     File.mkdir_p!(Path.join(root, ".coding-agent"))
@@ -102,8 +130,7 @@ defmodule CodingAgent.Core.Session.StreamCloseTest do
     assert log =~ "provider timeout; retry 1/3"
 
     # Settle: any abandoned transport retry would open more sockets here.
-    Process.sleep(2_000)
-    settled = connections(stub.counter)
+    settled = settled_connections(stub.counter)
 
     # The session makes at most `provider_retries + 1` = 4 attempts; with
     # the stream closed that bounds the sockets at 4. Without the close,

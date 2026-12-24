@@ -24,8 +24,15 @@ config :coding_agent, sandbox: CodingAgent.TestSandbox.Stub
 # The model catalog must not refresh in a test run: a refresh downloads ~11 MB
 # from llm_db's release host. `Catalog` then never arms its daily check, and
 # the pipeline is exercised directly through `Catalog.Refresh`'s parameterized
-# entry points, with local documents and a local fetcher.
-config :coding_agent, catalog_refresh: [interval_ms: :never]
+# entry points, with local documents and a local fetcher. The warm-up loads the
+# tiny test fixture instead of llm_db's ~8 MB packaged snapshot (see
+# `CodingAgent.TestCatalog`); production keeps the packaged snapshot.
+config :coding_agent,
+  catalog_refresh: [
+    interval_ms: :never,
+    artifact: Path.expand("../test/fixtures/catalog.json", __DIR__),
+    fetch: {CodingAgent.TestCatalogFetch, :call, []}
+  ]
 
 # The workspace reaper is exercised directly in tests; its supervised timer
 # must not delete test sessions whose temporary roots are removed on exit.

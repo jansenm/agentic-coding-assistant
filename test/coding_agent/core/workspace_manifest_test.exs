@@ -520,7 +520,7 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
               ~S|Gitspace.CLI.main(["workspace", "manifest", "--json"])|
             ],
             cd: sibling,
-            stderr_to_stdout: false
+            stderr_to_stdout: true
           )
 
         if status == 0 and String.starts_with?(String.trim(output), "{") do

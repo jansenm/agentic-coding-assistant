@@ -110,7 +110,7 @@ defmodule CodingAgent.Core.ExecTest do
       caller =
         spawn(fn ->
           Exec.run(
-            {:shell, "sleep 1; touch #{marker}"},
+            {:shell, "sleep 0.3; touch #{marker}"},
             @tmp_root,
             10,
             profile,
@@ -126,7 +126,7 @@ defmodule CodingAgent.Core.ExecTest do
       assert_receive {:DOWN, ^ref, :process, ^caller, :killed}, 1_000
 
       assert eventually(fn -> not os_process_with?(tag) end, 80)
-      Process.sleep(1_200)
+      Process.sleep(500)
       refute File.exists?(marker)
     end
   end

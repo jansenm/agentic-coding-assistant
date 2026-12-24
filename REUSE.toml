@@ -36,3 +36,10 @@ path = "mix.lock"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Michael Jansen <ferroclass@michael-jansen.biz>"
 SPDX-License-Identifier = "MPL-2.0"
+
+# Test-only model-catalog fixture (valid JSON; no comment syntax).
+[[annotations]]
+path = "test/fixtures/catalog.json"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Michael Jansen <ferroclass@michael-jansen.biz>"
+SPDX-License-Identifier = "MPL-2.0"

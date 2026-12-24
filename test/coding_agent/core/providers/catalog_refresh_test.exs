@@ -17,7 +17,7 @@ defmodule CodingAgent.Core.Providers.CatalogRefreshTest do
   the sizes are then part of what the test says (a 2-provider document is
   ~600 bytes and loads in milliseconds), and a fixture cannot silently change
   when llm_db's packaged snapshot moves. `test/coding_agent/core/providers/
-  catalog_test.exs` covers the real snapshot.
+  catalog_test.exs` covers the small test fixture snapshot.
   """
   use ExUnit.Case, async: false
 
@@ -135,6 +135,16 @@ defmodule CodingAgent.Core.Providers.CatalogRefreshTest do
 
   test "the warm tries the artifact first and the packaged snapshot second" do
     assert Refresh.source("/tmp/definitely-not-here-#{System.unique_integer()}") == :packaged
+
+    previous = Application.get_env(:coding_agent, :catalog_refresh)
+
+    Application.put_env(
+      :coding_agent,
+      :catalog_refresh,
+      Keyword.delete(previous || [], :artifact)
+    )
+
+    on_exit(fn -> Application.put_env(:coding_agent, :catalog_refresh, previous) end)
     assert Refresh.source(Refresh.artifact_path()) == :packaged
 
     path = Path.join(System.tmp_dir!(), "source-#{System.unique_integer([:positive])}.json")
@@ -151,7 +161,17 @@ defmodule CodingAgent.Core.Providers.CatalogRefreshTest do
     assert Refresh.source(path <> ".dir") == {:file, path <> ".dir"}
   end
 
-  test "the artifact lives under the state directory, beside the store" do
+  test "the artifact default lives under the state directory, beside the store" do
+    previous = Application.get_env(:coding_agent, :catalog_refresh)
+
+    Application.put_env(
+      :coding_agent,
+      :catalog_refresh,
+      Keyword.delete(previous || [], :artifact)
+    )
+
+    on_exit(fn -> Application.put_env(:coding_agent, :catalog_refresh, previous) end)
+
     assert Refresh.artifact_path() ==
              Path.join(CodingAgent.Core.Config.state_dir(), "catalog.json")
 
