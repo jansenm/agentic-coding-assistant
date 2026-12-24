@@ -182,6 +182,100 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert text =~ "○ idle"
   end
 
+  test "live band animates spinner, elapsed time, provider health and pause labels" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:status_changed, :running}})
+
+    assert Breeze.Test.render_text!(session) =~ "⠋ thinking"
+    assert Breeze.Test.metadata(session).assigns.last_activity_at != nil
+
+    assert {:noreply, _} = Breeze.Test.info(session, :__spin_tick__)
+    assert Breeze.Test.render_text!(session) =~ "⠙ thinking"
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:tool_started, "mix test"}})
+
+    assert Breeze.Test.render_text!(session) =~ "running mix test"
+    Process.sleep(1_050)
+    assert Breeze.Test.render_text!(session) =~ ~r/running mix test · \d+s/
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:tool_executed, "mix test", "ok", %{}}}
+             )
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:status_changed, :idle}})
+    assert Breeze.Test.metadata(session).assigns.active_tool == nil
+    assert Breeze.Test.metadata(session).assigns.tool_started_at == nil
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:provider_status, :down, "offline"}})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status == :error
+    assert meta.provider_down? == true
+    assert Breeze.Test.render_text!(session) =~ "✖ provider unavailable"
+
+    assert Enum.any?(entries(session), &(&1[:text] =~ "turns will fail until it is reachable"))
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:provider_status, :up}})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status == :idle
+    assert meta.provider_down? == false
+    assert Breeze.Test.render_text!(session) =~ "○ idle"
+    assert Enum.any?(entries(session), &(&1[:text] =~ "provider is reachable again"))
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :budget_reached, %{budget: 3}}}
+             )
+
+    assert Breeze.Test.render_text!(session) =~ "tool budget reached (y/n)"
+    Breeze.Test.info(session, {:agent, sid, {:status_changed, :idle}})
+    _ = Breeze.Test.render_text!(session)
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :doom_reached, %{tool: "read_file"}}}
+             )
+
+    assert Breeze.Test.render_text!(session) =~ "repeated call (y/n)"
+    Breeze.Test.info(session, {:agent, sid, {:status_changed, :idle}})
+    _ = Breeze.Test.render_text!(session)
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :interrupted, [%{id: "c1", name: "shell"}]}}
+             )
+
+    assert Breeze.Test.render_text!(session) =~ "approval needed (y/n/e)"
+    Breeze.Test.info(session, {:agent, sid, {:status_changed, :idle}})
+    _ = Breeze.Test.render_text!(session)
+
+    questions = [
+      %{
+        "question" => "Q?",
+        "multiple" => false,
+        "options" => [%{"label" => "A", "description" => nil}]
+      }
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :question_asked, %{questions: questions}}}
+             )
+
+    assert Breeze.Test.render_text!(session) =~ "the agent asked a question"
+  end
+
   test "slash commands: help/stats overlays, agent palette and model switch" do
     {session, _sid} = start_breeze()
     Breeze.Test.render_text!(session)

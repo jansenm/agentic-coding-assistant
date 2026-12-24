@@ -27,7 +27,7 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.Tools.ListFiles
   alias CodingAgent.Core.Workspace
   alias CodingAgent.UI.Breeze.{ComposerImplicit, Sidebar, Transcript}
-  alias CodingAgent.UI.{Commands, Display, Keymap, Menu, Stats, Tabs}
+  alias CodingAgent.UI.{Commands, Display, Keymap, Menu, ProviderHealth, Stats, Tabs}
 
   # Esc confirmation windows: a lone Esc never stops or quits, a second
   # Esc within the window does.
@@ -37,6 +37,8 @@ defmodule CodingAgent.UI.BreezeTui do
   @composer_base_height 8
   @composer_max_height 14
   @composer_chrome 2
+  @spin_ms 120
+  @spinner_frames ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
   @impl true
   def mount(opts, term) do
@@ -69,6 +71,10 @@ defmodule CodingAgent.UI.BreezeTui do
 
     workspace = workspace_name(state)
     questions = question_prompt(state)
+
+    health_check? =
+      not test_mode? and not Keyword.has_key?(opts, :turn_runner) and
+        Keyword.get(opts, :provider_health, true) not in [false, "false"]
 
     assigns = %{
       mode: mode,
@@ -125,6 +131,11 @@ defmodule CodingAgent.UI.BreezeTui do
       quit_confirm?: false,
       quit_armed_at: 0,
       test_mode?: test_mode?,
+      health_check?: health_check?,
+      last_activity_at: nil,
+      tool_started_at: nil,
+      spin_frame: 0,
+      spin_timer: nil,
       startup_picker?: startup_picker_root != nil,
       picker_opts: if(startup_picker_root, do: opts, else: nil),
       # Per-view task supervision (OTP review finding 5): every async
@@ -158,7 +169,7 @@ defmodule CodingAgent.UI.BreezeTui do
       end
     end
 
-    {:ok, term}
+    {:ok, maybe_check_provider_health(term)}
   end
 
   # Start a per-view Task.Supervisor linked to this view process. A link to
@@ -565,7 +576,10 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   def handle_info({:agent, {:tool_started, name}}, term) do
-    {:noreply, term |> touch() |> assign(active_tool: name)}
+    {:noreply,
+     term
+     |> touch()
+     |> assign(active_tool: name, tool_started_at: now_ms())}
   end
 
   def handle_info({:agent, {:tool_executed, name, content, _args}}, term) do
@@ -583,7 +597,11 @@ defmodule CodingAgent.UI.BreezeTui do
       content: text
     }
 
-    {:noreply, term |> touch() |> append_entry(entry) |> assign(active_tool: nil)}
+    {:noreply,
+     term
+     |> touch()
+     |> append_entry(entry)
+     |> assign(active_tool: nil, tool_started_at: nil)}
   end
 
   def handle_info({:agent, {:llm_message, text}}, term) do
@@ -599,6 +617,7 @@ defmodule CodingAgent.UI.BreezeTui do
      term
      |> touch()
      |> assign(status: :running, pending: [], stop_confirm?: false)
+     |> ensure_spin_timer()
      |> focus_composer()}
   end
 
@@ -606,12 +625,14 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> cancel_spin_timer()
      |> assign(
        status: :idle,
        pending: [],
        budget_prompt: nil,
        doom_prompt: nil,
        active_tool: nil,
+       tool_started_at: nil,
        stop_confirm?: false
      )
      |> focus_composer()}
@@ -621,8 +642,14 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> cancel_spin_timer()
      |> clear_transient_overlays()
-     |> assign(status: :interrupted, pending: pending, active_tool: nil)
+     |> assign(
+       status: :interrupted,
+       pending: pending,
+       active_tool: nil,
+       tool_started_at: nil
+     )
      |> focus_overlay()}
   end
 
@@ -630,8 +657,15 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> cancel_spin_timer()
      |> clear_transient_overlays()
-     |> assign(status: :interrupted, budget_prompt: budget, pending: [])
+     |> assign(
+       status: :interrupted,
+       budget_prompt: budget,
+       pending: [],
+       active_tool: nil,
+       tool_started_at: nil
+     )
      |> focus_overlay()}
   end
 
@@ -639,8 +673,15 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> cancel_spin_timer()
      |> clear_transient_overlays()
-     |> assign(status: :interrupted, doom_prompt: tool, pending: [])
+     |> assign(
+       status: :interrupted,
+       doom_prompt: tool,
+       pending: [],
+       active_tool: nil,
+       tool_started_at: nil
+     )
      |> focus_overlay()}
   end
 
@@ -648,12 +689,15 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> cancel_spin_timer()
      |> clear_transient_overlays()
      |> assign(
        status: :interrupted,
        question_prompt: questions,
        question_state: initial_question_state(questions),
-       pending: []
+       pending: [],
+       active_tool: nil,
+       tool_started_at: nil
      )
      |> focus_overlay()}
   end
@@ -665,23 +709,29 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> cancel_spin_timer()
      |> append_entry(%{role: :info, text: msg})
-     |> assign(status: :error, active_tool: nil)}
+     |> assign(status: :error, active_tool: nil, tool_started_at: nil)}
   end
 
   def handle_info({:agent, {:status_changed, status}}, term) do
-    {:noreply, assign(term, status: status)}
+    term = assign(term, status: status)
+    term = if busy_status?(status), do: ensure_spin_timer(term), else: cancel_spin_timer(term)
+    {:noreply, term}
   end
 
   def handle_info({:agent, {:status_changed, status, _detail}}, term) do
-    {:noreply, assign(term, status: status)}
+    term = assign(term, status: status)
+    term = if busy_status?(status), do: ensure_spin_timer(term), else: cancel_spin_timer(term)
+    {:noreply, term}
   end
 
   def handle_info({:agent, {:turn_started, agent}}, term) do
     {:noreply,
      term
      |> touch()
-     |> assign(active_agent: agent, status: :running)}
+     |> assign(active_agent: agent, status: :running)
+     |> ensure_spin_timer()}
   end
 
   def handle_info({:agent, {:context_compacted, _keep, _trigger, summary}}, term) do
@@ -762,15 +812,49 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   def handle_info({:agent, {:provider_status, :down, reason}}, term) do
+    status =
+      if busy_status?(term.assigns.status), do: term.assigns.status, else: :error
+
+    msg = "✖ provider unavailable: #{reason} — turns will fail until it is reachable"
+
     {:noreply,
      term
      |> touch()
-     |> assign(provider_down?: true)
-     |> append_entry(%{role: :info, text: "✖ provider unavailable: #{reason}"})}
+     |> assign(provider_down?: true, status: status)
+     |> append_entry(%{role: :info, text: msg})}
   end
 
   def handle_info({:agent, {:provider_status, :up}}, term) do
-    {:noreply, assign(term, provider_down?: false)}
+    was_down? = Map.get(term.assigns, :provider_down?, false)
+
+    term =
+      if was_down? do
+        status = if term.assigns.status == :error, do: :idle, else: term.assigns.status
+
+        term
+        |> assign(provider_down?: false, status: status)
+        |> then(fn t ->
+          if t.assigns.status == :idle,
+            do: append_entry(t, %{role: :info, text: "✓ provider is reachable again"}),
+            else: t
+        end)
+      else
+        assign(term, provider_down?: false)
+      end
+
+    {:noreply, term}
+  end
+
+  def handle_info(:__spin_tick__, term) do
+    term =
+      term
+      |> assign(
+        spin_timer: nil,
+        spin_frame: rem(Map.get(term.assigns, :spin_frame, 0) + 1, length(@spinner_frames))
+      )
+
+    term = if busy_status?(term.assigns.status), do: ensure_spin_timer(term), else: term
+    {:noreply, term}
   end
 
   def handle_info(
@@ -1067,12 +1151,16 @@ defmodule CodingAgent.UI.BreezeTui do
             stream: "",
             reasoning: "",
             active_tool: nil,
+            tool_started_at: nil,
+            last_activity_at: now_ms(),
+            spin_frame: 0,
             history: [text | Map.get(term.assigns, :history, [])],
             history_index: nil,
             history_draft: nil,
             stop_confirm?: false,
             quit_confirm?: false
           )
+          |> ensure_spin_timer()
           |> focus_composer()
 
         if term.assigns.test_mode? do
@@ -2258,6 +2346,7 @@ defmodule CodingAgent.UI.BreezeTui do
     end
 
     Session.subscribe(state.id)
+    term = cancel_spin_timer(term)
 
     term =
       assign(term, %{
@@ -2301,6 +2390,10 @@ defmodule CodingAgent.UI.BreezeTui do
         note: nil,
         startup_picker?: false,
         picker_opts: nil,
+        last_activity_at: nil,
+        tool_started_at: nil,
+        spin_frame: 0,
+        spin_timer: nil,
         composer: ""
       })
 
@@ -2315,7 +2408,7 @@ defmodule CodingAgent.UI.BreezeTui do
       send(self(), {:__run__, picker_prompt})
     end
 
-    term
+    maybe_check_provider_health(term)
   end
 
   defp unsubscribe_child_tabs(%Tabs{subagents: subs}) do
@@ -2626,6 +2719,7 @@ defmodule CodingAgent.UI.BreezeTui do
         term =
           term
           |> assign(status: :interrupting, stop_confirm?: false, quit_confirm?: false)
+          |> ensure_spin_timer()
           |> append_entry(%{role: :info, text: "· interrupting…"})
 
         {:noreply, term}
@@ -3327,9 +3421,53 @@ defmodule CodingAgent.UI.BreezeTui do
   defp focus_composer(term), do: Breeze.View.focus(term, "composer")
   defp focus_overlay(term), do: Breeze.View.focus(term, "overlay")
   defp focus_menu_capture(term), do: Breeze.View.focus(term, "menu_capture")
-  defp touch(term), do: clear_note(term)
+
+  defp touch(term) do
+    term
+    |> clear_note()
+    |> assign(last_activity_at: now_ms())
+  end
+
   defp clear_note(%{assigns: %{menu_pending?: true}} = term), do: term
   defp clear_note(term), do: assign(term, note: nil)
+  defp now_ms, do: System.monotonic_time(:millisecond)
+
+  defp busy_status?(status), do: status in [:running, :streaming, :interrupting]
+
+  defp ensure_spin_timer(term) do
+    if Map.get(term.assigns, :test_mode?, false) do
+      term
+    else
+      if busy_status?(term.assigns.status) and is_nil(Map.get(term.assigns, :spin_timer)) do
+        ref = Process.send_after(self(), :__spin_tick__, @spin_ms)
+        assign(term, spin_timer: ref)
+      else
+        term
+      end
+    end
+  end
+
+  defp cancel_spin_timer(term) do
+    case Map.get(term.assigns, :spin_timer) do
+      ref when is_reference(ref) -> Process.cancel_timer(ref)
+      _ -> :ok
+    end
+
+    assign(term, spin_timer: nil)
+  end
+
+  defp maybe_check_provider_health(term) do
+    if Map.get(term.assigns, :health_check?, false) and
+         is_binary(term.assigns.session_id) and term.assigns.session_id != "" do
+      model = term.assigns.model
+
+      if is_binary(model) and model != "" do
+        ProviderHealth.check_async(model, term.assigns.session_id)
+      end
+    end
+
+    term
+  end
 
   defp update_in_assigns(%{assigns: assigns} = term, fun) do
     %{term | assigns: fun.(assigns)}
@@ -3430,17 +3568,14 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp status_text(assigns) do
-    status =
-      case assigns.status do
-        :idle -> "○ idle"
-        :running -> "⠋ running"
-        :streaming -> "⠋ streaming"
-        :interrupted -> "◆ waiting"
-        :error -> "✖ error"
-        other -> "○ #{other}"
+    status = status_label(assigns)
+
+    elapsed =
+      case elapsed_seconds(assigns) do
+        seconds when is_integer(seconds) and seconds > 0 -> " · #{seconds}s"
+        _ -> ""
       end
 
-    activity = if assigns.active_tool, do: " · running #{assigns.active_tool}", else: ""
     todo = if assigns.todos not in [nil, []], do: " · #{length(assigns.todos)} todos", else: ""
     view = if Tabs.empty?(assigns.tabs), do: "", else: " · view #{active_view_label(assigns)}"
 
@@ -3451,8 +3586,73 @@ defmodule CodingAgent.UI.BreezeTui do
         true -> ""
       end
 
-    "#{status} · #{assigns.active_agent || assigns.agent} · #{assigns.model}" <>
-      "#{activity}#{todo}#{view}#{confirm}"
+    "#{status}#{elapsed} · #{assigns.active_agent || assigns.agent} · #{assigns.model}" <>
+      "#{todo}#{view}#{confirm}"
+  end
+
+  defp status_label(assigns) do
+    spinner = spinner_frame(assigns)
+
+    cond do
+      busy_status?(assigns.status) ->
+        label =
+          cond do
+            assigns.status == :interrupting -> "stopping…"
+            is_binary(assigns.active_tool) -> "running #{assigns.active_tool}"
+            true -> "thinking"
+          end
+
+        "#{spinner} #{label}"
+
+      is_binary(assigns.active_tool) ->
+        "#{spinner} running #{assigns.active_tool}"
+
+      assigns.status == :idle ->
+        "○ idle"
+
+      assigns.status == :error and Map.get(assigns, :provider_down?, false) ->
+        "✖ provider unavailable"
+
+      assigns.status == :error ->
+        "✖ error"
+
+      assigns.status == :interrupted ->
+        label =
+          cond do
+            Map.get(assigns, :budget_prompt) != nil -> "tool budget reached (y/n)"
+            Map.get(assigns, :doom_prompt) != nil -> "repeated call (y/n)"
+            Map.get(assigns, :question_prompt) != nil -> "the agent asked a question"
+            assigns.pending != [] -> "approval needed (y/n/e)"
+            Map.get(assigns, :provider_down?, false) -> "provider unavailable"
+            true -> "waiting"
+          end
+
+        "⏸ #{label}"
+
+      true ->
+        "○ #{assigns.status}"
+    end
+  end
+
+  defp spinner_frame(assigns) do
+    Enum.at(@spinner_frames, rem(Map.get(assigns, :spin_frame, 0), length(@spinner_frames)))
+  end
+
+  defp elapsed_seconds(assigns) do
+    if busy_status?(assigns.status) do
+      now = now_ms()
+
+      cond do
+        is_binary(assigns.active_tool) and is_integer(Map.get(assigns, :tool_started_at)) ->
+          div(max(now - assigns.tool_started_at, 0), 1000)
+
+        is_integer(Map.get(assigns, :last_activity_at)) ->
+          div(max(now - assigns.last_activity_at, 0), 1000)
+
+        true ->
+          nil
+      end
+    end
   end
 
   defp panel_entries(assigns) do
