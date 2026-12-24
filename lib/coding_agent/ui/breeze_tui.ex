@@ -223,6 +223,7 @@ defmodule CodingAgent.UI.BreezeTui do
             else: []
           ),
         status_text: status_text(assigns),
+        note_text: note_text(assigns),
         stream_preview: stream_preview(assigns),
         debug_text: debug_text(assigns),
         overlay_title: overlay_title(assigns),
@@ -278,8 +279,11 @@ defmodule CodingAgent.UI.BreezeTui do
               </box>
             </box>
             <box class="width-full height-1 overflow-hidden text-muted">
-              <box :if={@stream_preview != ""} class="text">{@stream_preview}</box>
-              <box :if={@stream_preview == ""} class="text-muted"></box>
+              <box :if={@note_text != ""} class="text-accent">{@note_text}</box>
+              <box :if={@note_text == "" and @stream_preview != ""} class="text">
+                {@stream_preview}
+              </box>
+              <box :if={@note_text == "" and @stream_preview == ""} class="text-muted"></box>
             </box>
             <box
               :if={@debug_visible?}
@@ -328,11 +332,17 @@ defmodule CodingAgent.UI.BreezeTui do
 
   @impl true
   def handle_event("composer_changed", {:key_action, action}, term) do
-    run_key_action(term, action)
+    run_key_action(clear_note(term), action)
   end
 
   def handle_event("composer_changed", %{value: value}, term) do
-    term = assign(term, composer: value, stop_confirm?: false, quit_confirm?: false)
+    term =
+      assign(term,
+        composer: value,
+        stop_confirm?: false,
+        quit_confirm?: false,
+        note: nil
+      )
 
     cond do
       value == "/" and term.assigns.command_popup == nil ->
@@ -354,13 +364,14 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   def handle_event("send", %{value: value}, term) do
-    case send_prompt(term, value) do
+    case send_prompt(clear_note(term), value) do
       {:stop, term} -> {:stop, term}
       term -> {:noreply, term}
     end
   end
 
   def handle_event(:input, event, term) do
+    term = clear_note(term)
     key = Map.get(event, "key")
 
     cond do
@@ -867,6 +878,7 @@ defmodule CodingAgent.UI.BreezeTui do
   # -- Actions -----------------------------------------------------------------
 
   defp send_prompt(term, raw) do
+    term = clear_note(term)
     text = String.trim(to_string(raw))
 
     cond do
@@ -1877,8 +1889,7 @@ defmodule CodingAgent.UI.BreezeTui do
         else: "· tool output: compact (use /tools or Ctrl-T to expand)"
 
     term
-    |> assign(tool_output_expanded?: expanded?)
-    |> append_entry(%{role: :info, text: note})
+    |> assign(tool_output_expanded?: expanded?, note: note)
     |> focus_composer()
   end
 
@@ -2679,7 +2690,8 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp focus_composer(term), do: Breeze.View.focus(term, "composer")
   defp focus_overlay(term), do: Breeze.View.focus(term, "overlay")
-  defp touch(term), do: term
+  defp touch(term), do: clear_note(term)
+  defp clear_note(term), do: assign(term, note: nil)
 
   defp update_in_assigns(%{assigns: assigns} = term, fun) do
     %{term | assigns: fun.(assigns)}
@@ -2801,6 +2813,13 @@ defmodule CodingAgent.UI.BreezeTui do
     else
       Enum.join(shown, "\n") <>
         "\n… #{length(lines) - 4} more lines (/tools or Ctrl-T to expand)"
+    end
+  end
+
+  defp note_text(assigns) do
+    case Map.get(assigns, :note) do
+      nil -> ""
+      text -> to_string(text)
     end
   end
 

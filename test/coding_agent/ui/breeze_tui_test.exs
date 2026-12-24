@@ -356,7 +356,10 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     meta = Breeze.Test.metadata(session).assigns
     assert meta.tool_output_expanded? == true
-    assert Enum.any?(meta.entries, &(&1[:role] == :info and &1[:text] =~ "expanded"))
+    assert meta.note =~ "tool output: expanded"
+    assert length(meta.entries) == 1
+    refute Enum.any?(meta.entries, &(&1[:role] == :info))
+    assert Breeze.Test.render_text!(session) =~ "tool output: expanded"
     assert Breeze.Test.render_text!(session) =~ "tool line 8"
 
     _ = Breeze.Test.render_text!(session)
@@ -367,6 +370,8 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     meta = Breeze.Test.metadata(session).assigns
     assert meta.tool_output_expanded? == false
+    assert meta.note =~ "tool output: compact"
+    assert length(meta.entries) == 1
     refute Breeze.Test.render_text!(session) =~ "tool line 8"
   end
 
@@ -496,15 +501,32 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
   test "Ctrl-T toggles tool output and custom bindings are honored" do
     {session, _sid} = start_breeze()
-    Breeze.Test.render_text!(session)
+    initial = Breeze.Test.render_text!(session)
+    initial_lines = initial |> String.split("\n") |> length()
 
     assert {:noreply, "composer", true} =
              Breeze.Test.input(session, %{"key" => "t", "ctrlKey" => true})
 
-    assert Breeze.Test.metadata(session).assigns.tool_output_expanded? == true
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.tool_output_expanded? == true
+    assert meta.note =~ "tool output: expanded"
+    assert entries(session) == []
 
-    assert {:noreply, "composer", true} = Breeze.Test.input(session, "\x14")
+    toggled = Breeze.Test.render_text!(session)
+    assert toggled =~ "tool output: expanded"
+    assert toggled |> String.split("\n") |> length() == initial_lines
+
+    for _ <- 1..3 do
+      assert {:noreply, "composer", true} = Breeze.Test.input(session, "\x14")
+      assert entries(session) == []
+    end
+
     assert Breeze.Test.metadata(session).assigns.tool_output_expanded? == false
+    assert Breeze.Test.metadata(session).assigns.note =~ "tool output: compact"
+
+    assert {:noreply, "composer", true} = type(session, "x")
+    assert Breeze.Test.metadata(session).assigns.note == nil
+    assert entries(session) == []
   end
 
   test "Ctrl-P/Ctrl-N navigate sent prompt history" do
@@ -1392,6 +1414,23 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     output = collect_until("", "Message the agent", 2_000)
     assert BackBreeze.Utils.strip_escape_chars(output) =~ "○ idle"
+
+    flush_terminal()
+    send(pid, {reader, {:data, <<20>>}})
+    expanded = collect_until("", "tool output: expanded", 2_000)
+    plain = BackBreeze.Utils.strip_escape_chars(expanded)
+
+    # Ctrl-T feedback stays in the fixed live deck row: no scrollback
+    # history line is appended and no role-labelled info message appears.
+    refute expanded =~ "\e]133;C"
+    refute plain =~ "info  · tool output"
+
+    flush_terminal()
+    send(pid, {reader, {:data, <<20>>}})
+    compact = collect_until("", "tool output: compact", 2_000)
+    plain = BackBreeze.Utils.strip_escape_chars(compact)
+    refute compact =~ "\e]133;C"
+    refute plain =~ "info  · tool output"
   end
 
   test "a crashed async UI task is reported and removed from supervision" do
