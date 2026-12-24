@@ -6,17 +6,22 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   @moduledoc """
   The Breeze left panel: the session at a glance.
 
-  A pure formatter over already-resolved values, mirroring the old
-  `UI.Sidebar` order: where am I, who is doing the work, what is live now,
-  what it has cost so far, and how to drive it. It reads no session, config
-  or clock; the view mirrors the live values through session events.
+  A pure formatter over already-resolved values. The upper group carries
+  identity and configuration (where am I, who is working, effort/catalog);
+  the lower group carries measurements that react to input (tokens, context,
+  limits, last-round timing, cost/credits) and is anchored near the composer
+  in panel mode. `panel_lines/2` owns the gap between the two groups.
   """
 
   alias CodingAgent.Core.Providers.Catalog
   alias CodingAgent.Core.Session.{Timing, Usage}
   alias CodingAgent.UI.Format
 
-  @default_width 36
+  @min_width 38
+  @max_width 56
+  @width_ratio 0.35
+  @default_width @min_width
+  @label_width 10
   @todo_cap 8
   @subagent_cap 8
 
@@ -64,8 +69,24 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
             provider_down?: false,
             width: @default_width
 
+  @doc "The default width when no terminal size is known."
   @spec default_width() :: pos_integer()
   def default_width, do: @default_width
+
+  @doc """
+  The responsive panel width for a terminal: 35% of the screen, clamped to
+  38..56 columns.
+  """
+  @spec width_for(pos_integer() | nil) :: pos_integer()
+  def width_for(screen_width) when is_integer(screen_width) and screen_width > 0 do
+    screen_width
+    |> Kernel.*(@width_ratio)
+    |> round()
+    |> max(@min_width)
+    |> min(@max_width)
+  end
+
+  def width_for(_screen_width), do: @default_width
 
   @spec new(keyword()) :: t()
   def new(opts) do
@@ -75,26 +96,61 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
     |> then(&struct!(__MODULE__, &1))
   end
 
-  @doc "The panel lines, top to bottom, truncated to the panel width."
+  @doc "The full panel lines, top group followed by bottom group."
   @spec lines(t()) :: [String.t()]
   def lines(%__MODULE__{} = panel) do
-    width = max(panel.width - 2, 8)
-
-    ([heading(panel)] ++
-       identity(panel) ++
-       provider_line(panel) ++
-       subagent_section(panel) ++
-       todo_section(panel) ++
-       [""] ++
-       figures(panel) ++
-       money_section(panel) ++
-       help())
-    |> Enum.map(&BackBreeze.String.truncate(to_string(&1), width))
+    width = content_width(panel)
+    top_lines(panel, width) ++ [""] ++ bottom_lines(panel, width)
   end
 
-  defp heading(panel) do
+  @doc "Top and bottom groups padded to exactly `height` lines so the lower group sits at the bottom."
+  @spec panel_lines(t(), pos_integer()) :: [String.t()]
+  def panel_lines(%__MODULE__{} = panel, height) when is_integer(height) and height > 0 do
+    width = content_width(panel)
+    top = top_lines(panel, width)
+    bottom = bottom_lines(panel, width)
+    gap = height - length(top) - length(bottom)
+
+    cond do
+      gap >= 0 ->
+        top ++ List.duplicate("", gap) ++ bottom
+
+      length(bottom) >= height ->
+        Enum.take(bottom, height)
+
+      true ->
+        top = Enum.take(top, height - length(bottom))
+        top ++ bottom
+    end
+  end
+
+  def panel_lines(%__MODULE__{} = panel, _height), do: lines(panel)
+
+  @doc "Identity/configuration group anchored at the top of the sidebar."
+  @spec top_lines(t(), pos_integer() | nil) :: [String.t()]
+  def top_lines(%__MODULE__{} = panel, width \\ nil) do
+    width = width || content_width(panel)
+
+    heading_lines(panel, width) ++
+      identity(panel, width) ++
+      provider_line(panel, width) ++
+      subagent_section(panel, width) ++
+      todo_section(panel, width) ++
+      config_lines(panel, width)
+  end
+
+  @doc "Measurements/input-reaction group anchored near the composer."
+  @spec bottom_lines(t(), pos_integer() | nil) :: [String.t()]
+  def bottom_lines(%__MODULE__{} = panel, width \\ nil) do
+    width = width || content_width(panel)
+    figures(panel, width) ++ money_section(panel, width) ++ help()
+  end
+
+  defp content_width(panel), do: max(panel.width - 2, 8)
+
+  defp heading_lines(panel, width) do
     scope = panel.workspace || scope_name(panel.scope_root) || "—"
-    "◆ #{scope}"
+    fit_line("◆ #{scope}", width)
   end
 
   defp scope_name(root) when is_binary(root) and root != "" do
@@ -106,42 +162,51 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
 
   defp scope_name(_), do: nil
 
-  defp identity(panel) do
-    workspace = if is_binary(panel.workspace), do: [row("workspace", panel.workspace)], else: []
-    root = if is_binary(panel.scope_root), do: [row("root", panel.scope_root)], else: []
-    sandbox = if is_binary(panel.sandbox), do: [row("sandbox", panel.sandbox)], else: []
+  defp identity(panel, width) do
+    workspace =
+      if is_binary(panel.workspace), do: row_lines("workspace", panel.workspace, width), else: []
+
+    root =
+      if is_binary(panel.scope_root), do: row_lines("root", panel.scope_root, width), else: []
+
+    sandbox =
+      if is_binary(panel.sandbox), do: row_lines("sandbox", panel.sandbox, width), else: []
 
     workspace ++
       root ++
       sandbox ++
-      [row("session", String.slice(to_string(panel.session_id), 0, 22))] ++
-      agent_rows(panel.running_agent, panel.next_agent, panel.busy?) ++
-      model_rows(panel.model)
+      row_lines("session", String.slice(to_string(panel.session_id), 0, 22), width) ++
+      agent_rows(panel.running_agent, panel.next_agent, panel.busy?, width) ++
+      model_rows(panel.model, width)
   end
 
-  defp agent_rows(running, next_agent, busy?) do
+  defp agent_rows(running, next_agent, busy?, width) do
     cond do
       not busy? ->
-        [row("agent", next_agent)]
+        row_lines("agent", next_agent, width)
 
       is_binary(running) and is_binary(next_agent) and running != next_agent ->
-        [row("agent", "#{running} running"), row("", "#{next_agent} next")]
+        row_lines("agent", "#{running} running", width) ++
+          row_lines("", "#{next_agent} next", width)
 
       is_binary(running) ->
-        [row("agent", "#{running} running")]
+        row_lines("agent", "#{running} running", width)
 
       is_binary(next_agent) ->
-        [row("agent", "#{next_agent} next")]
+        row_lines("agent", "#{next_agent} next", width)
 
       true ->
-        [row("agent", nil)]
+        row_lines("agent", nil, width)
     end
   end
 
-  defp model_rows(model) do
+  defp model_rows(model, width) do
     case split_model_spec(model) do
-      {id, nil} -> [row("model", id)]
-      {id, provider} -> [row("model", id), row("provider", provider)]
+      {id, nil} ->
+        row_lines("model", id, width)
+
+      {id, provider} ->
+        row_lines("model", id, width) ++ row_lines("provider", provider, width)
     end
   end
 
@@ -155,10 +220,12 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
 
   def split_model_spec(_), do: {nil, nil}
 
-  defp provider_line(%{provider_down?: true}), do: [row("health", "✖ unavailable")]
-  defp provider_line(_), do: []
+  defp provider_line(%{provider_down?: true}, width),
+    do: row_lines("health", "✖ unavailable", width)
 
-  defp subagent_section(panel) do
+  defp provider_line(_, _width), do: []
+
+  defp subagent_section(panel, width) do
     running =
       panel.subagents
       |> Enum.reject(fn {_id, c} -> Map.get(c, :finished?, false) end)
@@ -174,27 +241,31 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
 
         [""] ++
           ["subagents"] ++
-          Enum.map(shown, fn {id, c} ->
+          Enum.flat_map(shown, fn {id, c} ->
             marker = if id == panel.active_tab, do: "▸ ", else: "· "
-            "#{marker}#{Map.get(c, :agent) || "?"} · #{Map.get(c, :model) || "-"}"
+
+            fit_line(
+              "#{marker}#{Map.get(c, :agent) || "?"} · #{Map.get(c, :model) || "-"}",
+              width
+            )
           end) ++
           if hidden > 0, do: ["… +#{hidden} more"], else: []
     end
   end
 
-  defp todo_section(%__MODULE__{todos: []}), do: []
+  defp todo_section(%__MODULE__{todos: []}, _width), do: []
 
-  defp todo_section(%__MODULE__{todos: todos}) when is_list(todos) do
+  defp todo_section(%__MODULE__{todos: todos}, width) when is_list(todos) do
     shown = Enum.take(todos, @todo_cap)
     hidden = max(length(todos) - @todo_cap, 0)
 
     [""] ++
       ["todo"] ++
-      Enum.map(shown, &todo_line/1) ++
+      Enum.flat_map(shown, &fit_line(todo_line(&1), width)) ++
       if hidden > 0, do: ["… +#{hidden} more"], else: []
   end
 
-  defp todo_section(_), do: []
+  defp todo_section(_, _width), do: []
 
   defp todo_line(todo) do
     status = to_string(todo["status"] || todo[:status] || "pending")
@@ -210,7 +281,13 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
     "#{glyph} #{content}"
   end
 
-  defp figures(panel) do
+  defp config_lines(panel, width) do
+    [""] ++
+      row_lines("effort", Format.effort_name(panel.effort), width) ++
+      catalog_row(panel.window_source, width)
+  end
+
+  defp figures(panel, width) do
     usage = panel.usage || Usage.new()
     last_in = Usage.last_input_tokens(usage)
     window = max(panel.window || 0, 1)
@@ -219,22 +296,16 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
     fallback? = panel.window_source == :fallback
     soft_suffix = if fallback?, do: " tok (assumed)", else: " tok"
 
-    [
-      row("effort", Format.effort_name(panel.effort)),
-      row("tokens in", Format.k(Usage.input_tokens(usage)))
-    ] ++
-      cached_row(usage) ++
-      [
-        row("tokens out", Format.k(Usage.output_tokens(usage))),
-        row("context", "#{Format.k(last_in)} (#{pct}% win)"),
-        row("soft at", "#{Format.k(panel.soft)}#{soft_suffix}"),
-        row("hard at", "#{Format.k(panel.hard)} tok")
-      ] ++
-      last_round_row(panel.timing) ++
-      catalog_row(panel.window_source)
+    row_lines("tokens in", Format.k(Usage.input_tokens(usage)), width) ++
+      cached_row(usage, width) ++
+      row_lines("tokens out", Format.k(Usage.output_tokens(usage)), width) ++
+      row_lines("context", "#{Format.k(last_in)} (#{pct}% win)", width) ++
+      row_lines("soft at", "#{Format.k(panel.soft)}#{soft_suffix}", width) ++
+      row_lines("hard at", "#{Format.k(panel.hard)} tok", width) ++
+      last_round_row(panel.timing, width)
   end
 
-  defp cached_row(usage) do
+  defp cached_row(usage, width) do
     case Usage.cached_tokens(usage) do
       0 ->
         []
@@ -246,43 +317,143 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
             ratio -> " (#{round(ratio * 100)}% hit)"
           end
 
-        [row("cached in", "#{Format.k(cached)}#{suffix}")]
+        row_lines("cached in", "#{Format.k(cached)}#{suffix}", width)
     end
   end
 
-  defp last_round_row(%Timing{last: nil}), do: []
-  defp last_round_row(nil), do: []
+  defp last_round_row(%Timing{last: nil}, _width), do: []
+  defp last_round_row(nil, _width), do: []
 
-  defp last_round_row(%Timing{last: round}) do
-    [
-      row(
-        "last round",
-        "#{Timing.format_ms(round.llm_ms)} + #{Timing.format_ms(round.tool_ms)}"
-      )
-    ]
+  defp last_round_row(%Timing{last: round}, width) do
+    row_lines(
+      "last round",
+      "#{Timing.format_ms(round.llm_ms)} + #{Timing.format_ms(round.tool_ms)}",
+      width
+    )
   end
 
-  defp last_round_row(_), do: []
+  defp last_round_row(_, _width), do: []
 
-  defp catalog_row(source) when source in [nil, :configured, :loading], do: []
-  defp catalog_row(_source), do: [row("catalog", Catalog.snapshot_age())]
+  defp catalog_row(source, _width) when source in [nil, :configured, :loading], do: []
 
-  defp money_section(panel) do
+  defp catalog_row(_source, width), do: row_lines("catalog", Catalog.snapshot_age(), width)
+
+  defp money_section(panel, width) do
     usage = panel.usage || Usage.new()
 
     case Format.money_rows(usage) do
       [] -> []
-      rows -> Enum.map(rows, fn {label, value} -> row(label, value) end)
+      rows -> Enum.flat_map(rows, fn {label, value} -> row_lines(label, value, width) end)
     end
   end
 
   defp help do
-    ["", "ctrl-t tools · /sidebar hides"]
+    ["", "/sidebar hides"]
   end
 
-  defp row(label, value) do
-    value = if is_nil(value) or value == "", do: "-", else: to_string(value)
-    label = label |> to_string() |> String.pad_trailing(10)
-    "#{label} #{value}"
+  defp row_lines(label, value, width) do
+    label = to_string(label)
+    value = normalize_value(value)
+    line = String.pad_trailing(label, @label_width) <> " " <> value
+
+    cond do
+      BackBreeze.Utils.string_length(line) <= width ->
+        [line]
+
+      label == "" ->
+        indent = String.duplicate(" ", @label_width + 1)
+        indent_value_lines(value, width, indent)
+
+      true ->
+        [label] ++ indent_value_lines(value, width, "  ")
+    end
+  end
+
+  defp normalize_value(value) when is_nil(value) or value == "", do: "-"
+  defp normalize_value(value), do: to_string(value)
+
+  defp indent_value_lines(value, width, indent) do
+    available = max(width - BackBreeze.Utils.string_length(indent), 1)
+
+    value
+    |> wrap_value(available)
+    |> Enum.map(&(indent <> &1))
+  end
+
+  defp fit_line(text, width) do
+    text = to_string(text)
+
+    if BackBreeze.Utils.string_length(text) <= width do
+      [text]
+    else
+      wrap_value(text, width)
+    end
+  end
+
+  # Break at path/word-ish separators first so long workspace and path values
+  # stay readable; only split mid-token when a single token exceeds the width.
+  defp wrap_value(value, width) do
+    width = max(width, 1)
+
+    value
+    |> to_string()
+    |> String.replace("\r\n", "\n")
+    |> String.split("\n")
+    |> Enum.flat_map(fn line ->
+      line
+      |> tokens()
+      |> Enum.reduce([], &place_token(&2, &1, width))
+      |> Enum.map(&String.trim_trailing/1)
+      |> Enum.reject(&(&1 == ""))
+      |> case do
+        [] -> [""]
+        lines -> lines
+      end
+    end)
+  end
+
+  defp tokens(text) do
+    case Regex.scan(~r/[^\/@\-\s]+[\/@\-\s]*|[\/@\-\s]+/u, text) |> List.flatten() do
+      [] -> if text == "", do: [], else: [text]
+      tokens -> tokens
+    end
+  end
+
+  defp place_token([], token, width), do: split_oversized(token, width)
+
+  defp place_token(lines, token, width) do
+    {init, [current]} = Enum.split(lines, -1)
+    candidate = current <> token
+
+    if BackBreeze.Utils.string_length(candidate) <= width do
+      init ++ [candidate]
+    else
+      init ++ [String.trim_trailing(current)] ++ split_oversized(token, width)
+    end
+  end
+
+  defp split_oversized(text, width) do
+    text
+    |> String.graphemes()
+    |> Enum.reduce([], fn grapheme, lines ->
+      case lines do
+        [] ->
+          [grapheme]
+
+        _ ->
+          {init, [current]} = Enum.split(lines, -1)
+          candidate = current <> grapheme
+
+          if BackBreeze.Utils.string_length(candidate) <= width do
+            init ++ [candidate]
+          else
+            init ++ [current, grapheme]
+          end
+      end
+    end)
+    |> case do
+      [] -> [""]
+      lines -> lines
+    end
   end
 end

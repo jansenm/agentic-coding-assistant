@@ -66,8 +66,82 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
 
     assert index(lines, "subagents") < index(lines, "todo")
     assert index(lines, "todo") < index(lines, "effort")
-    assert index(lines, "effort") < index(lines, "tokens in")
-    assert index(lines, "tokens in") < index(lines, "ctrl-t tools")
+    assert index(lines, "effort") < index(lines, "catalog")
+    assert index(lines, "catalog") < index(lines, "tokens in")
+    assert index(lines, "tokens in") < index(lines, "last round")
+    assert index(lines, "last round") < index(lines, "/sidebar hides")
+    refute text =~ "ctrl-t tools"
+  end
+
+  test "width_for/1 clamps the responsive sidebar width" do
+    assert Sidebar.width_for(64) == 38
+    assert Sidebar.width_for(100) == 38
+    assert Sidebar.width_for(120) == 42
+    assert Sidebar.width_for(140) == 49
+    assert Sidebar.width_for(160) == 56
+    assert Sidebar.width_for(220) == 56
+  end
+
+  test "long identity values wrap instead of being truncated" do
+    workspace = "agent-workspace@workspace-integration"
+    root = "/home/mjansen/work/agent-workspace/workspace-integration"
+
+    panel =
+      Sidebar.new(
+        workspace: workspace,
+        scope_root: root,
+        sandbox: "agentic-coding-assistant",
+        session_id: "tui-00MY1VA1KS5UW89CCG",
+        next_agent: "build",
+        model: "ollama_cloud:deepseek-v4.1-flash",
+        effort: :high,
+        usage: %Usage{input_tokens: 9_000, output_tokens: 47, last_input_tokens: 9_000},
+        window: 300_000,
+        soft: 300_000,
+        hard: 450_000,
+        window_source: :catalog,
+        timing: %Timing{last: %{llm_ms: 874, tool_ms: 0}},
+        width: Sidebar.width_for(100)
+      )
+
+    lines = Sidebar.lines(panel)
+    assert Enum.all?(lines, &(BackBreeze.Utils.string_length(&1) <= 36))
+
+    joined = lines |> Enum.map(&String.trim/1) |> Enum.join("")
+    assert joined =~ workspace
+    assert joined =~ root
+    assert joined =~ "deepseek-v4.1-flash"
+
+    assert index(lines, "workspace") + 1 < index(lines, "root")
+    assert index(lines, "effort") < index(lines, "catalog")
+    assert index(lines, "catalog") < index(lines, "tokens in")
+  end
+
+  test "panel_lines/2 anchors the measurement block at the bottom" do
+    panel =
+      Sidebar.new(
+        workspace: "demo@topic",
+        scope_root: "/work/demo@topic",
+        session_id: "session-1",
+        next_agent: "build",
+        model: "openai:gpt-4o",
+        effort: :high,
+        usage: %Usage{input_tokens: 12_345, output_tokens: 678, last_input_tokens: 12_345},
+        window: 128_000,
+        soft: 64_000,
+        hard: 96_000,
+        window_source: :catalog,
+        timing: %Timing{last: %{llm_ms: 800, tool_ms: 200}},
+        width: Sidebar.width_for(100)
+      )
+
+    lines = Sidebar.panel_lines(panel, 30)
+    assert length(lines) == 30
+    assert hd(lines) =~ "◆ demo@topic"
+    assert List.last(lines) == "/sidebar hides"
+    assert index(lines, "effort") < index(lines, "catalog")
+    assert index(lines, "catalog") < index(lines, "tokens in")
+    assert index(lines, "tokens in") > 15
   end
 
   test "marks an assumed window and omits empty optional rows" do

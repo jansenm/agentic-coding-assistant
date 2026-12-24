@@ -178,13 +178,15 @@ defmodule CodingAgent.UI.BreezeTui do
     screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
     screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
     deck_height = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
-    transcript_height = max(screen_height - 1 - deck_height, 1)
 
     sidebar_visible? =
       Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
 
-    sidebar_width = if sidebar_visible?, do: Sidebar.default_width(), else: 0
+    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
     content_width = max(screen_width - sidebar_width, 20)
+    header_visible? = assigns.mode == :panel and not sidebar_visible?
+    header_height = if header_visible?, do: 1, else: 0
+    transcript_height = max(screen_height - header_height - deck_height, 1)
 
     assigns = Map.put(assigns, :overlay, overlay(assigns))
 
@@ -202,9 +204,10 @@ defmodule CodingAgent.UI.BreezeTui do
           ),
         sidebar_class:
           if(assigns.mode == :panel,
-            do: "width-36 height-full bg-panel padding-left-1 padding-right-1 overflow-hidden",
+            do:
+              "width-#{sidebar_width} height-full bg-panel padding-left-1 padding-right-1 overflow-hidden",
             else:
-              "width-36 height-#{deck_height} bg-panel padding-left-1 padding-right-1 overflow-hidden"
+              "width-#{sidebar_width} height-#{deck_height} bg-panel padding-left-1 padding-right-1 overflow-hidden"
           ),
         root_class:
           if(assigns.mode == :panel,
@@ -220,19 +223,12 @@ defmodule CodingAgent.UI.BreezeTui do
         sidebar_visible: sidebar_visible?,
         sidebar_lines:
           if(sidebar_visible?,
-            do:
-              assigns
-              |> sidebar_lines()
-              |> then(fn lines ->
-                if assigns.mode == :inline, do: Enum.take(lines, deck_height), else: lines
-              end),
+            do: sidebar_lines(assigns, sidebar_width, screen_height, deck_height),
             else: []
           ),
-        header_text:
-          BackBreeze.String.truncate(
-            "#{assigns.title}  ·  #{assigns.workspace}  ·  #{assigns.agent} / #{assigns.model}",
-            max(content_width - 2, 1)
-          ),
+        header_visible: header_visible?,
+        header_text: BackBreeze.String.truncate(header_text(assigns), max(content_width - 2, 1)),
+        footer_keybindings: footer_keybindings(assigns),
         entry_views:
           if(assigns.mode == :panel,
             do:
@@ -260,7 +256,7 @@ defmodule CodingAgent.UI.BreezeTui do
         </box>
         <box class={@main_class}>
           <box
-            :if={@mode == :panel}
+            :if={@header_visible}
             class="inline width-full height-1 bg-panel padding-left-1 padding-right-1"
           >
             <box class="inline bold">{@header_text}</box>
@@ -312,7 +308,7 @@ defmodule CodingAgent.UI.BreezeTui do
             </box>
             <.composer value={@composer} send_spec={@send_spec} keymap={@keymap} />
             <box class="inline width-full height-1 overflow-hidden">
-              <.keybinding_bar keybindings={@breeze.keybindings} />
+              <.keybinding_bar keybindings={@footer_keybindings} />
             </box>
           </box>
         </box>
@@ -2726,30 +2722,59 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp sidebar_lines(assigns) do
-    Sidebar.new(
-      scope_root: assigns.workspace_root,
-      workspace: assigns.workspace,
-      sandbox: assigns.sandbox_label,
-      session_id: assigns.session_id,
-      running_agent: assigns.active_agent,
-      next_agent: assigns.agent,
-      busy?: assigns.status in [:running, :streaming],
-      model: assigns.model,
-      effort: Map.get(assigns, :session_effort),
-      usage: Usage.from_map(Map.get(assigns, :usage)),
-      window: Map.get(assigns, :compaction_window, 0),
-      soft: Map.get(assigns, :compaction_soft, 0),
-      hard: Map.get(assigns, :compaction_hard, 0),
-      window_source: Map.get(assigns, :context_window_source),
-      timing: Map.get(assigns, :timing) || Timing.new(),
-      todos: Map.get(assigns, :todos, []),
-      subagents: assigns.tabs.subagents,
-      active_tab: Tabs.active_id(assigns.tabs),
-      provider_down?: Map.get(assigns, :provider_down?, false),
-      width: Sidebar.default_width()
-    )
-    |> Sidebar.lines()
+  defp sidebar_lines(assigns, width, screen_height, deck_height) do
+    panel =
+      Sidebar.new(
+        scope_root: assigns.workspace_root,
+        workspace: assigns.workspace,
+        sandbox: assigns.sandbox_label,
+        session_id: assigns.session_id,
+        running_agent: assigns.active_agent,
+        next_agent: assigns.agent,
+        busy?: assigns.status in [:running, :streaming],
+        model: assigns.model,
+        effort: Map.get(assigns, :session_effort),
+        usage: Usage.from_map(Map.get(assigns, :usage)),
+        window: Map.get(assigns, :compaction_window, 0),
+        soft: Map.get(assigns, :compaction_soft, 0),
+        hard: Map.get(assigns, :compaction_hard, 0),
+        window_source: Map.get(assigns, :context_window_source),
+        timing: Map.get(assigns, :timing) || Timing.new(),
+        todos: Map.get(assigns, :todos, []),
+        subagents: assigns.tabs.subagents,
+        active_tab: Tabs.active_id(assigns.tabs),
+        provider_down?: Map.get(assigns, :provider_down?, false),
+        width: width
+      )
+
+    if assigns.mode == :inline do
+      panel |> Sidebar.lines() |> Enum.take(deck_height)
+    else
+      Sidebar.panel_lines(panel, screen_height)
+    end
+  end
+
+  defp header_text(assigns) do
+    context =
+      [assigns.title, assigns.workspace]
+      |> Enum.reject(&(&1 in [nil, ""]))
+      |> Enum.map(&to_string/1)
+      |> Enum.uniq()
+      |> Enum.join(" · ")
+
+    agent_model =
+      [assigns.agent, assigns.model]
+      |> Enum.reject(&(&1 in [nil, ""]))
+      |> Enum.join(" / ")
+
+    [context, agent_model]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join(" · ")
+  end
+
+  defp footer_keybindings(assigns) do
+    existing = get_in(assigns, [:breeze, :keybindings]) || []
+    [%{key: "ctrl-t", label: "tools"} | existing]
   end
 
   defp debug_text(assigns) do

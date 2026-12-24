@@ -380,10 +380,10 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     Breeze.Test.render_text!(session)
     transcript = Breeze.Test.element!(session, "transcript")
 
-    assert transcript.left == 36
-    assert transcript.width == 64
-    assert transcript.top == 1
-    assert transcript.height == 21
+    assert transcript.left == 38
+    assert transcript.width == 62
+    assert transcript.top == 0
+    assert transcript.height == 22
 
     assert {:noreply, _} =
              Breeze.Test.info(session, {:agent, sid, {:llm_message, "first log line"}})
@@ -400,6 +400,14 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert {after_entries.left, after_entries.top, after_entries.width, after_entries.height} ==
              {transcript.left, transcript.top, transcript.width, transcript.height}
+
+    session = Breeze.Test.resize(session, {140, 30})
+    _ = Breeze.Test.render_text!(session)
+    assert Breeze.Test.element!(session, "transcript").left == 49
+
+    session = Breeze.Test.resize(session, {100, 30})
+    _ = Breeze.Test.render_text!(session)
+    assert Breeze.Test.element!(session, "transcript").left == 38
   end
 
   test "sidebar panel is visible by default and /sidebar toggles it" do
@@ -414,6 +422,10 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert text =~ ~r/context\s+0/
     assert text =~ ~r/soft at\s+250\.0k tok/
     assert text =~ ~r/hard at\s+436\.0k tok/
+    assert text =~ "ctrl-t tools"
+    assert text =~ "/sidebar hides"
+    refute text =~ "ctrl-t tools · /sidebar hides"
+    refute text =~ "build / openai:gpt-4o"
     assert Breeze.Test.metadata(session).assigns.sidebar_visible? == true
 
     assert {:noreply, "composer", true} = type(session, "/sidebar")
@@ -422,7 +434,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
 
     assert Breeze.Test.metadata(session).assigns.sidebar_visible? == false
-    refute Breeze.Test.render_text!(session) =~ "tokens in"
+    hidden = Breeze.Test.render_text!(session)
+    refute hidden =~ "tokens in"
+    assert hidden =~ "build / openai:gpt-4o"
 
     _ = Breeze.Test.render_text!(session)
     assert {:noreply, "composer", true} = type(session, "/sidebar")
@@ -1250,6 +1264,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     output = collect_until("", "Message the agent", 2_000)
     assert output =~ "\e[?25l"
+    initial = BackBreeze.Utils.strip_escape_chars(output)
+    assert initial =~ "ctrl-t tools"
+    assert initial =~ "F10 Quit"
 
     flush_terminal()
     send(pid, {reader, {:data, "abc"}})
