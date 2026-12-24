@@ -48,6 +48,85 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     end
   end
 
+  defp workspace_context_resolver_without_gitspace do
+    fn entry ->
+      CodingAgent.Core.Control.resolve_workspace_context(entry,
+        env: %{},
+        gitspace_runner: fn _env, _cwd -> {:error, :gitspace_unavailable} end
+      )
+    end
+  end
+
+  defp transfer_fixture!(name, project, shape \\ :default) do
+    root = CodingAgent.TestScope.root!(name)
+    root = CodingAgent.TestScope.declare_window!(root)
+    alpha_root = Path.join(root, "alpha")
+    beta_root = Path.join(root, "beta")
+    File.mkdir_p!(alpha_root)
+    File.mkdir_p!(beta_root)
+
+    shape =
+      case shape do
+        :default ->
+          [
+            %{
+              "name" => "alpha",
+              "repo_identity" => "alpha",
+              "ownership" => "owned",
+              "role" => nil,
+              "location" => "alpha"
+            },
+            %{
+              "name" => "beta",
+              "repo_identity" => "beta",
+              "ownership" => "owned",
+              "role" => nil,
+              "location" => "beta"
+            }
+          ]
+
+        explicit ->
+          explicit
+      end
+
+    workspace =
+      Workspace.new(
+        name: "#{project}@#{name}",
+        project: project,
+        topic: name,
+        root: root,
+        shape: shape
+      )
+
+    sandboxes = [
+      Sandbox.from_root(alpha_root,
+        id: "alpha",
+        repo: "alpha",
+        member: "alpha",
+        name: "alpha"
+      ),
+      Sandbox.from_root(beta_root,
+        id: "beta",
+        repo: "beta",
+        member: "beta",
+        name: "beta"
+      )
+    ]
+
+    %{root: root, workspace: workspace, sandboxes: sandboxes}
+  end
+
+  defp transfer_entry(%{root: root, workspace: workspace}) do
+    %CodingAgent.Core.Workspace.Inventory.Entry{
+      name: workspace.name,
+      project: workspace.project,
+      topic: workspace.topic,
+      root: root,
+      member_count: 2,
+      source: :sessions
+    }
+  end
+
   defp save_session!(id, workspace, sandboxes, model) do
     state =
       State.new(
@@ -2642,7 +2721,12 @@ defmodule CodingAgent.UI.BreezeTuiTest do
   end
 
   test "workspace palette n starts a fresh session in the selected workspace" do
-    {session, sid} = start_breeze(inventory_runner: inventory_runner_without_gitspace())
+    {session, sid} =
+      start_breeze(
+        inventory_runner: inventory_runner_without_gitspace(),
+        workspace_context_resolver: workspace_context_resolver_without_gitspace()
+      )
+
     Breeze.Test.render_text!(session)
 
     target_root = CodingAgent.TestScope.root!("breeze-nav-new")
@@ -2753,6 +2837,328 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert meta.palette == nil
     assert meta.session_id == sid
     assert Enum.any?(meta.entries, &(&1[:text] =~ "noroot@topic has no root path"))
+  end
+
+  test "fork palette forks into a same-project workspace and leaves the source intact" do
+    suffix = System.unique_integer([:positive])
+    project = "transferproj#{suffix}"
+    source = transfer_fixture!("fork-source#{suffix}", project)
+    target = transfer_fixture!("fork-target#{suffix}", project)
+    entry = transfer_entry(target)
+
+    resolved = %{
+      workspace: target.workspace,
+      sandboxes: target.sandboxes,
+      source: :persisted,
+      env: %{}
+    }
+
+    assert {:ok, source_state} =
+             CodingAgent.Core.Control.create_session(source.workspace,
+               sandboxes: source.sandboxes,
+               runtime_env: %{},
+               model: "openai:gpt-4o",
+               agent: "build",
+               test_mode: true
+             )
+
+    on_exit(fn ->
+      Session.stop(source_state.id)
+      Store.delete(source_state.id)
+    end)
+
+    {session, sid} =
+      start_breeze(
+        session_id: source_state.id,
+        workspace: source.workspace,
+        sandboxes: source.sandboxes,
+        inventory_runner: fn _opts -> [entry] end,
+        workspace_context_resolver: fn ^entry -> {:ok, resolved} end
+      )
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/fork")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :transfer and palette.loading? == false and palette.items != []
+           end)
+
+    assert Breeze.Test.metadata(session).assigns.palette.title =~ "Fork"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             meta = Breeze.Test.metadata(session).assigns
+             meta.session_id != sid and meta.workspace_root == Path.expand(target.root)
+           end)
+
+    fork_id = Breeze.Test.metadata(session).assigns.session_id
+    on_exit(fn -> Session.stop(fork_id) end)
+    on_exit(fn -> Store.delete(fork_id) end)
+
+    assert {:ok, forked} = Session.state(fork_id)
+    assert forked.parent_session_id == sid
+    assert forked.lineage_kind == :fork
+    assert State.workspace(forked).name == target.workspace.name
+    assert State.workspace(forked).root == Path.expand(target.root)
+    assert length(State.sandboxes(forked)) == 2
+
+    assert {:ok, source_after} = Session.state(sid)
+    assert source_after.id == sid
+    assert State.workspace(source_after).root == Path.expand(source.root)
+  end
+
+  test "move palette moves the same session to another same-project workspace" do
+    suffix = System.unique_integer([:positive])
+    project = "moveproj#{suffix}"
+    source = transfer_fixture!("move-source#{suffix}", project)
+    target = transfer_fixture!("move-target#{suffix}", project)
+    entry = transfer_entry(target)
+
+    resolved = %{
+      workspace: target.workspace,
+      sandboxes: target.sandboxes,
+      source: :persisted,
+      env: %{}
+    }
+
+    assert {:ok, source_state} =
+             CodingAgent.Core.Control.create_session(source.workspace,
+               sandboxes: source.sandboxes,
+               runtime_env: %{},
+               model: "openai:gpt-4o",
+               agent: "build",
+               test_mode: true
+             )
+
+    on_exit(fn ->
+      Session.stop(source_state.id)
+      Store.delete(source_state.id)
+    end)
+
+    {session, sid} =
+      start_breeze(
+        session_id: source_state.id,
+        workspace: source.workspace,
+        sandboxes: source.sandboxes,
+        inventory_runner: fn _opts -> [entry] end,
+        workspace_context_resolver: fn ^entry -> {:ok, resolved} end
+      )
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/move")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :transfer and palette.loading? == false and palette.items != []
+           end)
+
+    assert Breeze.Test.metadata(session).assigns.palette.title =~ "Move"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             meta = Breeze.Test.metadata(session).assigns
+             meta.session_id == sid and meta.workspace_root == Path.expand(target.root)
+           end)
+
+    assert {:ok, moved} = Session.state(sid)
+    assert State.workspace(moved).name == target.workspace.name
+    assert State.workspace(moved).root == Path.expand(target.root)
+    assert length(moved.bindings) == 2
+  end
+
+  test "fork shows a readable workspace shape mismatch error" do
+    suffix = System.unique_integer([:positive])
+    project = "shapeproj#{suffix}"
+    source = transfer_fixture!("shape-source#{suffix}", project)
+
+    mismatch_shape = [
+      %{
+        "name" => "alpha",
+        "repo_identity" => "alpha",
+        "ownership" => "borrowed",
+        "role" => nil,
+        "location" => "alpha"
+      },
+      %{
+        "name" => "beta",
+        "repo_identity" => "beta",
+        "ownership" => "owned",
+        "role" => nil,
+        "location" => "beta"
+      }
+    ]
+
+    target = transfer_fixture!("shape-target#{suffix}", project, mismatch_shape)
+    entry = transfer_entry(target)
+
+    resolved = %{
+      workspace: target.workspace,
+      sandboxes: target.sandboxes,
+      source: :persisted,
+      env: %{}
+    }
+
+    assert {:ok, source_state} =
+             CodingAgent.Core.Control.create_session(source.workspace,
+               sandboxes: source.sandboxes,
+               runtime_env: %{},
+               model: "openai:gpt-4o",
+               agent: "build",
+               test_mode: true
+             )
+
+    on_exit(fn ->
+      Session.stop(source_state.id)
+      Store.delete(source_state.id)
+    end)
+
+    {session, sid} =
+      start_breeze(
+        session_id: source_state.id,
+        workspace: source.workspace,
+        sandboxes: source.sandboxes,
+        inventory_runner: fn _opts -> [entry] end,
+        workspace_context_resolver: fn ^entry -> {:ok, resolved} end
+      )
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/fork")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :transfer and palette.loading? == false and palette.items != []
+           end)
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             Breeze.Test.metadata(session).assigns.overlay_title_override == "Fork blocked"
+           end)
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Workspace shape mismatch"
+    assert text =~ "alpha:"
+    assert Breeze.Test.metadata(session).assigns.session_id == sid
+  end
+
+  test "handoff palette creates, edits, reviews and delivers an artifact" do
+    suffix = System.unique_integer([:positive])
+    target_root = CodingAgent.TestScope.root!("handoff-target")
+    target_root = CodingAgent.TestScope.declare_window!(target_root)
+    File.mkdir_p!(target_root)
+
+    target_workspace =
+      Workspace.new(
+        name: "handoff#{suffix}@topic",
+        project: "handoff#{suffix}",
+        topic: "topic",
+        root: target_root
+      )
+
+    target_sandbox = Sandbox.from_root(target_root, repo: "target")
+
+    entry = %CodingAgent.Core.Workspace.Inventory.Entry{
+      name: target_workspace.name,
+      project: target_workspace.project,
+      topic: target_workspace.topic,
+      root: target_root,
+      member_count: 1,
+      source: :current
+    }
+
+    resolved = %{
+      workspace: target_workspace,
+      sandboxes: [target_sandbox],
+      source: :fallback,
+      env: %{}
+    }
+
+    {session, sid} =
+      start_breeze(
+        inventory_runner: fn _opts -> [entry] end,
+        workspace_context_resolver: fn ^entry -> {:ok, resolved} end
+      )
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/handoff")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.kind == :handoffs
+    assert Enum.any?(meta.palette.items, &(&1.value == {:new}))
+    assert Breeze.Test.render_text!(session) =~ "new handoff draft"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    artifact = meta.handoff_artifact
+    assert %CodingAgent.Core.Handoff.Artifact{} = artifact
+    artifact_id = artifact.id
+    on_exit(fn -> CodingAgent.Core.Control.handoff_delete(artifact_id) end)
+    assert meta.overlay_title_override =~ "handoff #{artifact_id} · draft"
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "status: draft"
+    assert text =~ "# Handoff:"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "e")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.handoff_editing == artifact_id
+    assert meta.composer =~ "# Handoff:"
+    assert Breeze.Test.render_text!(session) =~ "editing handoff #{artifact_id}"
+
+    assert {:noreply, "composer", true} = type(session, " EDITED-HANDOFF")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.handoff_editing == nil
+    assert meta.handoff_artifact.id == artifact_id
+    assert meta.handoff_artifact.content =~ "EDITED-HANDOFF"
+    assert {:ok, edited} = CodingAgent.Core.Control.handoff_get(artifact_id)
+    assert edited.content =~ "EDITED-HANDOFF"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "r")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.handoff_artifact.status == :reviewed
+    assert meta.overlay_title_override =~ "reviewed"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "d")
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+
+             palette.kind == :handoff_target and palette.loading? == false and
+               palette.items != []
+           end)
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             meta = Breeze.Test.metadata(session).assigns
+             meta.session_id != sid and meta.workspace_root == Path.expand(target_root)
+           end)
+
+    delivered_id = Breeze.Test.metadata(session).assigns.session_id
+    on_exit(fn -> Session.stop(delivered_id) end)
+    on_exit(fn -> Store.delete(delivered_id) end)
+
+    assert {:ok, delivered} = Session.state(delivered_id)
+    assert delivered.handoff_id == artifact_id
+    assert State.workspace(delivered).name == target_workspace.name
+    assert {:ok, delivered_artifact} = CodingAgent.Core.Control.handoff_get(artifact_id)
+    assert delivered_artifact.delivered_session_id == delivered_id
   end
 
   test "multi-sandbox sidebar and approval show repo policy targets" do

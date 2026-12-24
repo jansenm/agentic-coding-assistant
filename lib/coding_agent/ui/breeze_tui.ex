@@ -152,8 +152,12 @@ defmodule CodingAgent.UI.BreezeTui do
       task_supervisor: start_view_task_supervisor(),
       ui_tasks: %{},
       inventory_runner: Keyword.get(opts, :inventory_runner),
+      workspace_context_resolver: Keyword.get(opts, :workspace_context_resolver),
       inventory_entries: nil,
-      inventory_warning: nil
+      inventory_warning: nil,
+      transition_prompt: nil,
+      handoff_artifact: nil,
+      handoff_editing: nil
     }
 
     term = assign(term, assigns)
@@ -519,9 +523,13 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   def handle_event("send", %{value: value}, term) do
-    case send_prompt(clear_note(term), value) do
-      {:stop, term} -> {:stop, term}
-      term -> {:noreply, term}
+    if is_binary(term.assigns.handoff_editing) do
+      {:noreply, save_handoff_edit(clear_note(term), term.assigns.handoff_editing, value)}
+    else
+      case send_prompt(clear_note(term), value) do
+        {:stop, term} -> {:stop, term}
+        term -> {:noreply, term}
+      end
     end
   end
 
@@ -555,6 +563,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
       pause_dialog?(term) ->
         decision_input(term, event)
+
+      term.assigns.transition_prompt != nil ->
+        {:noreply, transition_prompt_input(term, event)}
+
+      term.assigns.handoff_artifact != nil and key in ["e", "E", "r", "R", "d", "D"] ->
+        {:noreply, handoff_preview_key(term, key)}
 
       key in ["y", "Y"] and stats_overlay?(term.assigns) and
           is_binary(Map.get(term.assigns, :overlay_copy)) ->
@@ -1210,6 +1224,42 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
+  def handle_info({:__handoff_delivered__, id, entry, result}, term) do
+    case result do
+      {:ok, state} ->
+        {:noreply,
+         switch_to_session(
+           term,
+           state,
+           "· delivered handoff #{id} to #{entry.name || entry.root}"
+         )}
+
+      other ->
+        {:noreply, show_transfer_error(term, :handoff, entry, other)}
+    end
+  end
+
+  def handle_info({:__transfer_done__, operation, entry, on_dirty, result}, term) do
+    case result do
+      {:ok, state} when operation == :move ->
+        {:noreply, switch_to_session(term, state, nil)}
+
+      {:ok, state} ->
+        {:noreply,
+         switch_to_session(
+           term,
+           state,
+           "· forked session #{state.id} at #{entry.name || entry.root}"
+         )}
+
+      {:error, {:conflict, :dirty, report}} when on_dirty != :allow ->
+        {:noreply, prompt_dirty_transition(term, operation, entry, report)}
+
+      other ->
+        {:noreply, show_transfer_error(term, operation, entry, other)}
+    end
+  end
+
   def handle_info(_msg, term), do: {:noreply, term}
 
   # -- Actions -----------------------------------------------------------------
@@ -1281,6 +1331,9 @@ defmodule CodingAgent.UI.BreezeTui do
   defp run_command(term, %{action: :switch_model}, [model | _]), do: set_model(term, model)
 
   defp run_command(term, %{action: :switch_session}, _args), do: open_session_palette(term)
+  defp run_command(term, %{action: :move_session}, _args), do: open_transfer_palette(term, :move)
+  defp run_command(term, %{action: :fork_session}, _args), do: open_transfer_palette(term, :fork)
+  defp run_command(term, %{action: :handoff}, _args), do: open_handoff_palette(term)
   defp run_command(term, %{action: :show_projects}, _args), do: open_project_palette(term)
 
   defp run_command(term, %{action: :show_workspaces}, _args),
@@ -1527,9 +1580,11 @@ defmodule CodingAgent.UI.BreezeTui do
     term |> assign(palette: palette) |> focus_overlay()
   end
 
-  defp open_nav_loading(term, kind, title, project) do
+  defp open_nav_loading(term, kind, title, project, extra \\ %{}) do
     palette =
-      %{new_nav_palette(kind, title, project) | loading?: true}
+      new_nav_palette(kind, title, project)
+      |> Map.merge(extra)
+      |> Map.put(:loading?, true)
       |> Map.put(:header_lines, ["loading workspace inventory…"])
 
     current =
@@ -1548,6 +1603,11 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
+  defp workspace_context_resolver(term) do
+    Map.get(term.assigns, :workspace_context_resolver) ||
+      (&Control.resolve_workspace_context/1)
+  end
+
   defp new_nav_palette(kind, title, project) do
     %{
       kind: kind,
@@ -1559,6 +1619,9 @@ defmodule CodingAgent.UI.BreezeTui do
       filter: "",
       loading?: false,
       project: project,
+      current_root: nil,
+      operation: nil,
+      handoff_id: nil,
       header_lines: [],
       entries: []
     }
@@ -1569,7 +1632,7 @@ defmodule CodingAgent.UI.BreezeTui do
     term = assign(term, inventory_entries: entries, inventory_warning: warning)
 
     case term.assigns.palette do
-      %{kind: kind} = palette when kind in [:projects, :workspaces] ->
+      %{kind: kind} = palette when kind in [:projects, :workspaces, :transfer, :handoff_target] ->
         palette = populate_nav_palette(palette, entries, warning)
         assign(term, palette: palette)
 
@@ -1587,7 +1650,7 @@ defmodule CodingAgent.UI.BreezeTui do
     do: {[], "workspace inventory returned an invalid result"}
 
   defp populate_nav_palette(palette, entries, warning) do
-    base_items = nav_base_items(palette.kind, entries, Map.get(palette, :project, :all))
+    base_items = nav_base_items(palette, entries)
     items = filter_nav_items(base_items, Map.get(palette, :filter, ""))
     index = min(max(Map.get(palette, :index, 0), 0), max(length(items) - 1, 0))
 
@@ -1602,7 +1665,7 @@ defmodule CodingAgent.UI.BreezeTui do
     }
   end
 
-  defp nav_base_items(:projects, entries, _project) do
+  defp nav_base_items(%{kind: :projects}, entries) do
     entries
     |> Enum.group_by(& &1.project)
     |> Enum.map(fn {project, workspaces} ->
@@ -1617,14 +1680,35 @@ defmodule CodingAgent.UI.BreezeTui do
     |> Enum.sort_by(& &1.label)
   end
 
-  defp nav_base_items(:workspaces, entries, project) do
-    entries =
-      if project == :all do
-        entries
-      else
-        Enum.filter(entries, &(&1.project == project))
-      end
+  defp nav_base_items(%{kind: :workspaces, project: project}, entries) do
+    entries
+    |> filter_nav_project(project)
+    |> workspace_nav_items()
+  end
 
+  defp nav_base_items(
+         %{kind: :transfer, project: project, current_root: current_root},
+         entries
+       ) do
+    entries
+    |> filter_nav_project(project)
+    |> Enum.reject(fn entry ->
+      is_binary(entry.root) and is_binary(current_root) and
+        Path.expand(entry.root) == Path.expand(current_root)
+    end)
+    |> workspace_nav_items()
+  end
+
+  defp nav_base_items(%{kind: :handoff_target, project: project}, entries) do
+    entries
+    |> filter_nav_project(project)
+    |> workspace_nav_items()
+  end
+
+  defp filter_nav_project(entries, :all), do: entries
+  defp filter_nav_project(entries, project), do: Enum.filter(entries, &(&1.project == project))
+
+  defp workspace_nav_items(entries) do
     Enum.map(entries, fn entry ->
       %{
         value: entry,
@@ -1888,13 +1972,371 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp palette_input(term, %{"key" => key} = event) do
     case term.assigns.palette do
-      %{kind: :sessions} -> session_palette_input(term, event)
-      %{kind: kind} when kind in [:projects, :workspaces] -> nav_palette_input(term, event)
-      _ -> palette_key(term, key)
+      %{kind: :sessions} ->
+        session_palette_input(term, event)
+
+      %{kind: kind}
+      when kind in [:projects, :workspaces, :transfer, :handoffs, :handoff_target] ->
+        nav_palette_input(term, event)
+
+      _ ->
+        palette_key(term, key)
     end
   end
 
   defp palette_input(term, _event), do: term
+
+  defp open_transfer_palette(term, operation) do
+    state = current_state(term)
+    workspace = state && State.workspace(state)
+    project = workspace && workspace.project
+
+    project =
+      cond do
+        is_binary(project) ->
+          project
+
+        is_binary(term.assigns.workspace) ->
+          term.assigns.workspace |> String.split("@", parts: 2) |> List.first()
+
+        true ->
+          :all
+      end
+
+    title =
+      case operation do
+        :move -> "Move session to workspace"
+        :fork -> "Fork session to workspace"
+      end
+
+    extra = %{current_root: term.assigns.workspace_root, operation: operation}
+    open_nav_loading(term, :transfer, title, project, extra)
+  end
+
+  defp start_transfer(term, operation, entry, on_dirty) do
+    parent = self()
+    session_id = term.assigns.session_id
+    resolver = workspace_context_resolver(term)
+
+    term =
+      term
+      |> clear_transition_prompt()
+      |> assign(palette: nil)
+      |> focus_composer()
+
+    run_ui_task(term, {:transfer, operation}, fn ->
+      result = perform_transfer(resolver, session_id, operation, entry, on_dirty)
+      send(parent, {:__transfer_done__, operation, entry, on_dirty, result})
+    end)
+  end
+
+  defp perform_transfer(resolver, session_id, operation, entry, on_dirty) do
+    with {:ok, resolved} <- resolver.(entry) do
+      opts = [
+        workspace: resolved.workspace,
+        sandboxes: resolved.sandboxes,
+        runtime_env: Map.get(resolved, :env, %{}),
+        resolve_env: false,
+        on_dirty: on_dirty
+      ]
+
+      case operation do
+        :move -> Control.move_session(session_id, opts)
+        :fork -> Control.fork_session(session_id, opts)
+      end
+    end
+  end
+
+  defp transition_prompt_input(term, %{"key" => key}) do
+    cond do
+      key in ["y", "Y"] ->
+        %{operation: operation, entry: entry} = term.assigns.transition_prompt
+        start_transfer(term, operation, entry, :allow)
+
+      key == "Escape" ->
+        close_overlay(term)
+
+      true ->
+        term
+    end
+  end
+
+  defp transition_prompt_input(term, _event), do: term
+
+  defp clear_transition_prompt(term) do
+    term
+    |> assign(transition_prompt: nil, overlay_lines: nil, overlay_title_override: nil)
+    |> cancel_menu_timer()
+  end
+
+  defp prompt_dirty_transition(term, operation, entry, report) do
+    lines =
+      ["Dirty working tree in this workspace:", ""] ++
+        Enum.map(report, fn item ->
+          status =
+            item[:status]
+            |> List.wrap()
+            |> Enum.join("; ")
+            |> String.slice(0, 80)
+
+          "  · #{item[:sandbox] || item[:repo] || "sandbox"}: #{status}"
+        end) ++
+        ["", "#{operation_label(operation)} leaves these changes in the old workspace."]
+
+    term
+    |> assign(
+      overlay_lines: lines,
+      overlay_title_override: "dirty working tree",
+      transition_prompt: %{operation: operation, entry: entry}
+    )
+    |> focus_overlay()
+  end
+
+  defp show_transfer_error(term, operation, entry, result) do
+    lines = transfer_error_lines(operation, entry, result)
+
+    term
+    |> assign(
+      overlay_lines: lines,
+      overlay_title_override: "#{operation_label(operation)} blocked",
+      transition_prompt: nil
+    )
+    |> focus_overlay()
+  end
+
+  defp operation_label(:move), do: "Move"
+  defp operation_label(:fork), do: "Fork"
+  defp operation_label(:handoff), do: "Handoff"
+
+  defp transfer_error_lines(operation, entry, {:error, reason}),
+    do: transfer_error_lines(operation, entry, reason)
+
+  defp transfer_error_lines(operation, _entry, {:conflict, :dirty, report}) do
+    ["Dirty working tree still blocks #{String.downcase(operation_label(operation))}:"] ++
+      Enum.map(report, fn item ->
+        "  · #{item[:sandbox] || item[:repo] || "sandbox"} has uncommitted changes"
+      end)
+  end
+
+  defp transfer_error_lines(_operation, entry, {:conflict, :workspace_shape_mismatch, diffs}) do
+    target = entry.name || entry.root || "target"
+
+    ["Workspace shape mismatch with #{target}:", ""] ++
+      Enum.map(diffs, fn diff ->
+        "  · #{diff[:name]}: #{shape_summary(diff[:source])} → #{shape_summary(diff[:target])}"
+      end) ++ ["", "Pick a workspace with the same member shape in the same project."]
+  end
+
+  defp transfer_error_lines(operation, _entry, {:conflict, :different_project, info}) do
+    [
+      "#{operation_label(operation)} needs the same project:",
+      "  source: #{info[:source] || "-"}",
+      "  target: #{info[:target] || "-"}"
+    ]
+  end
+
+  defp transfer_error_lines(operation, _entry, {:conflict, :unknown_project, _info}) do
+    [
+      "#{operation_label(operation)} needs workspace project metadata on both sides.",
+      "Resolve the workspace from a Gitspace manifest first."
+    ]
+  end
+
+  defp transfer_error_lines(operation, _entry, {:conflict, :unknown_workspace_shape, _info}) do
+    [
+      "#{operation_label(operation)} needs a known workspace shape on both sides.",
+      "The target manifest is missing or incomplete; run `gitspace doctor reindex`."
+    ]
+  end
+
+  defp transfer_error_lines(operation, _entry, {:conflict, :target_project_mismatch, info}) do
+    [
+      "#{operation_label(operation)} target project mismatch:",
+      "  expected: #{info[:expected] || "-"}",
+      "  actual: #{info[:actual] || "-"}"
+    ]
+  end
+
+  defp transfer_error_lines(_operation, _entry, {:conflict, :sandbox_locked, conflicts}) do
+    ["Target sandbox is locked by another writer:"] ++
+      Enum.map(conflicts, fn item ->
+        "  · #{item[:root] || item[:sandbox] || inspect(item)}"
+      end)
+  end
+
+  defp transfer_error_lines(operation, _entry, :busy) do
+    ["#{operation_label(operation)} needs a turn boundary — wait for the current turn to finish."]
+  end
+
+  defp transfer_error_lines(_operation, _entry, reason), do: [error_text(reason)]
+
+  defp shape_summary(nil), do: "(missing)"
+
+  defp shape_summary(map) when is_map(map) do
+    [map[:repo_identity], map[:ownership], map[:role], map[:location]]
+    |> Enum.reject(&(&1 in [nil, ""]))
+    |> Enum.join(" · ")
+  end
+
+  defp shape_summary(other), do: inspect(other)
+
+  defp open_handoff_palette(term) do
+    artifacts = Control.handoff_list(source_session_id: term.assigns.session_id)
+
+    items =
+      [%{value: {:new}, label: "new handoff draft", detail: "create a draft from the template"}] ++
+        Enum.map(artifacts, fn artifact ->
+          %{
+            value: {:artifact, artifact},
+            label: "#{artifact.id} · #{artifact.status}",
+            detail:
+              "#{artifact.title} · -> #{artifact.target_project || "any project"}" <>
+                if(artifact.delivered_session_id,
+                  do: " · delivered #{artifact.delivered_session_id}",
+                  else: ""
+                )
+          }
+        end)
+
+    palette = %{
+      new_nav_palette(:handoffs, "Handoff", :all)
+      | items: items,
+        all_items: items,
+        header_lines: [
+          "#{length(artifacts)} artifact(s) · source session #{term.assigns.session_id}"
+        ]
+    }
+
+    term |> assign(palette: palette) |> focus_overlay()
+  end
+
+  defp handoff_palette_selected(term, {:new}) do
+    case Control.handoff_create(term.assigns.session_id) do
+      {:ok, artifact} ->
+        show_handoff_preview(assign(term, palette: nil), artifact)
+
+      {:error, reason} ->
+        term
+        |> assign(palette: nil)
+        |> append_entry(%{role: :info, text: "· handoff draft failed: #{error_text(reason)}"})
+        |> focus_composer()
+    end
+  end
+
+  defp handoff_palette_selected(term, {:artifact, artifact}) do
+    show_handoff_preview(assign(term, palette: nil), artifact)
+  end
+
+  defp show_handoff_preview(term, artifact) do
+    lines =
+      [
+        "id: #{artifact.id}",
+        "status: #{artifact.status}",
+        "source: #{artifact.source_workspace || "-"} (#{artifact.source_project || "-"})",
+        "source session: #{artifact.source_session_id}",
+        "target project: #{artifact.target_project || "any"}",
+        "delivered session: #{artifact.delivered_session_id || "-"}",
+        "title: #{artifact.title}",
+        ""
+      ] ++ String.split(to_string(artifact.content), "\n")
+
+    term
+    |> assign(
+      overlay_lines: lines,
+      overlay_title_override: "handoff #{artifact.id} · #{artifact.status}",
+      handoff_artifact: artifact,
+      transition_prompt: nil,
+      palette: nil
+    )
+    |> focus_overlay()
+  end
+
+  defp handoff_preview_key(term, key) when key in ["e", "E"] do
+    artifact = term.assigns.handoff_artifact
+
+    term
+    |> assign(
+      overlay_lines: nil,
+      overlay_title_override: nil,
+      handoff_artifact: nil,
+      handoff_editing: artifact.id,
+      composer: artifact.content,
+      palette: nil,
+      note: nil
+    )
+    |> focus_composer()
+  end
+
+  defp handoff_preview_key(term, key) when key in ["r", "R"] do
+    artifact = term.assigns.handoff_artifact
+
+    case Control.handoff_review(artifact.id) do
+      {:ok, reviewed} ->
+        show_handoff_preview(term, reviewed)
+
+      {:error, reason} ->
+        term
+        |> close_overlay()
+        |> append_entry(%{role: :info, text: "· handoff review failed: #{error_text(reason)}"})
+        |> focus_composer()
+    end
+  end
+
+  defp handoff_preview_key(term, key) when key in ["d", "D"] do
+    artifact = term.assigns.handoff_artifact
+    project = if is_binary(artifact.target_project), do: artifact.target_project, else: :all
+
+    extra = %{
+      handoff_id: artifact.id,
+      handoff_artifact: artifact,
+      handoff_title: artifact.title
+    }
+
+    open_nav_loading(term, :handoff_target, "Deliver handoff to workspace", project, extra)
+  end
+
+  defp save_handoff_edit(term, id, content) do
+    term = assign(term, handoff_editing: nil, composer: "")
+
+    case Control.handoff_update(id, content: content) do
+      {:ok, artifact} ->
+        show_handoff_preview(term, artifact)
+
+      {:error, reason} ->
+        term
+        |> append_entry(%{role: :info, text: "· handoff update failed: #{error_text(reason)}"})
+        |> focus_composer()
+    end
+  end
+
+  defp start_handoff_delivery(term, handoff_id, entry) do
+    parent = self()
+    test_mode? = term.assigns.test_mode?
+    resolver = workspace_context_resolver(term)
+
+    term =
+      term
+      |> assign(palette: nil)
+      |> focus_composer()
+
+    run_ui_task(term, :handoff_deliver, fn ->
+      result = perform_handoff_delivery(resolver, handoff_id, entry, test_mode?)
+      send(parent, {:__handoff_delivered__, handoff_id, entry, result})
+    end)
+  end
+
+  defp perform_handoff_delivery(resolver, handoff_id, entry, test_mode?) do
+    with {:ok, resolved} <- resolver.(entry) do
+      Control.handoff_deliver(handoff_id,
+        workspace: resolved.workspace,
+        sandboxes: resolved.sandboxes,
+        runtime_env: Map.get(resolved, :env, %{}),
+        resolve_env: false,
+        test_mode: test_mode?,
+        interactive: true
+      )
+    end
+  end
 
   defp nav_palette_input(term, %{"key" => key} = event) do
     palette = term.assigns.palette
@@ -2439,7 +2881,7 @@ defmodule CodingAgent.UI.BreezeTui do
         close_overlay(term)
 
       %{value: value} ->
-        term = assign(term, palette: nil)
+        term = assign(term, palette: nil, palette_selection_context: palette)
         palette_selected(term, palette.kind, value)
     end
   end
@@ -2458,6 +2900,30 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp palette_selected(term, :workspaces, %Workspace.Inventory.Entry{} = entry),
     do: missing_workspace_root(term, entry)
+
+  defp palette_selected(
+         term,
+         :transfer,
+         %Workspace.Inventory.Entry{root: root} = entry
+       )
+       when is_binary(root) and root != "" do
+    palette = term.assigns.palette_selection_context || %{operation: :fork}
+    start_transfer(term, palette.operation, entry, :refuse)
+  end
+
+  defp palette_selected(term, :transfer, %Workspace.Inventory.Entry{} = entry),
+    do: missing_workspace_root(term, entry)
+
+  defp palette_selected(term, :handoff_target, %Workspace.Inventory.Entry{root: root} = entry)
+       when is_binary(root) and root != "" do
+    palette = term.assigns.palette_selection_context
+    start_handoff_delivery(term, palette.handoff_id, entry)
+  end
+
+  defp palette_selected(term, :handoff_target, %Workspace.Inventory.Entry{} = entry),
+    do: missing_workspace_root(term, entry)
+
+  defp palette_selected(term, :handoffs, value), do: handoff_palette_selected(term, value)
 
   defp palette_selected(term, :subagents, {:tab, id}), do: open_subagent_tab(term, id)
   defp palette_selected(term, _kind, _value), do: focus_composer(term)
@@ -2665,12 +3131,13 @@ defmodule CodingAgent.UI.BreezeTui do
     test_mode? = term.assigns.test_mode?
     model = term.assigns.model
     agent = term.assigns.agent
+    resolver = workspace_context_resolver(term)
 
     term
     |> assign(palette: nil)
     |> focus_composer()
     |> run_ui_task(:new_session, fn ->
-      result = start_session_in_workspace(entry, model, agent, test_mode?)
+      result = start_session_in_workspace(resolver, entry, model, agent, test_mode?)
       send(parent, {:__new_session_started__, result})
     end)
   end
@@ -2687,8 +3154,8 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_composer()
   end
 
-  defp start_session_in_workspace(entry, model, agent, test_mode?) do
-    with {:ok, resolved} <- Control.resolve_workspace_context(entry) do
+  defp start_session_in_workspace(resolver, entry, model, agent, test_mode?) do
+    with {:ok, resolved} <- resolver.(entry) do
       opts =
         [
           agent: agent,
@@ -2820,6 +3287,9 @@ defmodule CodingAgent.UI.BreezeTui do
         menu_timer: nil,
         menu_popup: nil,
         note: nil,
+        transition_prompt: nil,
+        handoff_artifact: nil,
+        handoff_editing: nil,
         history: recall_from_state(state),
         history_index: nil,
         history_draft: nil,
@@ -2835,8 +3305,11 @@ defmodule CodingAgent.UI.BreezeTui do
     term = seed_history_after_switch(term, state.id)
 
     term =
-      term
-      |> append_entry(%{role: :info, text: note})
+      if is_binary(note) and note != "" do
+        append_entry(term, %{role: :info, text: note})
+      else
+        term
+      end
       |> focus_composer()
 
     maybe_check_provider_health(term)
@@ -2884,7 +3357,8 @@ defmodule CodingAgent.UI.BreezeTui do
       note: nil,
       overlay_lines: nil,
       overlay_title_override: nil,
-      overlay_copy: nil
+      overlay_copy: nil,
+      transition_prompt: nil
     )
   end
 
@@ -2900,7 +3374,9 @@ defmodule CodingAgent.UI.BreezeTui do
       note: nil,
       overlay_lines: nil,
       overlay_title_override: nil,
-      overlay_copy: nil
+      overlay_copy: nil,
+      transition_prompt: nil,
+      handoff_artifact: nil
     )
     |> focus_composer()
   end
@@ -3713,7 +4189,7 @@ defmodule CodingAgent.UI.BreezeTui do
     term = assign(term, inventory_entries: [], inventory_warning: warning)
 
     case term.assigns.palette do
-      %{kind: kind} = palette when kind in [:projects, :workspaces] ->
+      %{kind: kind} = palette when kind in [:projects, :workspaces, :transfer, :handoff_target] ->
         assign(term, palette: populate_nav_palette(palette, [], warning))
 
       _ ->
@@ -3738,6 +4214,7 @@ defmodule CodingAgent.UI.BreezeTui do
     label =
       case kind do
         {:export, _id} -> "export"
+        {:transfer, op} -> Atom.to_string(op)
         other when is_atom(other) -> Atom.to_string(other)
         _ -> "operation"
       end
@@ -4025,9 +4502,15 @@ defmodule CodingAgent.UI.BreezeTui do
       |> Enum.reject(&(&1 in [nil, ""]))
       |> Enum.uniq()
 
-    case labels do
-      [] -> base
-      list -> base <> " · " <> Enum.join(list, ", ")
+    text =
+      case labels do
+        [] -> base
+        list -> base <> " · " <> Enum.join(list, ", ")
+      end
+
+    case Map.get(assigns, :handoff_editing) do
+      id when is_binary(id) -> "editing handoff #{id} — Ctrl+Enter saves · " <> text
+      _ -> text
     end
   end
 
@@ -4735,7 +5218,7 @@ defmodule CodingAgent.UI.BreezeTui do
          overlay: :palette,
          palette: %{kind: kind, op: {:filter, _}}
        })
-       when kind in [:projects, :workspaces],
+       when kind in [:projects, :workspaces, :transfer, :handoffs, :handoff_target],
        do: "type to filter · Enter apply · Esc clear"
 
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :projects}}),
@@ -4743,6 +5226,18 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :workspaces}}),
     do: "↑/↓ select · Enter sessions · n new session · / filter · Esc close"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :transfer, operation: :fork}}),
+    do: "↑/↓ select target · Enter fork · / filter · Esc close"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :transfer, operation: :move}}),
+    do: "↑/↓ select target · Enter move · / filter · Esc close"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :handoffs}}),
+    do: "↑/↓ select · Enter open · / filter · Esc close"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :handoff_target}}),
+    do: "↑/↓ select target · Enter deliver · / filter · Esc close"
 
   defp overlay_hint(%{overlay: :files}),
     do: "type to filter · ↑/↓ select · Enter insert · Esc close"
@@ -4752,6 +5247,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_hint(%{overlay: :text_overlay, overlay_title_override: "stats" <> _}),
     do: "y copy · Esc close"
+
+  defp overlay_hint(%{overlay: :text_overlay, overlay_title_override: "dirty working tree"}),
+    do: "y continue (leave changes behind) · Esc cancel"
+
+  defp overlay_hint(%{overlay: :text_overlay, overlay_title_override: "handoff" <> _}),
+    do: "e edit · r review · d deliver · Esc close"
 
   defp overlay_hint(%{overlay: :text_overlay}), do: "Esc close"
   defp overlay_hint(%{overlay: :approval}), do: "y approve · n reject · Esc reject"

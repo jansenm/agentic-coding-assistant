@@ -53,6 +53,18 @@ by ``test/coding_agent/ui/commands_test.exs`` and
        turn (files only; the conversation is kept). Repeated ``/undo``
        goes further back, up to ``checkpoint_depth``.
      -
+   * - ``/fork``
+     - Fork this session into another workspace of the same project with
+       the same shape; the source session stays unchanged.
+     - ``ctrl-x f``
+   * - ``/move``
+     - Move this session to another workspace of the same project with the
+       same shape, keeping the session id and transcript.
+     -
+   * - ``/handoff``
+     - Create, preview, review and deliver a Markdown handoff to another
+       workspace/project as a fresh session.
+     -
    * - ``/compact``
      - Summarize the older context now, on demand, instead of waiting for
        an automatic limit. The summary runs in the background; a turn
