@@ -40,6 +40,7 @@ defmodule CodingAgent.UI.BreezeTui do
     Session.subscribe(session_id)
 
     workspace = workspace_name(state)
+    questions = question_prompt(state)
 
     assigns = %{
       mode: mode,
@@ -63,8 +64,8 @@ defmodule CodingAgent.UI.BreezeTui do
       pending: Map.get(state, :pending_tool_calls, []),
       budget_prompt: budget_prompt(state),
       doom_prompt: doom_prompt(state),
-      question_prompt: question_prompt(state),
-      question_state: nil,
+      question_prompt: questions,
+      question_state: initial_question_state(questions),
       palette: nil,
       file_popup: nil,
       tabs: Tabs.new(),
@@ -234,13 +235,18 @@ defmodule CodingAgent.UI.BreezeTui do
 
     cond do
       term.assigns.file_popup != nil ->
-        {:noreply, file_popup_key(term, key)}
+        {:noreply, file_popup_key(term, event)}
 
       term.assigns.palette != nil ->
         {:noreply, palette_key(term, key)}
 
       key == "Escape" and term.assigns.overlay_lines != nil ->
         {:noreply, close_overlay(term)}
+
+      # The question wizard owns its own keys: y/n/e are ordinary answer
+      # text there, and Enter confirms instead of being parsed as a digit.
+      term.assigns.question_prompt != nil ->
+        {:noreply, question_input(term, event)}
 
       true ->
         next =
@@ -249,7 +255,6 @@ defmodule CodingAgent.UI.BreezeTui do
             "n" -> overlay_decision(term, :no)
             "e" -> overlay_decision(term, :edit)
             "Escape" -> overlay_decision(term, :escape)
-            k when is_binary(k) -> question_key(term, k)
             _ -> term
           end
 
@@ -360,7 +365,7 @@ defmodule CodingAgent.UI.BreezeTui do
      |> assign(
        status: :interrupted,
        question_prompt: questions,
-       question_state: %{index: 0, answers: [], selected: []},
+       question_state: initial_question_state(questions),
        pending: []
      )
      |> focus_overlay()}
@@ -458,14 +463,41 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  def handle_info({:__decided__, {:error, reason}}, term) do
-    {:noreply,
-     term
-     |> touch()
-     |> append_entry(%{role: :info, text: "· decision failed: #{inspect(reason)}"})}
+  def handle_info({:__ran__, {:ok, _status}}, term), do: {:noreply, term}
+
+  def handle_info({:__ran__, {:error, reason}}, term) do
+    {:noreply, fail_async(term, "could not start the turn", reason)}
   end
 
-  def handle_info({:__decided__, _result}, term), do: {:noreply, term}
+  def handle_info({:__decided__, {:ok, _status}}, term) do
+    {:noreply, resync_dialogs(term)}
+  end
+
+  def handle_info({:__decided__, {:error, {:not_interrupted, status}}}, term) do
+    {:noreply, resync_dialogs(assign(term, status: status))}
+  end
+
+  def handle_info({:__decided__, {:error, reason}}, term) do
+    {:noreply, fail_async(term, "decision failed", reason)}
+  end
+
+  def handle_info({:__budget_decided__, {:ok, _status}}, term), do: {:noreply, term}
+
+  def handle_info({:__budget_decided__, {:error, reason}}, term) do
+    {:noreply, fail_async(term, "budget answer failed", reason)}
+  end
+
+  def handle_info({:__doom_decided__, {:ok, _status}}, term), do: {:noreply, term}
+
+  def handle_info({:__doom_decided__, {:error, reason}}, term) do
+    {:noreply, fail_async(term, "doom answer failed", reason)}
+  end
+
+  def handle_info({:__question_answered__, {:ok, _status}}, term), do: {:noreply, term}
+
+  def handle_info({:__question_answered__, {:error, reason}}, term) do
+    {:noreply, fail_async(term, "answer failed", reason)}
+  end
 
   def handle_info({:__file_list__, ref, result}, %{assigns: %{file_popup: %{ref: ref}}} = term) do
     case result do
@@ -931,8 +963,18 @@ defmodule CodingAgent.UI.BreezeTui do
 
         case Session.Supervisor.start_session(session_opts) do
           {:ok, _pid} ->
-            {:ok, new_state} = Session.state(new_id)
-            switch_to_session(term, new_state, "· new session #{new_id}")
+            case Session.state(new_id) do
+              {:ok, new_state} ->
+                switch_to_session(term, new_state, "· new session #{new_id}")
+
+              {:error, reason} ->
+                term
+                |> append_entry(%{
+                  role: :info,
+                  text: "· new session started but state failed: #{error_text(reason)}"
+                })
+                |> focus_composer()
+            end
 
           {:error, reason} ->
             term
@@ -946,28 +988,36 @@ defmodule CodingAgent.UI.BreezeTui do
     if id == term.assigns.session_id do
       focus_composer(term)
     else
-      state =
-        case Session.state(id) do
-          {:ok, state} ->
-            state
+      case ensure_live_session(id, term.assigns.test_mode?) do
+        {:ok, state} ->
+          switch_to_session(term, state, "· switched to session #{id}")
 
-          _ ->
-            with {:ok, loaded} <- Store.load(id),
-                 {:ok, _pid} <-
-                   Session.resume(loaded, interactive: true, test_mode: term.assigns.test_mode?) do
-              elem(Session.state(id), 1)
-            else
-              _ -> nil
-            end
-        end
-
-      if state do
-        switch_to_session(term, state, "· switched to session #{id}")
-      else
-        term
-        |> append_entry(%{role: :info, text: "· could not load session #{id}"})
-        |> focus_composer()
+        {:error, reason} ->
+          term
+          |> append_entry(%{
+            role: :info,
+            text: "· could not load session #{id}: #{error_text(reason)}"
+          })
+          |> focus_composer()
       end
+    end
+  end
+
+  defp ensure_live_session(id, test_mode?) do
+    case Session.state(id) do
+      {:ok, state} ->
+        {:ok, state}
+
+      {:error, _} ->
+        with {:ok, loaded} <- Store.load(id),
+             {:ok, _pid} <-
+               Session.resume(loaded, interactive: true, test_mode: test_mode?),
+             {:ok, state} <- Session.state(id) do
+          {:ok, state}
+        else
+          {:error, reason} -> {:error, reason}
+          other -> {:error, other}
+        end
     end
   end
 
@@ -1001,7 +1051,7 @@ defmodule CodingAgent.UI.BreezeTui do
         budget_prompt: budget_prompt(state),
         doom_prompt: doom_prompt(state),
         question_prompt: question_prompt(state),
-        question_state: nil,
+        question_state: initial_question_state(question_prompt(state)),
         palette: nil,
         overlay_lines: nil,
         overlay_title_override: nil,
@@ -1114,16 +1164,16 @@ defmodule CodingAgent.UI.BreezeTui do
     _ -> %{root: term.assigns.workspace_root || File.cwd!()}
   end
 
-  defp file_popup_key(term, "Escape") do
+  defp file_popup_key(term, %{"key" => "Escape"}) do
     cancel_file_fetch(term.assigns.file_popup)
     term |> assign(file_popup: nil) |> focus_composer()
   end
 
-  defp file_popup_key(term, _key) when term.assigns.file_popup.loading do
+  defp file_popup_key(term, _event) when term.assigns.file_popup.loading do
     term
   end
 
-  defp file_popup_key(term, "Enter") do
+  defp file_popup_key(term, %{"key" => "Enter"}) do
     popup = term.assigns.file_popup
 
     case Enum.at(popup.matches, popup.index) do
@@ -1140,31 +1190,35 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp file_popup_key(term, "ArrowUp") do
+  defp file_popup_key(term, %{"key" => "ArrowUp"}) do
     popup = term.assigns.file_popup
     idx = max(popup.index - 1, 0)
     assign(term, file_popup: %{popup | index: idx})
   end
 
-  defp file_popup_key(term, "ArrowDown") do
+  defp file_popup_key(term, %{"key" => "ArrowDown"}) do
     popup = term.assigns.file_popup
     last = max(length(popup.matches) - 1, 0)
     idx = min(popup.index + 1, last)
     assign(term, file_popup: %{popup | index: idx})
   end
 
-  defp file_popup_key(term, "Backspace") do
+  defp file_popup_key(term, %{"key" => "Backspace"}) do
     popup = term.assigns.file_popup
     query = String.slice(popup.query, 0..-2//1)
     update_file_query(term, popup, query)
   end
 
-  defp file_popup_key(term, key) when is_binary(key) do
-    popup = term.assigns.file_popup
-    update_file_query(term, popup, popup.query <> key)
-  end
+  defp file_popup_key(term, event) do
+    case printable_input(event) do
+      nil ->
+        term
 
-  defp file_popup_key(term, _key), do: term
+      text ->
+        popup = term.assigns.file_popup
+        update_file_query(term, popup, popup.query <> text)
+    end
+  end
 
   defp update_file_query(term, popup, query) do
     matches = ListFiles.filter_prepared(popup.prepared, query)
@@ -1203,9 +1257,6 @@ defmodule CodingAgent.UI.BreezeTui do
 
       term.assigns.doom_prompt != nil ->
         doom_decision(term, decision)
-
-      term.assigns.question_prompt != nil ->
-        question_enter_or_escape(term, decision)
 
       true ->
         term
@@ -1252,7 +1303,17 @@ defmodule CodingAgent.UI.BreezeTui do
     session_id = term.assigns.session_id
 
     unless term.assigns.test_mode? do
-      Task.start(fn -> Session.budget_decision(session_id, choice) end)
+      parent = self()
+
+      Task.start(fn ->
+        result =
+          case Session.budget_decision(session_id, choice) do
+            {:ok, session_state} -> {:ok, session_state.status}
+            {:error, reason} -> {:error, reason}
+          end
+
+        send(parent, {:__budget_decided__, result})
+      end)
     end
 
     term |> assign(budget_prompt: nil, status: :running) |> focus_composer()
@@ -1265,7 +1326,17 @@ defmodule CodingAgent.UI.BreezeTui do
     session_id = term.assigns.session_id
 
     unless term.assigns.test_mode? do
-      Task.start(fn -> Session.doom_decision(session_id, choice) end)
+      parent = self()
+
+      Task.start(fn ->
+        result =
+          case Session.doom_decision(session_id, choice) do
+            {:ok, session_state} -> {:ok, session_state.status}
+            {:error, reason} -> {:error, reason}
+          end
+
+        send(parent, {:__doom_decided__, result})
+      end)
     end
 
     term |> assign(doom_prompt: nil, status: :running) |> focus_composer()
@@ -1273,63 +1344,294 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp doom_decision(term, _decision), do: term
 
-  # Question wizard (simple single-select/multi-select by option number).
-  defp question_key(term, key) do
-    with true <- term.assigns.question_prompt != nil,
-         {digit, ""} <- Integer.parse(key),
-         true <- digit > 0 do
-      question_select(term, digit)
-    else
-      _ -> term
+  # Question wizard (ADR 027): same semantics as the ExRatatui TUI —
+  # digits toggle options (0 starts a custom answer), printable text builds
+  # a custom answer, Enter confirms, Esc answers the current and all
+  # remaining questions as unanswered. Single-select starts with the first
+  # option selected; multi-select starts empty.
+  defp question_input(term, event) do
+    key = Map.get(event, "key")
+
+    cond do
+      key == "Enter" ->
+        question_confirm(term)
+
+      key == "Escape" ->
+        question_cancel(term)
+
+      key == "Backspace" ->
+        question_backspace(term)
+
+      key in ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] ->
+        term
+
+      true ->
+        case printable_input(event) do
+          nil -> term
+          text -> question_text_input(term, text)
+        end
     end
   end
 
-  defp question_select(term, digit) do
-    questions = term.assigns.question_prompt
-    qstate = term.assigns.question_state || %{index: 0, answers: [], selected: []}
-    index = qstate.index
-    question = Enum.at(questions, index)
-    options = Map.get(question || %{}, "options", [])
-    option = Enum.at(options, digit - 1)
+  defp initial_question_state(nil), do: nil
 
-    if option do
-      label = Map.get(option, "label")
-      selected = if label, do: Enum.uniq(qstate.selected ++ [label]), else: qstate.selected
-      assign(term, question_state: Map.put(qstate, :selected, selected))
-    else
-      term
-    end
+  defp initial_question_state(questions) when is_list(questions) do
+    %{
+      index: 0,
+      selected: default_question_selection(Enum.at(questions, 0)),
+      answers: [],
+      custom: nil
+    }
   end
 
-  defp question_enter_or_escape(term, decision) do
-    questions = term.assigns.question_prompt || []
-    qstate = term.assigns.question_state || %{index: 0, answers: [], selected: []}
+  defp default_question_selection(%{"multiple" => multiple, "options" => [_ | _]})
+       when multiple in [nil, false],
+       do: [0]
 
-    case decision do
-      :escape ->
-        answer_current(term, questions, qstate, [])
+  defp default_question_selection(_), do: []
+
+  defp question_state(term) do
+    term.assigns.question_state || initial_question_state(term.assigns.question_prompt) ||
+      %{index: 0, selected: [], answers: [], custom: nil}
+  end
+
+  defp question_text_input(term, text) do
+    qstate = question_state(term)
+
+    case {qstate.custom, text} do
+      {nil, digit} when digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] ->
+        question_toggle(term, qstate, digit)
 
       _ ->
-        answer_current(term, questions, qstate, qstate.selected)
+        if qstate.custom != nil do
+          assign(term, question_state: %{qstate | custom: qstate.custom <> text})
+        else
+          assign(term, question_state: %{qstate | custom: text, selected: []})
+        end
     end
   end
 
-  defp answer_current(term, questions, qstate, selected) do
-    answers = qstate.answers ++ [selected]
+  defp question_toggle(term, qstate, digit) do
+    questions = term.assigns.question_prompt || []
+    question = Enum.at(questions, qstate.index) || %{}
+    options = Map.get(question, "options") || []
+    n = length(options)
+    idx = String.to_integer(digit)
+
+    cond do
+      idx == 0 ->
+        assign(term, question_state: %{qstate | custom: "", selected: []})
+
+      idx >= 1 and idx <= n ->
+        multiple? = Map.get(question, "multiple") in [true, "true"]
+        j = idx - 1
+
+        selected =
+          if multiple? do
+            if j in qstate.selected,
+              do: List.delete(qstate.selected, j),
+              else: qstate.selected ++ [j]
+          else
+            [j]
+          end
+
+        assign(term, question_state: %{qstate | selected: selected, custom: nil})
+
+      true ->
+        term
+    end
+  end
+
+  defp question_backspace(term) do
+    qstate = question_state(term)
+
+    cond do
+      qstate.custom == nil and qstate.selected != [] ->
+        assign(term, question_state: %{qstate | custom: "", selected: []})
+
+      qstate.custom == nil ->
+        term
+
+      qstate.custom == "" ->
+        assign(term, question_state: %{qstate | custom: nil})
+
+      true ->
+        assign(term,
+          question_state: %{qstate | custom: String.slice(qstate.custom, 0..-2//1)}
+        )
+    end
+  end
+
+  defp question_confirm(term) do
+    questions = term.assigns.question_prompt || []
+    qstate = question_state(term)
+    question = Enum.at(questions, qstate.index) || %{}
+    options = Map.get(question, "options") || []
+
+    labels =
+      cond do
+        qstate.custom != nil and qstate.custom != "" ->
+          [qstate.custom]
+
+        qstate.selected != [] ->
+          Enum.map(qstate.selected, fn j -> label_of(Enum.at(options, j)) end)
+
+        true ->
+          []
+      end
+
+    answers = qstate.answers ++ [labels]
     next = qstate.index + 1
 
     if next >= length(questions) do
-      session_id = term.assigns.session_id
+      question_send(term, answers)
+    else
+      assign(term,
+        question_state: %{
+          index: next,
+          selected: default_question_selection(Enum.at(questions, next)),
+          answers: answers,
+          custom: nil
+        }
+      )
+    end
+  end
 
-      unless term.assigns.test_mode? do
-        Task.start(fn -> Session.answer_question(session_id, answers) end)
+  defp question_cancel(term) do
+    questions = term.assigns.question_prompt || []
+    qstate = question_state(term)
+    remaining = max(length(questions) - qstate.index, 0)
+    answers = qstate.answers ++ List.duplicate([], remaining)
+    question_send(term, answers)
+  end
+
+  defp question_send(term, answers) do
+    session_id = term.assigns.session_id
+    parent = self()
+
+    unless term.assigns.test_mode? do
+      Task.start(fn ->
+        result =
+          case Session.answer_question(session_id, answers) do
+            {:ok, session_state} -> {:ok, session_state.status}
+            {:error, reason} -> {:error, reason}
+          end
+
+        send(parent, {:__question_answered__, result})
+      end)
+    end
+
+    term
+    |> assign(question_prompt: nil, question_state: nil, status: :running)
+    |> focus_composer()
+  end
+
+  defp label_of(nil), do: ""
+
+  defp label_of(option) when is_map(option),
+    do: Map.get(option, "label") || Map.get(option, :label) || ""
+
+  defp label_of(_option), do: ""
+
+  defp printable_input(%{"key" => key} = event) when is_binary(key) do
+    cond do
+      modified_input?(event) ->
+        nil
+
+      truthy?(Map.get(event, "__batched_printable__")) ->
+        if printable_text?(key), do: key, else: nil
+
+      single_printable_grapheme?(key) ->
+        key
+
+      true ->
+        nil
+    end
+  end
+
+  defp printable_input(_), do: nil
+
+  defp modified_input?(event) do
+    truthy?(Map.get(event, "ctrlKey")) or truthy?(Map.get(event, "altKey")) or
+      truthy?(Map.get(event, "metaKey"))
+  end
+
+  defp single_printable_grapheme?(key) do
+    String.length(key) == 1 and printable_text?(key)
+  end
+
+  defp printable_text?(text) when is_binary(text) do
+    text != "" and String.printable?(text) and
+      Enum.all?(String.graphemes(text), fn grapheme ->
+        grapheme not in ["\n", "\r", "\t", "\v", "\f"] and
+          not Enum.any?(String.to_charlist(grapheme), fn cp -> cp in 0..31 or cp == 127 end)
+      end)
+  end
+
+  defp truthy?(value), do: value in [true, "true"]
+
+  defp fail_async(term, label, reason) do
+    term =
+      term
+      |> touch()
+      |> append_entry(%{role: :info, text: "· #{label}: #{error_text(reason)}"})
+
+    case Session.state(term.assigns.session_id) do
+      {:ok, state} ->
+        term
+        |> sync_from_state(state)
+        |> focus_for_dialogs()
+
+      {:error, _} ->
+        status = if term.assigns.status == :running, do: :error, else: term.assigns.status
+        assign(term, status: status, active_tool: nil)
+    end
+  end
+
+  defp resync_dialogs(term) do
+    case Session.state(term.assigns.session_id) do
+      {:ok, state} ->
+        term
+        |> sync_from_state(state)
+        |> focus_for_dialogs()
+
+      {:error, _} ->
+        assign(term, status: :idle, pending: [])
+    end
+  end
+
+  defp sync_from_state(term, state) do
+    questions = question_prompt(state)
+
+    question_state =
+      if questions != nil and questions == term.assigns.question_prompt do
+        term.assigns.question_state || initial_question_state(questions)
+      else
+        initial_question_state(questions)
       end
 
-      term
-      |> assign(question_prompt: nil, question_state: nil, status: :running)
-      |> focus_composer()
+    status = Map.get(state, :status, term.assigns.status)
+
+    assign(term,
+      status: status,
+      active_tool: if(status == :running, do: term.assigns.active_tool, else: nil),
+      pending: Map.get(state, :pending_tool_calls, []),
+      budget_prompt: budget_prompt(state),
+      doom_prompt: doom_prompt(state),
+      question_prompt: questions,
+      question_state: question_state,
+      todos: Map.get(state, :todos, term.assigns.todos)
+    )
+  end
+
+  defp focus_for_dialogs(term) do
+    if term.assigns.pending != [] or term.assigns.budget_prompt != nil or
+         term.assigns.doom_prompt != nil or term.assigns.question_prompt != nil or
+         term.assigns.palette != nil or term.assigns.file_popup != nil or
+         term.assigns.overlay_lines != nil do
+      focus_overlay(term)
     else
-      assign(term, question_state: %{index: next, answers: answers, selected: []})
+      focus_composer(term)
     end
   end
 
@@ -1532,17 +1834,35 @@ defmodule CodingAgent.UI.BreezeTui do
     do: ["The model repeated #{tool} three rounds in a row."]
 
   defp overlay_lines(%{overlay: :question, question_prompt: questions, question_state: qstate}) do
-    qstate = qstate || %{index: 0, selected: []}
+    qstate = qstate || initial_question_state(questions) || %{index: 0, selected: [], custom: nil}
     question = Enum.at(questions, qstate.index) || %{}
-    options = Map.get(question, "options", [])
+    options = Map.get(question, "options") || []
+    multiple? = Map.get(question, "multiple") in [true, "true"]
 
-    ([to_string(Map.get(question, "question", "")), ""] ++
-       options)
-    |> Enum.with_index(1)
-    |> Enum.map(fn {opt, i} ->
-      mark = if Map.get(opt, "label") in qstate.selected, do: "●", else: "○"
-      "#{i}. #{mark} #{Map.get(opt, "label")} — #{Map.get(opt, "description") || ""}"
-    end)
+    question_text = String.split(to_string(Map.get(question, "question", "")), "\n", trim: true)
+    progress = if length(questions) > 1, do: "Question #{qstate.index + 1}/#{length(questions)}: "
+    mode = if multiple?, do: " (multi-select)", else: ""
+
+    question_lines =
+      case question_text do
+        [first | rest] -> [progress <> first <> mode | rest]
+        [] -> [progress <> mode]
+      end
+
+    option_lines =
+      options
+      |> Enum.with_index(1)
+      |> Enum.map(fn {opt, i} ->
+        mark = if (i - 1) in qstate.selected, do: "●", else: "○"
+        desc = Map.get(opt, "description") || ""
+        suffix = if desc == "", do: "", else: " — #{desc}"
+        "#{i}. #{mark} #{Map.get(opt, "label")}#{suffix}"
+      end)
+
+    custom_mark = if qstate.custom != nil, do: "●", else: "○"
+    custom_suffix = if qstate.custom != nil, do: ": #{qstate.custom}", else: ""
+
+    question_lines ++ option_lines ++ ["0. #{custom_mark} type your own#{custom_suffix}"]
   end
 
   defp overlay_lines(_), do: []
@@ -1555,7 +1875,10 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay_hint(%{overlay: :approval}), do: "y approve · n reject · e edit · Esc reject"
   defp overlay_hint(%{overlay: :budget}), do: "y continue · n stop"
   defp overlay_hint(%{overlay: :doom}), do: "y continue · n reject"
-  defp overlay_hint(%{overlay: :question}), do: "1-9 pick option · Enter confirm · Esc skip"
+
+  defp overlay_hint(%{overlay: :question}),
+    do: "0-9 toggle · type custom · Enter confirm · Esc skip all"
+
   defp overlay_hint(_), do: ""
 
   defp agent_name(%{name: name}) when is_binary(name), do: name

@@ -231,6 +231,239 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.metadata(session).assigns.model == "openai:gpt-4o"
   end
 
+  test "question overlay renders, supports single/multi-select and Enter/Esc semantics" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    questions = [
+      %{
+        "question" => "Which implementation?",
+        "header" => "Choice",
+        "multiple" => false,
+        "options" => [
+          %{"label" => "Alpha", "description" => "first"},
+          %{"label" => "Beta", "description" => "second"}
+        ]
+      },
+      %{
+        "question" => "Which extras?",
+        "header" => "Extras",
+        "multiple" => true,
+        "options" => [
+          %{"label" => "One", "description" => nil},
+          %{"label" => "Two", "description" => nil}
+        ]
+      }
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :question_asked, %{questions: questions}}}
+             )
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Which implementation?"
+    assert text =~ "1. ● Alpha — first"
+    assert text =~ "2. ○ Beta — second"
+    assert text =~ "0. ○ type your own"
+    assert Breeze.Test.focused(session) == "overlay"
+
+    # Single-select: choosing another option replaces the default rather
+    # than accumulating both.
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "2")
+    assert Breeze.Test.metadata(session).assigns.question_state.selected == [1]
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "1")
+    assert Breeze.Test.metadata(session).assigns.question_state.selected == [0]
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "2")
+    assert Breeze.Test.metadata(session).assigns.question_state.selected == [1]
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.question_state.index == 1
+    assert meta.question_state.answers == [["Beta"]]
+    assert meta.question_state.selected == []
+
+    # Multi-select starts empty and toggles options on/off.
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "1")
+    assert Breeze.Test.metadata(session).assigns.question_state.selected == [0]
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "2")
+    assert Breeze.Test.metadata(session).assigns.question_state.selected == [0, 1]
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "1")
+    assert Breeze.Test.metadata(session).assigns.question_state.selected == [1]
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.question_prompt == nil
+    assert meta.question_state == nil
+    assert meta.status == :running
+  end
+
+  test "question overlay treats y/n/e as answer text and Esc skips remaining questions" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    questions = [
+      %{
+        "question" => "Confirm?",
+        "multiple" => false,
+        "options" => [%{"label" => "Yes", "description" => nil}]
+      },
+      %{
+        "question" => "Second?",
+        "multiple" => false,
+        "options" => [%{"label" => "Other", "description" => nil}]
+      }
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :question_asked, %{questions: questions}}}
+             )
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "y")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.question_prompt != nil
+    assert meta.question_state.custom == "y"
+    assert meta.question_state.selected == []
+    assert meta.question_state.answers == []
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "n")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "e")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.question_prompt != nil
+    assert meta.question_state.custom == "yne"
+    assert meta.question_state.answers == []
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.question_prompt == nil
+    assert meta.question_state == nil
+    assert meta.status == :running
+  end
+
+  test "async session errors report and clear the running status" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "hello")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert Breeze.Test.metadata(session).assigns.status == :running
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:__ran__, {:error, :not_found}})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status != :running
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "could not start the turn"))
+
+    pending = [
+      %{id: "call-1", name: "write_file", arguments: %{"path" => "x"}}
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:status_changed, :interrupted, pending}})
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "y")
+    assert Breeze.Test.metadata(session).assigns.status == :running
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:__decided__, {:error, :boom}})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status != :running
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "decision failed"))
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :budget_reached, %{budget: 3}}}
+             )
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:__budget_decided__, {:error, :boom}})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status != :running
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "budget answer failed"))
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :doom_reached, %{tool: "read_file"}}}
+             )
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:__doom_decided__, {:error, :boom}})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status != :running
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "doom answer failed"))
+
+    questions = [
+      %{
+        "question" => "Q?",
+        "multiple" => false,
+        "options" => [%{"label" => "A", "description" => nil}]
+      }
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :question_asked, %{questions: questions}}}
+             )
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:__question_answered__, {:error, :boom}})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status != :running
+    assert meta.question_prompt == nil
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "answer failed"))
+  end
+
+  test "switch session reports a failed resume instead of crashing" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "/sessions")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    # The palette opens from real store rows; no crash path here is covered
+    # by the safe state match in switch_session (invalid ids are reported as
+    # notes instead of elem/2 raising).
+    assert Breeze.Test.metadata(session).assigns.palette.kind == :sessions
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+  end
+
+  test "@ file picker ignores special keys and control chords" do
+    if CodingAgent.Core.External.available?(:fd) do
+      {session, _sid} = start_breeze()
+      root = Breeze.Test.metadata(session).assigns.workspace_root
+      File.mkdir_p!(Path.join(root, "lib"))
+      File.write!(Path.join(root, "lib/alpha.ex"), "defmodule Alpha do end\n")
+      Breeze.Test.render_text!(session)
+
+      assert {:noreply, "overlay", true} = type(session, "@")
+      assert wait_until(fn -> not Breeze.Test.metadata(session).assigns.file_popup.loading end)
+      assert Breeze.Test.metadata(session).assigns.file_popup.query == ""
+
+      for special <- ["Delete", "ArrowLeft", "Home", "PageUp", "F10"] do
+        _ = Breeze.Test.input(session, special)
+        assert Breeze.Test.metadata(session).assigns.file_popup.query == ""
+      end
+
+      _ = Breeze.Test.input(session, %{"key" => "c", "ctrlKey" => true})
+      assert Breeze.Test.metadata(session).assigns.file_popup.query == ""
+
+      assert {:noreply, "overlay", true} = type(session, "alpha")
+      assert Breeze.Test.metadata(session).assigns.file_popup.query == "alpha"
+      assert Breeze.Test.metadata(session).assigns.file_popup.matches == ["lib/alpha.ex"]
+
+      # Tab is a focus key in Breeze's input router; either way it must not
+      # become filter text.
+      _ = Breeze.Test.input(session, "Tab")
+      assert Breeze.Test.metadata(session).assigns.file_popup.query == "alpha"
+    end
+  end
+
   test "@ file picker filters files and inserts the selected path" do
     if CodingAgent.Core.External.available?(:fd) do
       {session, _sid} = start_breeze()

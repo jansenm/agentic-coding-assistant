@@ -23,9 +23,31 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
   @behaviour Breeze.Implicit
 
   alias Breeze.Implicit.{Textarea, TextEditor}
-  alias CodingAgent.UI.Keymap
+  alias CodingAgent.UI.{Bridge, Keymap}
 
   @default_send_spec "ctrl-enter,shift-enter,alt-enter"
+
+  @bridge_key_names %{
+    "Enter" => "enter",
+    "\r" => "enter",
+    "\n" => "enter",
+    "Escape" => "esc",
+    "Tab" => "tab",
+    "\t" => "tab",
+    "ShiftTab" => "back_tab",
+    "BackTab" => "back_tab",
+    "Backspace" => "backspace",
+    "Delete" => "delete",
+    "Insert" => "insert",
+    "ArrowUp" => "up",
+    "ArrowDown" => "down",
+    "ArrowLeft" => "left",
+    "ArrowRight" => "right",
+    "Home" => "home",
+    "End" => "end",
+    "PageUp" => "page_up",
+    "PageDown" => "page_down"
+  }
 
   @impl true
   def init(items, root_attrs, last_state) do
@@ -88,25 +110,63 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
   defp normalized_mod(%{mod: nil}), do: :none
   defp normalized_mod(%{mod: mod}), do: mod
 
-  defp keymap_event(%{"key" => key} = event) when key in ["Enter", "\n", "\r"] do
-    mod =
-      cond do
-        truthy?(Map.get(event, "ctrlKey")) -> :ctrl
-        truthy?(Map.get(event, "shiftKey")) -> :shift
-        truthy?(Map.get(event, "altKey")) -> :alt
-        true -> :none
-      end
-
-    %{key: :enter, mod: mod}
-  end
-
-  # Legacy terminals encode Shift+Enter/Alt+Enter as ESC CR (or ESC LF);
-  # Breeze's key decoder keeps that as one raw key string rather than
-  # reporting altKey/shiftKey. Map it onto the alt-enter pattern.
+  # Translate a Breeze key event into the same keymap event grammar the
+  # ExRatatui bridge/keymap use, so ANY configured `send_input` binding
+  # (not just Enter variants) can match — e.g. `ctrl-j`, `ctrl-m`, a letter
+  # chord, or a special key.
   defp keymap_event(%{"key" => key}) when key in ["\e\r", "\e\n"],
     do: %{key: :enter, mod: :alt}
 
+  defp keymap_event(%{"key" => key} = event) when is_binary(key) do
+    case bridge_key_name(key) do
+      nil -> nil
+      name -> build_keymap_event(name, event)
+    end
+  end
+
   defp keymap_event(_event), do: nil
+
+  defp bridge_key_name(key) do
+    case Map.get(@bridge_key_names, key) do
+      nil ->
+        if String.length(key) == 1 and Regex.match?(~r/^[A-Za-z]$/, key),
+          do: String.downcase(key),
+          else: nil
+
+      name ->
+        name
+    end
+  end
+
+  defp build_keymap_event(name, event) do
+    ctrl? = truthy?(Map.get(event, "ctrlKey"))
+    alt? = truthy?(Map.get(event, "altKey"))
+    shift? = truthy?(Map.get(event, "shiftKey"))
+
+    cond do
+      ctrl? and name == "enter" ->
+        %{key: :enter, mod: :ctrl}
+
+      ctrl? ->
+        bridge_pattern("ctrl_" <> name, :none)
+
+      alt? ->
+        bridge_pattern(name, :alt)
+
+      shift? ->
+        bridge_pattern(name, :shift)
+
+      true ->
+        bridge_pattern(name, :none)
+    end
+  end
+
+  defp bridge_pattern(name, mod) do
+    case Bridge.key_atom(name) do
+      :unknown_key -> nil
+      key -> %{key: key, mod: mod}
+    end
+  end
 
   defp truthy?(value), do: value in [true, "true"]
 end

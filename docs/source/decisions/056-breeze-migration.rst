@@ -69,6 +69,9 @@ Consequences
   Breeze view, and the `@` file picker uses the confined `ListFiles` fetch
   with async loading/filtering. Subagent tabs reuse `UI.Tabs` for child
   subscriptions/transcript folding and `/subagents` switches the active view
-  (panel transcript or inline scrollback). The default `mix tui` remains
-  ExRatatui until full parity (remaining command actions like /tools and
-  /sidebar) and real-terminal cutover gates are complete.
+  (panel transcript or inline scrollback). The question wizard supports
+  single/multi-select, default selection, custom answers and Esc-skip-all,
+  and async session/decision failures resync status instead of leaving the
+  view stuck on `running`. The default `mix tui` remains ExRatatui until
+  full parity (remaining command actions like /tools and /sidebar) and
+  real-terminal cutover gates are complete.
