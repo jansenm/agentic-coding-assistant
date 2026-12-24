@@ -15,6 +15,7 @@ defmodule CodingAgent.Core.Control do
   """
 
   alias CodingAgent.Core.{Config, Handoff, Session, Workspace}
+  alias CodingAgent.Core.Workspace.Lifecycle
   alias CodingAgent.Core.Session.{Index, Store}
   alias CodingAgent.Core.Workspace.Sandbox
 
@@ -141,6 +142,19 @@ defmodule CodingAgent.Core.Control do
       other -> {:error, other}
     end
   end
+
+  @doc """
+  Host lifecycle hook: purges all Coding Agent state for a deleted Gitspace
+  workspace root (or `%Workspace{}` / context): stops live sessions and removes
+  sessions, display/message rows, scratch, checkpoints and handoff artifacts.
+  Exposed through the Control API so a separate service/orchestrator host can
+  call it after `gitspace workspace rm`; the periodic workspace reaper remains
+  the fallback for out-of-band deletions.
+  """
+  @spec purge_workspace(Workspace.context()) ::
+          {:ok, %{sessions: non_neg_integer(), handoffs: non_neg_integer()}}
+          | {:error, term()}
+  def purge_workspace(workspace), do: Lifecycle.purge_deleted(workspace)
 
   @doc """
   Rehydrates persisted sessions into live processes (service startup / explicit

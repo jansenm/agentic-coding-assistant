@@ -31,6 +31,9 @@ defmodule CodingAgent.Control.Remote do
   def create_session(node, workspace, opts \\ []),
     do: call(node, :create_session, [workspace, opts])
 
+  def purge_workspace(node, workspace),
+    do: call(node, :purge_workspace, [workspace])
+
   def rehydrate_sessions(node, opts \\ []),
     do: call(node, :rehydrate_sessions, [opts])
 

@@ -84,6 +84,13 @@ defmodule CodingAgent.ControlTest do
     assert {:ok, _} = Session.state(id)
   end
 
+  test "control exposes the host workspace purge lifecycle hook" do
+    root = CodingAgent.TestScope.root!("control-purge")
+
+    assert {:ok, %{sessions: 0, handoffs: 0}} = Control.purge_workspace(root)
+    assert {:error, :invalid_workspace} = Control.purge_workspace(nil)
+  end
+
   test "create_session refuses a manifest-shaped workspace without explicit sandboxes" do
     root = CodingAgent.TestScope.root!("control-missing-sandboxes")
 
