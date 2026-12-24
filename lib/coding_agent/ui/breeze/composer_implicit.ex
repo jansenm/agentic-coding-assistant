@@ -12,7 +12,7 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
     * Ctrl+Enter and Shift+Enter submit (plus Alt+Enter as legacy ESC-CR
       alias for Shift+Enter on terminals without modifier reporting);
     * send bindings are configurable via the same `ui.toml` `[keys]`
-      `send_input` action used by the ExRatatui keymap.
+      `send_input` action used by the UI keymap.
 
   The view passes the effective keymap in the `composer-keymap` attribute
   (and the `send_input` spec in `composer-send` as a fallback); `init/3`
@@ -26,7 +26,7 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
   @behaviour Breeze.Implicit
 
   alias Breeze.Implicit.{Textarea, TextEditor}
-  alias CodingAgent.UI.{Bridge, Keymap}
+  alias CodingAgent.UI.Keymap
 
   @default_send_spec "ctrl-enter,shift-enter,alt-enter"
 
@@ -139,10 +139,9 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
   defp parse_send_patterns(spec) when is_binary(spec), do: Keymap.parse_patterns(spec)
   defp parse_send_patterns(_), do: Keymap.parse_patterns(@default_send_spec)
 
-  # Translate a Breeze key event into the same keymap event grammar the
-  # ExRatatui bridge/keymap use, so ANY configured binding (not just Enter
-  # variants) can match — e.g. `ctrl-j`, `ctrl-m`, a letter chord, or a
-  # special key.
+  # Translate a Breeze key event into the UI keymap event grammar, so ANY
+  # configured binding (not just Enter variants) can match — e.g. `ctrl-j`,
+  # `ctrl-m`, a letter chord, or a special key.
   defp keymap_event(%{"key" => key}) when key in ["\e\r", "\e\n"],
     do: %{key: :enter, mod: :alt}
 
@@ -199,7 +198,7 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
   end
 
   defp bridge_pattern(name, mod) do
-    case Bridge.key_atom(name) do
+    case Keymap.key_atom(name) do
       :unknown_key -> nil
       key -> %{key: key, mod: mod}
     end

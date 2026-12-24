@@ -5,8 +5,8 @@
 CLI reference
 =============
 
-The entry point is the ``mix tui`` task. Flags are parsed with
-``OptionParser`` in ``CodingAgent.Mix.Tasks.Tui``; this page is the human
+The entry point is the ``mix tui`` task (and the OTP release). Flags are
+parsed with ``OptionParser`` in ``CodingAgent.CLI``; this page is the human
 view of the same options.
 
 Usage
@@ -42,6 +42,9 @@ Options
    * - ``--workspace-manifest <path>``
      - Use this ``gitspace workspace manifest --json`` file as the session's
        workspace and sandbox list instead of resolving one automatically.
+   * - ``--breeze``
+     - Accepted as a no-op for compatibility; the Breeze-native TUI is the
+       only UI.
 
 The workspace context is resolved before the TUI mounts (ADR 052): an
 explicit ``--workspace-manifest`` or ``CODING_AGENT_WORKSPACE_MANIFEST`` /

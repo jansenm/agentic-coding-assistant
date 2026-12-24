@@ -9,7 +9,7 @@ TUI backend: ex_ratatui
 
 .. adr::
    :id: 012
-   :status: Accepted
+   :status: Superseded by ADR 056
    :date: 2026-09-05
    :tags: stack, ui, tui
 

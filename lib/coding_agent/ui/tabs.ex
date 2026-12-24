@@ -40,13 +40,12 @@ defmodule CodingAgent.UI.Tabs do
   until the view is discarded — the owner keeps every subagent of a session —
   so `finish/3` only closes the stream out and flips `finished?`.
 
-  Nothing here reads a clock or a terminal: `UI.Tui` resolves the event, the
-  geometry and the session calls it must make and hands the tab slice over,
-  the same division the other painters follow.
+  Nothing here reads a clock or a terminal: the Breeze view resolves the
+  event and the session calls it must make and hands the tab slice over.
   """
 
   alias CodingAgent.Core.Session
-  alias CodingAgent.UI.{Display, Styles}
+  alias CodingAgent.UI.Display
 
   defmodule Child do
     @moduledoc """
@@ -92,11 +91,6 @@ defmodule CodingAgent.UI.Tabs do
             active: nil,
             primary_scroll_offset: 0,
             primary_open_tool_id: nil
-
-  # The tab bar names the active children (up to this many) plus a "+N"
-  # count, and marks which tab the pane is showing. Bounded however many
-  # ran; "all" is reachable through the ctrl-x "subagents" popup.
-  @tab_bar_cap 5
 
   @spec new() :: t()
   def new, do: %__MODULE__{}
@@ -304,48 +298,7 @@ defmodule CodingAgent.UI.Tabs do
   # -- what the surfaces show ------------------------------------------------
 
   @doc """
-  The subagent tab bar (ADR 018): a one-row strip naming the active children
-  (up to `@tab_bar_cap`) plus a "+N finished" count, and marking which tab the
-  transcript pane is showing. `nil` when no child tab exists, so a parent-only
-  session has no strip at all.
-
-  The strip is part of the bottom box: `UI.Composer.placements/2` renders it
-  inside the composer's rect and `UI.Composer.height/1` counts it.
-  """
-  @spec tab_line(t()) :: ExRatatui.Text.Line.t() | nil
-  def tab_line(%__MODULE__{subagents: subs}) when map_size(subs) == 0, do: nil
-
-  def tab_line(%__MODULE__{subagents: subs} = tabs) do
-    {running, finished} =
-      subs
-      |> Enum.sort_by(fn {_id, c} -> c.agent end)
-      |> Enum.split_with(fn {_id, c} -> not c.finished? end)
-
-    shown = Enum.take(running, @tab_bar_cap)
-    hidden_running = length(running) - length(shown)
-
-    labels = ["primary" | Enum.map(shown, fn {_id, c} -> c.agent end)]
-
-    counts =
-      [{hidden_running, "running"}, {length(finished), "finished"}]
-      |> Enum.reject(fn {n, _} -> n == 0 end)
-
-    # the row is on the chrome surface (inside the composer panel);
-    # Styles owns the roles and the accent-vs-muted split
-    Styles.tab_line(labels, active_name(tabs), counts)
-  end
-
-  # the agent name of the active tab (nil = the primary tab), so the label
-  # can be accented
-  defp active_name(%__MODULE__{} = tabs) do
-    case active_child(tabs) do
-      {_id, %Child{agent: name}} -> name
-      nil -> nil
-    end
-  end
-
-  @doc """
-  The rows of the ctrl-x "subagents" popup: one per child of THIS view plus a
+  The rows of the subagents popup: one per child of THIS view plus a
   "primary" row back to the parent transcript. Finished children are listed
   after the active ones. Items carry `{:tab, child_id | nil}` as `id`.
   """

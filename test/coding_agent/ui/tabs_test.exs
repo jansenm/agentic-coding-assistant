@@ -8,22 +8,10 @@ defmodule CodingAgent.UI.TabsTest do
   alias CodingAgent.UI.{Tabs, Tabs.Child}
 
   # The tab slice, asserted without a terminal: `UI.Tabs` reads no clock and
-  # no session state, so what a tab SHOWS and which view is active are plain
-  # functions of the values handed in. The TUI's own integration tests
-  # (`tui_subagent_test.exs`) pin the routing through the real key path; this
-  # file pins the contract those routes rely on.
-
-  defp line_text(%ExRatatui.Text.Line{spans: spans}) do
-    Enum.map_join(spans, "", & &1.content)
-  end
-
-  defp labels(%Tabs{} = tabs) do
-    tabs
-    |> Tabs.tab_line()
-    |> line_text()
-    |> String.split("  ", trim: true)
-    |> Enum.map(&String.trim/1)
-  end
+  # no session state, so what a tab keeps and which view is active are plain
+  # functions of the values handed in. The Breeze TUI tests pin the routing
+  # through the real view events; this file pins the contract those routes
+  # rely on.
 
   # -- the pointer (F4) ------------------------------------------------------
 
@@ -33,7 +21,10 @@ defmodule CodingAgent.UI.TabsTest do
     assert Tabs.empty?(tabs)
     assert Tabs.active_child(tabs) == nil
     assert Tabs.active_id(tabs) == nil
-    assert Tabs.tab_line(tabs) == nil
+
+    assert Tabs.popup_items(tabs) == [
+             %{id: {:tab, nil}, label: "primary transcript", status: nil, action: :open_tab}
+           ]
   end
 
   test "the pointer names a tab, and a tab that no longer exists reads as the primary" do
@@ -53,8 +44,6 @@ defmodule CodingAgent.UI.TabsTest do
     assert Tabs.active_id(stale) == nil
     assert Tabs.scroll_offset(stale) == 0
     assert Tabs.open_tool_id(stale) == nil
-    # ...and the tab bar marks the PARENT as viewing (the effective pointer)
-    assert "[primary]" in labels(stale)
   end
 
   # -- every view keeps its own position -------------------------------------
@@ -172,33 +161,6 @@ defmodule CodingAgent.UI.TabsTest do
   end
 
   # -- what the surfaces show ------------------------------------------------
-
-  test "the tab bar names the primary, the running children and the counts" do
-    tabs =
-      Tabs.new()
-      |> Tabs.start("c1", "explore", "m")
-      |> Tabs.start("c2", "reviewer", "m")
-      |> Tabs.start("c3", "archivist", "m")
-      |> Tabs.finish("c3", :ok)
-
-    assert labels(tabs) == ["[primary]", "explore", "reviewer", "+1 finished"]
-
-    # the viewed tab is the bracketed one
-    assert ["primary", "[explore]", "reviewer", "+1 finished"] ==
-             labels(Tabs.open(tabs, "c1"))
-  end
-
-  test "the tab bar is bounded: the running count is named, never dropped" do
-    tabs =
-      Enum.reduce(1..8, Tabs.new(), fn i, tabs ->
-        Tabs.start(tabs, "c#{i}", "agent#{i}", "m")
-      end)
-
-    labels = labels(tabs)
-    # primary + the cap of five, and the three that did not fit are counted
-    assert length(labels) == 1 + 5 + 1
-    assert List.last(labels) == "+3 running"
-  end
 
   test "the popup lists the primary first, running children before finished ones" do
     tabs =

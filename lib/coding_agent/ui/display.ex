@@ -8,21 +8,18 @@ defmodule CodingAgent.UI.Display do
   the painter draws, the two text shapes (a reasoning trace, a markdown
   answer), and the caps that keep a block from eating the screen.
 
-  Three consumers read the same string, and they must not disagree: the
-  **measure** (`UI.TranscriptView.height/3` renders the widget to count
-  rows), the **paint** (the widget `UI.Tui` builds), and the
-  **persistence** (what a finished block becomes in the transcript). Every
-  disagreement has landed the same way — the entry reserves rows the widget
-  never paints, or paints rows the entry clipped, and the error compounds
-  while a block streams. The "scroll up three screens of blanks" bug is the
-  canonical one: a trailing `"\\n"` counted as a row here and painted no row
-  there.
+  The **paint** (the Breeze transcript) and the **persistence** (what a
+  finished block becomes in the transcript) read the same string and must
+  not disagree. Every disagreement has landed the same way — the entry
+  reserves rows the view never paints, or paints rows the entry clipped,
+  and the error compounds while a block streams. The "scroll up three
+  screens of blanks" bug is the canonical one: a trailing `"\\n"` counted
+  as a row here and painted no row there.
 
   So a shape is applied ONCE, here, at entry-normalization, and the render
   path trusts it. Nothing in this module reads a TUI state struct or a
-  clock: `UI.Tui` resolves the values (`transcript`, `stream`,
-  `turn_agents`, `active_agent`) and hands them over, exactly as it does for
-  the sidebar and the stats popup.
+  clock: the Breeze view resolves the values (`transcript`, `stream`,
+  `turn_agents`, `active_agent`) and hands them over.
 
   ## The caps are display policy, not session truth
 

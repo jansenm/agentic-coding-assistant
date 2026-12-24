@@ -21,7 +21,7 @@ decision. That is the main thing to know before you write code.
   under (design principles first, no duplication, separation of concerns,
   no backwards compatibility while unreleased). It applies to humans too.
 - **Build it locally** using the requirements in the [README](README.md).
-  You need bwrap, `rg`, `fd`, a Rust toolchain and OTP 28.
+  You need bwrap, `rg`, `fd` and OTP 28 (the TUI is pure BEAM).
 
 ## The loop
 

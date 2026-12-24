@@ -9,7 +9,7 @@ ex_ratatui's NIF is built from source (native render crash workaround)
 
 .. adr::
    :id: 035
-   :status: Accepted
+   :status: Superseded by ADR 056
    :date: 2026-09-29
    :tags: ui, dependencies, native, crash
 

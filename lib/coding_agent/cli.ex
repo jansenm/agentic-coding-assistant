@@ -4,24 +4,21 @@
 
 defmodule CodingAgent.CLI do
   @moduledoc """
-  The one entry point behind both surfaces: `mix tui` in a checkout and the
-  Burrito binary.
+  The one entry point behind `mix tui` in a checkout and the OTP release.
 
   `mix tui` starts the application with `Mix.Task.run("app.start", [])` and
   calls `run/2` with its arguments. A release starts the application through
   `CodingAgent.Application.start/2`, which calls `run/2` with the plain
-  arguments the wrapper passed (`config/runtime.exs` sets `:run_cli` for
-  `:prod` only). Both then do the same work:
+  arguments (`config/runtime.exs` sets `:run_cli` for `:prod` only). Both
+  then do the same work:
 
     * reset a terminal a predecessor may have left dirty;
-    * move the logger off stdout — it paints over the alternate screen;
+    * move the logger off stdout — it paints over the terminal UI;
     * select the store, check that a model is configured;
-    * start the TUI and wait for it.
+    * start the Breeze-native TUI and wait for it.
 
-  `await_tui/3` and `reset_terminal/0` are public because their failure
-  paths are testable with an injected halt, and because a hard halt is the
-  one thing this module must not do while the terminal is still owned by
-  the TUI.
+  `reset_terminal/0` is public because a hard halt must not happen while
+  the terminal is still owned by the TUI.
   """
 
   @doc """
@@ -32,9 +29,8 @@ defmodule CodingAgent.CLI do
   """
   @spec run([String.t()], keyword()) :: any()
   def run(argv, opts \\ []) do
-    # `bin/<app> start` hands the release its own `--no-halt` as a plain
-    # argument; Burrito's wrapper passes only the user's words. A release
-    # started without the wrapper must not read the former as a prompt.
+    # `bin/<app> start` may hand the release its own `--no-halt` as a
+    # plain argument; it must not be read as a prompt.
     argv = Enum.reject(argv, &(&1 == "--no-halt"))
     halt = Keyword.get(opts, :halt, &System.halt/1)
 
@@ -48,6 +44,7 @@ defmodule CodingAgent.CLI do
           agent: :string,
           store: :string,
           workspace_manifest: :string,
+          # accepted no-op from the opt-in migration period
           breeze: :boolean
         ],
         aliases: [r: :resume]
@@ -79,34 +76,19 @@ defmodule CodingAgent.CLI do
           IO.puts(:stderr, CodingAgent.Core.Config.no_model_message())
           halt.(1)
         else
-          breeze? = parsed[:breeze] || System.get_env("CODING_AGENT_UI") == "breeze"
-
-          if breeze? do
-            run_breeze(
-              [
-                initial_prompt: prompt,
-                workspace: context.workspace,
-                sandboxes: context.sandboxes,
-                model: CodingAgent.Core.Config.model(snapshot),
-                agent: parsed[:agent] || "build"
-              ]
-              |> maybe_breeze_resume(parsed[:resume]),
-              halt
-            )
-          else
-            tui_opts =
-              [
-                initial_prompt: prompt,
-                workspace: context.workspace,
-                sandboxes: context.sandboxes,
-                mouse_capture: true
-              ]
-              |> maybe_resume(parsed[:resume])
-              |> maybe_agent(parsed[:agent])
-
-            {:ok, tui} = CodingAgent.UI.Tui.start_link(tui_opts)
-            await_tui(tui, halt)
-          end
+          # `--breeze` / CODING_AGENT_UI=breeze are accepted as no-ops from
+          # the opt-in migration period: Breeze is the only UI now.
+          run_breeze(
+            [
+              initial_prompt: prompt,
+              workspace: context.workspace,
+              sandboxes: context.sandboxes,
+              model: CodingAgent.Core.Config.model(snapshot),
+              agent: parsed[:agent] || "build"
+            ]
+            |> maybe_resume(parsed[:resume]),
+            halt
+          )
         end
     end
   end
@@ -136,46 +118,6 @@ defmodule CodingAgent.CLI do
 
   defp format_workspace_error(reason), do: "workspace context error: #{inspect(reason)}"
 
-  @doc """
-  Wait for the TUI to stop, then take the VM down with it.
-
-  Public (with the one-line halt injected) so the line that matters is
-  testable: the pid to monitor is the one `start_link/1` RETURNED, never a
-  name. `use ExRatatui.App` generates `start_link/1` as `dispatch_start/1`
-  into `ExRatatui.Server`, whose default registered name is
-  `ExRatatui.Server` — `CodingAgent.UI.Tui` is a callback module, never a
-  process. The old `Process.whereis(CodingAgent.UI.Tui)` was therefore
-  always nil, so it fell back to `self()` and no `:DOWN` ever arrived:
-  `q` stopped the TUI and the VM lingered at an iex-like prompt — the exact
-  symptom this wait exists to prevent (review N88).
-
-  The application tree is monitored too: it can die while the TUI keeps
-  painting (the TUI is started by this process, not by the supervisor), and
-  a UI whose store, sessions and catalog are gone only lies (review N124).
-  On the tree's `:DOWN` the TUI is stopped FIRST — its `terminate/2` is what
-  restores the terminal, and `System.halt/1` runs no `at_exit` — then the
-  reason is printed and the VM exits non-zero.
-  """
-  @spec await_tui(pid(), (non_neg_integer() -> any()), pid() | nil) :: :ok
-  def await_tui(tui, halt \\ &System.halt/1, tree \\ nil) do
-    tree = tree || Process.whereis(CodingAgent.Supervisor)
-    tui_ref = Process.monitor(tui)
-    tree_ref = tree && Process.monitor(tree)
-
-    receive do
-      {:DOWN, ^tui_ref, _, _, _} ->
-        # the TUI stopped (q / ctrl-c): shut the BEAM down. Without this
-        # the VM lingers at an iex-like prompt — supervised trees and the
-        # logger keep the scheduler alive after the task returns.
-        halt.(0)
-
-      {:DOWN, ^tree_ref, _, _, reason} ->
-        stop_tui(tui)
-        IO.puts(:stderr, "the application tree stopped (#{inspect(reason)}) — restart the TUI")
-        halt.(1)
-    end
-  end
-
   # Console logging paints OVER the alternate screen: every warning
   # corrupts the diff-rendered frame (found live: req_llm transport retries
   # dumped raw logs over the transcript, status line and input box). The TUI
@@ -189,12 +131,6 @@ defmodule CodingAgent.CLI do
     })
 
     IO.puts("logs: #{log_path}")
-  end
-
-  defp stop_tui(tui) do
-    GenServer.stop(tui, :normal, 5_000)
-  catch
-    _, _ -> :ok
   end
 
   # Leave whatever state a crashed predecessor left behind, then clear.
@@ -233,11 +169,8 @@ defmodule CodingAgent.CLI do
     _ -> :ok
   end
 
-  defp maybe_resume(tui_opts, nil), do: tui_opts
-  defp maybe_resume(tui_opts, id), do: Keyword.put(tui_opts, :resume_id, id)
-
-  defp maybe_breeze_resume(opts, nil), do: opts
-  defp maybe_breeze_resume(opts, id), do: Keyword.put(opts, :resume_id, id)
+  defp maybe_resume(opts, nil), do: opts
+  defp maybe_resume(opts, id), do: Keyword.put(opts, :resume_id, id)
 
   defp run_breeze(opts, halt) do
     quit = fn _event, term -> {:stop, term} end
@@ -258,13 +191,10 @@ defmodule CodingAgent.CLI do
         halt.(0)
 
       {:error, reason} ->
-        IO.puts(:stderr, "breeze TUI failed: #{inspect(reason)}")
+        IO.puts(:stderr, "TUI failed: #{inspect(reason)}")
         halt.(1)
     end
   end
-
-  defp maybe_agent(tui_opts, nil), do: Keyword.put(tui_opts, :agent, "build")
-  defp maybe_agent(tui_opts, name), do: Keyword.put(tui_opts, :agent, name)
 
   defp log_path do
     dir = CodingAgent.Core.Config.state_dir()

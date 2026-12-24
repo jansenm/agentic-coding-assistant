@@ -6,12 +6,11 @@ defmodule CodingAgent.UI.Format do
   @moduledoc """
   How a NUMBER is spelled, for every surface that shows one.
 
-  Two panels describe the same session — the sidebar (glance) and the
-  `/stats` popup (detail) — and before this module each had its own copy
-  of the token abbreviation and the money rule: the same cost printed
-  `$0.0040` in one and `$0.004` in the other as soon as one was edited.
-  Formatting is not painting, so it does not live in a region module:
-  `UI.Sidebar` and `UI.Tui`'s stats popup both read from here, and a
+  The session card and the `/stats` popup describe the same session — and
+  before this module each had its own copy of the token abbreviation and
+  the money rule: the same cost printed `$0.0040` in one and `$0.004` in
+  the other as soon as one was edited. Formatting is not painting, so it
+  does not live in a region module: the Breeze view reads from here, and a
   third reader (an export, a future panel) gets the same spelling.
   """
 

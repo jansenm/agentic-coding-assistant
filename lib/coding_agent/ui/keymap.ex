@@ -4,7 +4,6 @@
 
 defmodule CodingAgent.UI.Keymap do
   alias CodingAgent.Core.UserConfig
-  alias CodingAgent.UI.Bridge
 
   @moduledoc """
   Input keymap as DATA (ADR 011): action => [event patterns], defaults
@@ -13,10 +12,43 @@ defmodule CodingAgent.UI.Keymap do
   A binding pattern matches a key event with the given key atom and
   modifier state. Patterns are maps with :key plus optional :mod — the
   event's key atom (e.g. :enter, :ctrl_a) and the modifier marker
-  (`:none | :alt | :ctrl | :shift`) produced by
-  `CodingAgent.UI.Bridge` from the terminal's own modifier list
-  (crossterm reports modifiers; no ESC-prefix decoding is needed).
+  (`:none | :alt | :ctrl | :shift`). The Breeze composer translates
+  terminal key events into this grammar.
+
+  Keys come from a closed, bounded vocabulary (@modmap specials, lowercase
+  letters, and ctrl_<letter> chords); `key_atom/1` never mints an atom from
+  user-authored text.
   """
+
+  @modmap %{
+    "enter" => :enter,
+    "esc" => :esc,
+    "escape" => :esc,
+    "tab" => :tab,
+    "back_tab" => :back_tab,
+    "backspace" => :backspace,
+    "delete" => :delete,
+    "insert" => :insert,
+    "up" => :arrow_up,
+    "down" => :arrow_down,
+    "left" => :arrow_left,
+    "right" => :arrow_right,
+    "home" => :home,
+    "end" => :end_key,
+    "page_up" => :page_up,
+    "page_down" => :page_down
+  }
+
+  @known_key_map Map.new(
+                   Map.keys(@modmap) ++
+                     Enum.map(?a..?z, &<<&1>>) ++
+                     Enum.map(?a..?z, &("ctrl_" <> <<&1>>)),
+                   &{&1, Map.get(@modmap, &1) || String.to_atom(&1)}
+                 )
+
+  @doc "The atom for a key name in the bounded vocabulary, or `:unknown_key`."
+  @spec key_atom(String.t()) :: atom()
+  def key_atom(name), do: Map.get(@known_key_map, name, :unknown_key)
 
   @typedoc "One concrete key event as produced by the bridge layer."
   @type event :: %{key: atom(), mod: :none | :alt | :ctrl | :shift}
@@ -28,9 +60,8 @@ defmodule CodingAgent.UI.Keymap do
   The actions the UI recognizes.
 
   The editing actions (`:insert_newline`, `:backspace`, `:delete`,
-  `:cursor_*`, `:kill_*`) are performed by `CodingAgent.UI.Editor` — the
-  one executor (ADR 021). They are keymap actions so a user can rebind
-  them and so the action-coverage tripwire forces each to an owner.
+  `:cursor_*`, `:kill_*`) are delegated to Breeze's textarea implicit; the
+  remaining actions are handled by the composer implicit / Breeze view.
   """
   @type action ::
           :send_input
@@ -239,12 +270,12 @@ defmodule CodingAgent.UI.Keymap do
     |> Enum.reject(&is_nil/1)
   end
 
-  # Every key name in a spec is resolved against the bounded bridge
-  # vocabulary (`Bridge.key_atom/1`), which mints no atom from user text
-  # and yields `:unknown_key` outside the set (review F1). An unknown key
-  # can never match a real keypress, so dropping it is behavior-preserving.
+  # Every key name in a spec is resolved against the bounded key
+  # vocabulary (`key_atom/1`), which mints no atom from user text and
+  # yields `:unknown_key` outside the set (review F1). An unknown key can
+  # never match a real keypress, so dropping it is behavior-preserving.
   defp known_pattern(name, mod) do
-    case Bridge.key_atom(name) do
+    case key_atom(name) do
       :unknown_key -> nil
       key -> %{key: key, mod: mod}
     end

@@ -21,7 +21,7 @@ defmodule CodingAgent.Core.Session.Question do
     * the non-interactive fallback (no driver to ask, so the answer is
       synthetic and the turn never hangs — the ADR 025/026 rule).
 
-  The **normalized question map** (`parse/1`) is also what `UI.Tui`'s
+  The **normalized question map** (`parse/1`) is also what the Breeze
   wizard reads (`"question"`, `"header"`, `"multiple"`, `"options"`), so
   the parse and the rendering cannot disagree about a field name.
   """

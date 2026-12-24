@@ -6,16 +6,13 @@ defmodule CodingAgent.UI.BreezeTui do
   @moduledoc """
   Breeze-native coding-agent TUI (ADR 056, phase 01 migration).
 
-  This is the opt-in Breeze view (`mix tui --breeze`): inline-first with
-  completed entries written to terminal scrollback, a compact command deck,
-  status/stream preview and composer, and in-flow approval/overlay cards.
-  Plain Enter ALWAYS inserts a newline; Ctrl+Enter / Shift+Enter send
-  (configurable through `ui.toml` `[keys]`). Streaming deltas update the
-  live deck; tool results, info and errors land in scrollback.
-
-  The ExRatatui TUI remains the default until feature parity (picker,
-  slash-command palette, dialogs, subagent tabs, stats, file picker) is
-  migrated. Session/store/binding logic is shared with the default TUI.
+  This is the product TUI (`mix tui` and the OTP release): inline-first
+  with completed entries written to terminal scrollback, a compact command
+  deck, status/stream preview and composer, and in-flow approval/overlay
+  cards. Plain Enter ALWAYS inserts a newline; Ctrl+Enter / Shift+Enter
+  send (configurable through `ui.toml` `[keys]`). Streaming deltas update
+  the live deck; tool results, info and errors land in scrollback.
+  Session/store/binding logic stays renderer-independent.
   """
 
   use Breeze.View
@@ -30,8 +27,8 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.UI.Breeze.{ComposerImplicit, Transcript}
   alias CodingAgent.UI.{Commands, Display, Keymap, Stats, Tabs}
 
-  # Esc confirmation windows mirror the ExRatatui TUI: a lone Esc never
-  # stops or quits, a second Esc within the window does.
+  # Esc confirmation windows: a lone Esc never stops or quits, a second
+  # Esc within the window does.
   @stop_confirm_window 1_500
   @quit_confirm_window 3_000
 
@@ -1964,7 +1961,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp doom_decision(term, _decision), do: term
 
-  # Question wizard (ADR 027): same semantics as the ExRatatui TUI —
+  # Question wizard (ADR 027):
   # digits toggle options (0 starts a custom answer), printable text builds
   # a custom answer, Enter confirms, Esc answers the current and all
   # remaining questions as unanswered. Single-select starts with the first

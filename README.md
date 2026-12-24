@@ -37,8 +37,6 @@ choices that shape everything else:
 ## Requirements
 
 - **Erlang/OTP 28** and **Elixir ~> 1.20** ([ADR 008](docs/source/decisions/008-scaffold.rst))
-- **A Rust toolchain** (`rustc`/`cargo`) — the TUI backend's NIF is built
-  from source ([ADR 035](docs/source/decisions/035-ex-ratatui-source-build.rst))
 - **bubblewrap** (`bwrap`) with unprivileged user namespaces enabled;
   the binary is probed functionally, not by version string
 - **`rg`** (ripgrep) and **`fd`** — the search tools delegate to them
@@ -62,25 +60,23 @@ mix tui --store <name|path>   # pick which session store to use
 mix tui "explain this repo"   # start with a first prompt
 ```
 
-## The binary
+## Release
 
 ```sh
-MIX_ENV=prod mix release        # needs zig 0.15.2 and xz on PATH
-./burrito_out/coding_agent_linux
+MIX_ENV=prod mix release
+_build/prod/rel/coding_agent/bin/coding_agent start
 ```
 
-A self-contained **Linux x86_64 glibc** executable: ERTS and the BEAM code are
-inside, so neither Erlang nor Elixir has to be installed
-([ADR 048](docs/source/decisions/048-binary-distribution.rst)). It is not a
-musl/Alpine build — the TUI and SQLite NIFs are linked against glibc, and the
-package carries the ERTS the build ran under. Build it on a glibc host with
-the OTP you want inside (`BURRITO_CUSTOM_ERTS` selects another glibc ERTS).
+An OTP release with ERTS included, so neither Erlang nor Elixir has to be
+installed on the target host (ADR 056). The TUI stack is pure BEAM; the only
+NIF is the host-built SQLite driver, and no Rust toolchain or Burrito wrapper
+is involved. Build it on a glibc host with the OTP you want inside.
 
 What it does **not** carry: `bwrap`, `rg`, `fd`, `git` and a configured
-model — the same requirements as a checkout, minus the toolchain.
+model — the same requirements as a checkout.
 
-The binary starts the TUI from the application callback and takes the same
-arguments as `mix tui`: `--resume <id>`, `--store <name|path>`,
+The release starts the Breeze-native TUI from the application callback and
+takes the same arguments as `mix tui`: `--resume <id>`, `--store <name|path>`,
 `--agent <name>` and an initial prompt.
 
 ## Configuration

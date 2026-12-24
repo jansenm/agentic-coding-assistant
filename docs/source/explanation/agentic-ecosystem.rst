@@ -230,7 +230,7 @@ What this harness speaks, plans, and skips
        Debugging today is ``shell`` plus ``mix test``.
    * - AG-UI / A2UI
      - no
-     - The TUI renders itself on ``ex_termbox``; there is no web or mobile
+     - The TUI renders itself with Breeze on the terminal; there is no web or mobile
        front end to connect. The one dialog surface — the ``question``
        wizard (ADR 027) — is exactly the shape A2UI or MCP elicitation
        standardize, so this is a choice to revisit if a second front end

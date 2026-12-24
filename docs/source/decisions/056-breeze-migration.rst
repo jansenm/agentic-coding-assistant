@@ -90,5 +90,10 @@ Consequences
   a live non-active session is stopped before deletion). A bare `/` in the
   empty composer opens the command palette (`Commands.filter` live,
   Enter runs, Esc restores the typed `/query` as text so spilled paths are
-  messages). The default `mix tui` remains ExRatatui until full parity
-  (real-terminal cutover gates) is complete.
+  messages).
+- Cutover landed: `ex_ratatui`, `rustler`, `rustler_precompiled` and the
+  ExRatatui UI modules/tests are removed, Burrito is removed from `mix.exs`
+  and config, and `mix release` with `include_erts: true` is the release.
+  `mix tui` (and the OTP release) now start the Breeze-native TUI directly;
+  `--breeze`/`CODING_AGENT_UI=breeze` remain accepted as no-ops from the
+  opt-in period. ADR 012, 035 and 048 are superseded by this record.

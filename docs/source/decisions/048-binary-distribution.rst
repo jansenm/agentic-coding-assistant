@@ -9,7 +9,7 @@ One binary: a Burrito release, and the entry point it forces
 
 .. adr::
    :id: 048
-   :status: Accepted
+   :status: Superseded by ADR 056
    :date: 2026-11-22
    :tags: distribution, packaging, releases, cli
 
