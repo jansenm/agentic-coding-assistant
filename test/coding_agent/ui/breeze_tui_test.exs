@@ -248,6 +248,41 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.metadata(session).assigns.model == "openai:gpt-4o"
   end
 
+  test "/ opens the command palette, filters and runs a command" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "overlay", true} = type(session, "/")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.composer == ""
+    assert meta.command_popup.query == ""
+    assert length(meta.command_popup.matches) == length(CodingAgent.UI.Commands.all())
+    assert Breeze.Test.render_text!(session) =~ "Commands  /"
+
+    assert {:noreply, "overlay", true} = type(session, "stat")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.command_popup.query == "stat"
+    assert Enum.map(meta.command_popup.matches, & &1.name) == ["stats"]
+    assert Breeze.Test.render_text!(session) =~ "/stats"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.command_popup == nil
+    assert meta.overlay_title_override == "stats"
+    assert Breeze.Test.render_text!(session) =~ "rounds"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "overlay", true} = type(session, "/")
+    assert {:noreply, "overlay", true} = type(session, "xyz")
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.command_popup == nil
+    assert meta.composer == "/xyz"
+    assert Breeze.Test.focused(session) == "composer"
+  end
+
   test "/tools toggles compact and expanded tool output" do
     {session, sid} = start_breeze()
     Breeze.Test.render_text!(session)

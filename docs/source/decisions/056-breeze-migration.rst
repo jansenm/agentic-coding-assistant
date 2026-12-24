@@ -87,6 +87,8 @@ Consequences
   metadata filtering (`/`), workspace/all-store scope (`a`), switch on
   Enter, new session (`n`), Markdown/JSON export (`e`/`E`), rename (`r`)
   and confirmed delete (`d` then `y`; the active session is protected and
-  a live non-active session is stopped before deletion). The default
-  `mix tui` remains ExRatatui until full parity (real-terminal cutover
-  gates) is complete.
+  a live non-active session is stopped before deletion). A bare `/` in the
+  empty composer opens the command palette (`Commands.filter` live,
+  Enter runs, Esc restores the typed `/query` as text so spilled paths are
+  messages). The default `mix tui` remains ExRatatui until full parity
+  (real-terminal cutover gates) is complete.

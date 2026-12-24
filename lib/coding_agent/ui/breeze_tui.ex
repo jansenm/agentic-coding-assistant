@@ -73,6 +73,7 @@ defmodule CodingAgent.UI.BreezeTui do
       question_state: initial_question_state(questions),
       palette: nil,
       file_popup: nil,
+      command_popup: nil,
       tabs: Tabs.new(),
       overlay_lines: nil,
       overlay_title_override: nil,
@@ -237,16 +238,22 @@ defmodule CodingAgent.UI.BreezeTui do
   def handle_event("composer_changed", %{value: value}, term) do
     term = assign(term, composer: value, stop_confirm?: false, quit_confirm?: false)
 
-    case file_trigger(value) do
-      {:ok, base, query} ->
-        if term.assigns.file_popup == nil do
-          {:noreply, open_file_popup(term, base, query, value)}
-        else
-          {:noreply, term}
-        end
+    cond do
+      value == "/" and term.assigns.command_popup == nil ->
+        {:noreply, open_command_popup(term)}
 
-      :none ->
-        {:noreply, term}
+      true ->
+        case file_trigger(value) do
+          {:ok, base, query} ->
+            if term.assigns.file_popup == nil do
+              {:noreply, open_file_popup(term, base, query, value)}
+            else
+              {:noreply, term}
+            end
+
+          :none ->
+            {:noreply, term}
+        end
     end
   end
 
@@ -263,6 +270,9 @@ defmodule CodingAgent.UI.BreezeTui do
     cond do
       term.assigns.file_popup != nil ->
         {:noreply, file_popup_key(term, event)}
+
+      term.assigns.command_popup != nil ->
+        command_popup_input(term, event)
 
       term.assigns.palette != nil ->
         {:noreply, palette_input(term, event)}
@@ -893,6 +903,70 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
+  defp open_command_popup(term) do
+    popup = %{query: "", matches: Commands.all(), index: 0}
+
+    term
+    |> assign(composer: "", command_popup: popup)
+    |> focus_overlay()
+  end
+
+  defp command_popup_input(term, %{"key" => key} = event) do
+    popup = term.assigns.command_popup
+
+    cond do
+      key == "Escape" ->
+        {:noreply, restore_command_text(term, popup)}
+
+      key == "Enter" ->
+        case Enum.at(popup.matches, popup.index) do
+          nil ->
+            {:noreply, restore_command_text(term, popup)}
+
+          command ->
+            term = assign(term, command_popup: nil, composer: "")
+
+            case run_command(term, command, []) do
+              {:stop, term} -> {:stop, term}
+              term -> {:noreply, term}
+            end
+        end
+
+      key == "ArrowUp" ->
+        idx = max(popup.index - 1, 0)
+        {:noreply, assign(term, command_popup: %{popup | index: idx})}
+
+      key == "ArrowDown" ->
+        last = max(length(popup.matches) - 1, 0)
+        idx = min(popup.index + 1, last)
+        {:noreply, assign(term, command_popup: %{popup | index: idx})}
+
+      backspace_key?(key) ->
+        query = String.slice(popup.query, 0..-2//1)
+        popup = %{popup | query: query, matches: Commands.filter(query), index: 0}
+        {:noreply, assign(term, command_popup: popup)}
+
+      true ->
+        case printable_input(event) do
+          nil ->
+            {:noreply, term}
+
+          text ->
+            query = popup.query <> text
+            popup = %{popup | query: query, matches: Commands.filter(query), index: 0}
+            {:noreply, assign(term, command_popup: popup)}
+        end
+    end
+  end
+
+  defp command_popup_input(term, _event), do: {:noreply, term}
+
+  defp restore_command_text(term, popup) do
+    term
+    |> assign(composer: "/" <> popup.query, command_popup: nil)
+    |> focus_composer()
+  end
+
   defp palette_input(term, %{"key" => key} = event) do
     case term.assigns.palette do
       %{kind: :sessions} -> session_palette_input(term, event)
@@ -1448,6 +1522,8 @@ defmodule CodingAgent.UI.BreezeTui do
         question_prompt: question_prompt(state),
         question_state: initial_question_state(question_prompt(state)),
         palette: nil,
+        file_popup: nil,
+        command_popup: nil,
         overlay_lines: nil,
         overlay_title_override: nil,
         composer: ""
@@ -1491,7 +1567,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp close_overlay(term) do
     term
-    |> assign(palette: nil, overlay_lines: nil, overlay_title_override: nil)
+    |> assign(
+      palette: nil,
+      command_popup: nil,
+      overlay_lines: nil,
+      overlay_title_override: nil
+    )
     |> focus_composer()
   end
 
@@ -2167,6 +2248,7 @@ defmodule CodingAgent.UI.BreezeTui do
     if term.assigns.pending != [] or term.assigns.budget_prompt != nil or
          term.assigns.doom_prompt != nil or term.assigns.question_prompt != nil or
          term.assigns.palette != nil or term.assigns.file_popup != nil or
+         Map.get(term.assigns, :command_popup) != nil or
          term.assigns.overlay_lines != nil do
       focus_overlay(term)
     else
@@ -2261,7 +2343,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp initial_focus(assigns) do
     if assigns.pending != [] or assigns.budget_prompt != nil or assigns.doom_prompt != nil or
          assigns.question_prompt != nil or assigns.palette != nil or assigns.file_popup != nil or
-         Map.get(assigns, :overlay_lines) != nil do
+         Map.get(assigns, :command_popup) != nil or Map.get(assigns, :overlay_lines) != nil do
       "overlay"
     else
       "composer"
@@ -2430,6 +2512,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay(assigns) do
     cond do
       assigns.file_popup != nil -> :files
+      Map.get(assigns, :command_popup) != nil -> :commands
       assigns.palette != nil -> :palette
       Map.get(assigns, :overlay_lines) != nil -> :text_overlay
       assigns.pending != [] -> :approval
@@ -2441,6 +2524,7 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_title(%{overlay: :files, file_popup: popup}), do: "Files  @#{popup.query}"
+  defp overlay_title(%{overlay: :commands, command_popup: popup}), do: "Commands  /#{popup.query}"
   defp overlay_title(%{overlay: :palette, palette: palette}), do: palette.title
 
   defp overlay_title(%{overlay: :text_overlay, overlay_title_override: title}),
@@ -2472,6 +2556,25 @@ defmodule CodingAgent.UI.BreezeTui do
           marker = if i == popup.index, do: "›", else: " "
           "#{marker} #{path}"
         end)
+    end
+  end
+
+  defp overlay_lines(%{overlay: :commands, command_popup: popup}) do
+    items = popup.matches
+    index = Map.get(popup, :index, 0)
+
+    if items == [] do
+      ["(no matching command)"]
+    else
+      start = max(index - 5, 0)
+
+      items
+      |> Enum.with_index()
+      |> Enum.slice(start, 11)
+      |> Enum.map(fn {command, i} ->
+        marker = if i == index, do: "›", else: " "
+        "#{marker}#{command.usage}  —  #{command.summary}"
+      end)
     end
   end
 
@@ -2554,6 +2657,9 @@ defmodule CodingAgent.UI.BreezeTui do
   defp palette_prompt(%{op: {:rename, id, buf}}), do: "rename #{id} → #{buf}"
   defp palette_prompt(%{op: {:delete, id}}), do: "delete #{id}? (y confirms)"
   defp palette_prompt(_), do: nil
+
+  defp overlay_hint(%{overlay: :commands}),
+    do: "type to filter · ↑/↓ select · Enter run · Esc restore text"
 
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:filter, _}}}),
     do: "type to filter · Enter apply · Esc clear"
