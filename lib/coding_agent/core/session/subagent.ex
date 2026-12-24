@@ -62,15 +62,15 @@ defmodule CodingAgent.Core.Session.Subagent do
   `run_subagents/2` runs these under a supervisor and turns the task
   exit into the same error-result shape.
   """
-  @spec run(State.t(), term()) :: result()
-  def run(%State{} = parent, call) do
+  @spec run(State.t(), term(), keyword()) :: result()
+  def run(%State{} = parent, call, opts \\ []) do
     {id, name, args} = ToolCall.normalize(call)
 
     result =
       with :ok <- depth_ok(parent),
            {:ok, type} <- fetch_type(args),
            {:ok, definition} <- find_definition(parent, type) do
-        delegate(parent, definition, args)
+        delegate(parent, definition, args, opts)
       end
 
     case result do
@@ -79,9 +79,16 @@ defmodule CodingAgent.Core.Session.Subagent do
     end
   end
 
+  @doc "Best-effort retirement of a child session (stop + delete ephemeral rows)."
+  @spec retire(String.t()) :: :ok
+  def retire(child_id) do
+    cleanup(child_id)
+    :ok
+  end
+
   # -- The delegation ---------------------------------------------------------
 
-  defp delegate(parent, definition, args) do
+  defp delegate(parent, definition, args, opts) do
     prompt = (arg(args, "prompt") || "") <> @summary_instruction
     child_id = child_id(parent)
     model = child_model(parent, definition)
@@ -95,6 +102,13 @@ defmodule CodingAgent.Core.Session.Subagent do
         # `summarize/1` on a corrupted state) must not skip either —
         # nolink containment in `run_subagents/2` handles exits/kills,
         # this rescue handles exceptions.
+        #
+        # The child is stopped if the delegating task dies (OTP review
+        # 1/4): a killed parent worker skips this after-block, so a small
+        # watcher monitors the task pid and retires the child on :DOWN.
+        notify_started(opts, child_id)
+        watcher = watch_task(child_id)
+
         try do
           announce_started(parent, child_id, definition.name, model)
 
@@ -113,12 +127,40 @@ defmodule CodingAgent.Core.Session.Subagent do
             announce_finished(parent, child_id, :error)
             {:error, "subagent crashed: #{Exception.message(e)}"}
         after
+          send(watcher, :done)
           cleanup(child_id)
         end
 
       {:error, reason} ->
         {:error, "could not start subagent #{inspect(definition.name)}: #{inspect(reason)}"}
     end
+  end
+
+  defp notify_started(opts, child_id) do
+    case Keyword.get(opts, :on_started) do
+      fun when is_function(fun, 1) -> fun.(child_id)
+      _ -> :ok
+    end
+  end
+
+  # Watches the delegating task (self()) while it runs; if the task is
+  # killed without running its after-block, the child session and its
+  # ephemeral store rows are still retired.
+  defp watch_task(child_id) do
+    owner = self()
+
+    spawn(fn ->
+      ref = Process.monitor(owner)
+
+      receive do
+        :done ->
+          Process.demonitor(ref, [:flush])
+          :ok
+
+        {:DOWN, ^ref, :process, ^owner, _reason} ->
+          retire(child_id)
+      end
+    end)
   end
 
   # A crashed child (a `:noproc` exit, a worker crash) must not take the

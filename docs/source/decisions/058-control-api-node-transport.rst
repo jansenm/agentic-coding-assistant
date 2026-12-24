@@ -54,6 +54,15 @@ up empty session watches and unregister them from the event registry.
 Control event names (``:session_status_changed``, ``:binding_changed``,
 ``:session_updated``).
 
+Subscription state is process-local to the Control server. After a server
+restart a client must re-subscribe (clients can monitor the server process);
+subscriptions are idempotent, so a retry never duplicates events. Node
+monitoring is armed once when distribution is alive, not on every subscribe
+call. ``Core.Control.detach/2`` only unregisters the local EventRegistry entry
+when detaching the calling process itself, and ``create_session/2`` reserves
+an explicit id through the atomic ``Session.Supervisor.start_new_session/1``
+so concurrent creates cannot both win.
+
 **3. Node transport.** ``CodingAgent.Control.Transport`` starts/stops the
 service-side short-name distribution (default
 ``coding_agent_<user>@<short-host>``), writes the actual ``Node.self()`` to a

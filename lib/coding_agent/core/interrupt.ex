@@ -9,19 +9,14 @@ defmodule CodingAgent.Core.Interrupt do
 
   ## Why a separate process + ETS
 
-  A running turn keeps the session process inside its own
-  `handle_call/3` (streaming, tool rounds, compaction), so the session
-  never services its mailbox: a `send(session_pid, :interrupt)` would
-  only be read after the turn ends. The stop signal therefore has to
-  live OUTSIDE the session process.
-
-  The flag is written from the TUI process while the session is busy, so
-  the table is owned by this long-lived supervised GenServer — a lazily
-  created table would be owned by whichever process first touched it and
-  vanish with it. Reads happen on the token-frequency streaming path, so
-  `requested?/1` is a direct `:ets.lookup` (no round-trip, and it keeps
-  working even if this process were wedged). The table is `:protected`:
-  only the owner writes, everyone reads.
+  A running turn executes its blocking loop in a worker task; a user stop
+  is requested from the TUI/Control process and must reach streaming and
+  tool code promptly. The stop flag and active-stream cancel closure live in
+  a named ETS table owned by the separate `CodingAgent.Core.Interrupt.Table`
+  process (OTP review finding 7), so a restart of this coordinator does not
+  lose a pending stop or a running stream's hard-cancel handle. Reads on the
+  token-frequency streaming path are direct ETS lookups (`requested?/1`);
+  only writes go through the owner.
 
   ## Two-tier stop
 
@@ -30,16 +25,25 @@ defmodule CodingAgent.Core.Interrupt do
     kept (opencode parity).
   - **Hard**: while a stream is active the session `register/2`s a
     closure that closes the underlying `ReqLLM.StreamResponse`;
-    `request/1` fires it in a linked-free spawned process, killing the
+    `request/1` fires it in a monitored, bounded process, killing the
     HTTP work and unblocking the session even if no further delta would
     ever arrive (the reasoning-only stall).
+
+  Client calls catch exits and degrade rather than taking a TUI/worker
+  caller down when the coordinator is briefly restarting.
   """
 
   use GenServer
 
   require Logger
 
-  @name CodingAgent.Interrupts
+  alias CodingAgent.Core.Interrupt.Table
+
+  @call_timeout 5_000
+
+  # A hard cancel closes a provider stream; a wedged StreamServer must not
+  # leave the cancel worker alive forever.
+  @cancel_timeout 5_000
 
   @typedoc "Session id whose turn is being stopped."
   @type id :: String.t()
@@ -64,11 +68,19 @@ defmodule CodingAgent.Core.Interrupt do
   call at any time and idempotent.
   """
   @spec request(id()) :: :ok
-  def request(id), do: GenServer.call(__MODULE__, {:request, id})
+  def request(id) do
+    case safe_call({:request, id}) do
+      :ok -> :ok
+      _ -> :ok
+    end
+  end
 
   @doc "Clears the flag and any registered cancel handle (turn-end reset)."
   @spec clear(id()) :: :ok
-  def clear(id), do: GenServer.call(__MODULE__, {:clear, id})
+  def clear(id) do
+    _ = safe_call({:clear, id})
+    :ok
+  end
 
   @doc """
   Registers the cancel closure for the currently active stream. Called
@@ -76,97 +88,122 @@ defmodule CodingAgent.Core.Interrupt do
   the stream ends.
   """
   @spec register(id(), cancel_fun()) :: :ok
-  def register(id, fun) when is_function(fun, 0),
-    do: GenServer.call(__MODULE__, {:register, id, fun})
+  def register(id, fun) when is_function(fun, 0) do
+    _ = safe_call({:register, id, fun})
+    :ok
+  end
 
   @doc "Drops the active-stream cancel handle (stream ended/aborted)."
   @spec unregister(id()) :: :ok
-  def unregister(id), do: GenServer.call(__MODULE__, {:unregister, id})
+  def unregister(id) do
+    _ = safe_call({:unregister, id})
+    :ok
+  end
 
   @doc """
   Cooperative read for the hot streaming path: a direct ETS lookup, no
-  message to this process. Returns false when the app tree is absent (a
-  bare test) rather than raising.
+  message to this process. Returns false when the table is absent rather
+  than raising.
   """
   @spec requested?(id()) :: boolean()
   def requested?(id) do
-    case :ets.whereis(@name) do
-      :undefined ->
-        false
-
-      _ ->
-        case :ets.lookup(@name, id) do
-          [{^id, %{requested?: true}}] -> true
-          _ -> false
-        end
+    case Table.fetch(id) do
+      %{requested?: true} -> true
+      _ -> false
     end
+  rescue
+    _ -> false
   end
 
   @doc "Observability snapshot for the TUI/tests."
   @spec snapshot(id()) :: snapshot()
-  def snapshot(id), do: GenServer.call(__MODULE__, {:snapshot, id})
+  def snapshot(id) do
+    case Table.fetch(id) do
+      nil ->
+        %{requested?: false, at: nil, cancelling?: false}
+
+      row ->
+        %{
+          requested?: Map.get(row, :requested?, false),
+          at: Map.get(row, :at),
+          cancelling?: is_function(Map.get(row, :cancel))
+        }
+    end
+  rescue
+    _ -> %{requested?: false, at: nil, cancelling?: false}
+  end
+
+  defp safe_call(message) do
+    GenServer.call(__MODULE__, message, @call_timeout)
+  catch
+    :exit, reason ->
+      Logger.debug("interrupt coordinator unavailable: #{inspect(reason)}")
+      {:error, :unavailable}
+  end
 
   # -- Server -----------------------------------------------------------------
 
   @impl true
   def init(nil) do
-    if :ets.whereis(@name) == :undefined do
-      :ets.new(@name, [:set, :named_table, :protected, read_concurrency: true])
-    end
-
-    {:ok, %{cancels: %{}}}
+    # The ETS table is owned by CodingAgent.Core.Interrupt.Table (started
+    # before this process); the coordinator holds no durable state of its
+    # own so a restart never loses a flag or cancel handle.
+    {:ok, %{}}
   end
 
   @impl true
   def handle_call({:request, id}, _from, state) do
-    now = System.monotonic_time(:millisecond)
-    :ets.insert(@name, {id, %{requested?: true, at: now}})
-    fire_cancel(Map.get(state.cancels, id))
+    cancel = Table.request(id)
+    fire_cancel(cancel)
     {:reply, :ok, state}
   end
 
   def handle_call({:clear, id}, _from, state) do
-    :ets.delete(@name, id)
-    {:reply, :ok, %{state | cancels: Map.delete(state.cancels, id)}}
+    Table.clear(id)
+    {:reply, :ok, state}
   end
 
   def handle_call({:register, id, fun}, _from, state) do
-    {:reply, :ok, %{state | cancels: Map.put(state.cancels, id, fun)}}
+    Table.register(id, fun)
+    {:reply, :ok, state}
   end
 
   def handle_call({:unregister, id}, _from, state) do
-    {:reply, :ok, %{state | cancels: Map.delete(state.cancels, id)}}
+    Table.unregister(id)
+    {:reply, :ok, state}
   end
 
-  def handle_call({:snapshot, id}, _from, state) do
-    row =
-      case :ets.lookup(@name, id) do
-        [{^id, data}] -> data
-        _ -> %{requested?: false, at: nil}
-      end
-
-    {:reply,
-     %{
-       requested?: Map.get(row, :requested?, false),
-       at: Map.get(row, :at),
-       cancelling?: Map.has_key?(state.cancels, id)
-     }, state}
-  end
-
-  # Fire the cancel in a plain spawned process: the TUI must never block
-  # on a wedged StreamServer, and a crash in provider-stack cleanup must
-  # not take the caller down. All failures degrade to a debug line —
-  # `request/1` already returns; the flag is the source of truth.
+  # Fire the cancel in a bounded, monitored worker: the TUI/worker must
+  # never block on a wedged StreamServer, a crash in provider-stack
+  # cleanup must not take the caller down, and a hanging close must not
+  # leave the worker alive forever (OTP review finding 7).
   defp fire_cancel(nil), do: :ok
 
   defp fire_cancel(fun) do
     spawn(fn ->
-      try do
-        fun.()
-      rescue
-        e -> Logger.debug("interrupt cancel raised: #{Exception.message(e)}")
-      catch
-        kind, reason -> Logger.debug("interrupt cancel #{kind}: #{inspect(reason)}")
+      {pid, ref} =
+        spawn_monitor(fn ->
+          try do
+            fun.()
+          rescue
+            e -> Logger.debug("interrupt cancel raised: #{Exception.message(e)}")
+          catch
+            kind, reason -> Logger.debug("interrupt cancel #{kind}: #{inspect(reason)}")
+          end
+        end)
+
+      receive do
+        {:DOWN, ^ref, :process, ^pid, _reason} ->
+          :ok
+      after
+        @cancel_timeout ->
+          Process.exit(pid, :kill)
+
+          receive do
+            {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+          after
+            100 -> :ok
+          end
       end
     end)
 

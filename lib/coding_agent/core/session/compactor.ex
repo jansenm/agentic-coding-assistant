@@ -51,6 +51,7 @@ defmodule CodingAgent.Core.Session.Compactor do
   alias CodingAgent.Core.Interrupt
   alias CodingAgent.Core.Providers.Catalog
   alias CodingAgent.Core.Session.{Request, State, Usage}
+  alias CodingAgent.Core.TaskGuard
   alias ReqLLM.Context
 
   require Logger
@@ -446,6 +447,41 @@ defmodule CodingAgent.Core.Session.Compactor do
   # a failed chunk loses the whole compaction.
   @min_chunk_ms 1_000
 
+  # Background compactions (idle soft pass, manual /compact) return their
+  # events instead of publishing them from the task: a stale task whose
+  # result is discarded by the session's fingerprint guard must not emit
+  # `context_compacted`/info/usage events or display rows (OTP review 3).
+  @deferred_events_key :coding_agent_compaction_events
+
+  @doc """
+  Runs `fun` in a background compaction task with event delivery deferred.
+  Returns `{result, events}`; the session replays `events` via
+  `deliver_events/2` only after accepting the result.
+  """
+  @spec with_deferred_events((-> term())) :: {term(), [term()]}
+  def with_deferred_events(fun) when is_function(fun, 0) do
+    previous = Process.get(@deferred_events_key)
+    Process.put(@deferred_events_key, [])
+
+    try do
+      result = fun.()
+      events = @deferred_events_key |> Process.get() |> Enum.reverse()
+      {result, events}
+    after
+      case previous do
+        nil -> Process.delete(@deferred_events_key)
+        value -> Process.put(@deferred_events_key, value)
+      end
+    end
+  end
+
+  @doc "Replays deferred compaction events from the session process."
+  @spec deliver_events(State.t(), [term()]) :: :ok
+  def deliver_events(state, events) when is_list(events) do
+    Enum.each(events, &do_broadcast(state, &1))
+    :ok
+  end
+
   defp compact(state, old, summarize_fn, kind) do
     # The budget comes from the SUMMARIZER model's window AND the prefill
     # the inactivity timeout pays for (ADR 044 caveat): a pinned cheap
@@ -509,8 +545,11 @@ defmodule CodingAgent.Core.Session.Compactor do
         "rolling: #{prior != nil})"
     )
 
+    caller = self()
+
     task =
       Task.Supervisor.async_nolink(task_supervisor(), fn ->
+        TaskGuard.guard(self(), caller)
         summarize_fn.(state, span, prior)
       end)
 
@@ -958,9 +997,17 @@ defmodule CodingAgent.Core.Session.Compactor do
   defp task_supervisor do
     case Process.whereis(__MODULE__.TaskSupervisor) do
       nil ->
+        # Bare tests without the app tree: lazy start, UNLINKED from the
+        # first caller/session (OTP review finding 9). A linked supervisor
+        # would die with that session and take other sessions' summarize
+        # tasks down.
         case Task.Supervisor.start_link(name: __MODULE__.TaskSupervisor) do
-          {:ok, _pid} -> __MODULE__.TaskSupervisor
-          {:error, {:already_started, _pid}} -> __MODULE__.TaskSupervisor
+          {:ok, pid} ->
+            Process.unlink(pid)
+            __MODULE__.TaskSupervisor
+
+          {:error, {:already_started, _pid}} ->
+            __MODULE__.TaskSupervisor
         end
 
       pid when is_pid(pid) ->
@@ -972,7 +1019,21 @@ defmodule CodingAgent.Core.Session.Compactor do
   # session loop; compaction progress must be visible while it runs. Also
   # records the display view (ADR 020): compaction notes are what the
   # user SAW, and the display view is the immutable record.
+  #
+  # Inside a background task events are deferred (see with_deferred_events)
+  # and replayed by the session only if the result is still current.
   defp broadcast(state, event) do
+    case Process.get(@deferred_events_key) do
+      nil ->
+        do_broadcast(state, event)
+
+      events ->
+        Process.put(@deferred_events_key, [event | events])
+        :ok
+    end
+  end
+
+  defp do_broadcast(state, event) do
     case event do
       {:info, text} ->
         _ = CodingAgent.Core.Session.Store.append_display(state.id, :info, text)

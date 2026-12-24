@@ -88,7 +88,7 @@ defmodule CodingAgent.Core.Control do
           test_mode: Keyword.get(opts, :test_mode, false)
         )
 
-      case Session.Supervisor.start_session(session_opts) do
+      case Session.Supervisor.start_new_session(session_opts) do
         {:ok, _pid} ->
           case Session.state(id) do
             {:ok, state} ->
@@ -148,7 +148,11 @@ defmodule CodingAgent.Core.Control do
   """
   @spec detach(String.t(), pid()) :: :ok
   def detach(id, client_pid \\ self()) when is_binary(id) and is_pid(client_pid) do
-    _ = Session.unsubscribe(id)
+    # Session.unsubscribe/1 removes the CALLING process's EventRegistry
+    # registration; only do that when detaching the caller itself. A
+    # remote/service control process detaching a client must not drop its
+    # own local subscription.
+    if client_pid == self(), do: _ = Session.unsubscribe(id)
 
     if Process.whereis(CodingAgent.Control.Server) do
       _ = CodingAgent.Control.Server.unsubscribe(id, client_pid)

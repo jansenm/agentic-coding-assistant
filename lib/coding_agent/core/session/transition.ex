@@ -62,7 +62,7 @@ defmodule CodingAgent.Core.Session.Transition do
          :ok <- validate_target(state, workspace, sandboxes),
          :ok <- check_dirty(state, opts),
          {:ok, built} <- safe_build_transition(state, workspace, sandboxes, opts, :move),
-         :ok <- claim_locks(state.id, sandboxes, self(), except: state.id) do
+         :ok <- claim_locks(state.id, sandboxes, lock_owner(opts), except: state.id) do
       now = DateTime.utc_now()
       reason = Keyword.get(opts, :reason, "moved")
 
@@ -143,7 +143,7 @@ defmodule CodingAgent.Core.Session.Transition do
          :ok <- validate_target(state, workspace, sandboxes),
          :ok <- check_dirty(state, opts),
          {:ok, built} <- safe_build_transition(state, workspace, sandboxes, opts, :fork),
-         :ok <- claim_new_locks(new_id, sandboxes, self()) do
+         :ok <- claim_new_locks(new_id, sandboxes, lock_owner(opts)) do
       source_workspace = State.workspace(state) || Workspace.from_root(State.root(state))
       first = hd(built.sandboxes)
 
@@ -244,7 +244,7 @@ defmodule CodingAgent.Core.Session.Transition do
          :ok <- validate_handoff_project(artifact, workspace),
          :ok <- validate_handoff_target(workspace, sandboxes),
          {:ok, built} <- safe_build_handoff(artifact, workspace, sandboxes, new_id, opts),
-         :ok <- claim_new_locks(new_id, sandboxes, self()) do
+         :ok <- claim_new_locks(new_id, sandboxes, lock_owner(opts)) do
       first = hd(built.sandboxes)
       handoff_message = Artifact.context_message(artifact)
 
@@ -769,6 +769,11 @@ defmodule CodingAgent.Core.Session.Transition do
     do: field(member, :name) || field(member, :id)
 
   defp member_name(_member), do: nil
+
+  # A Move/Fork boundary task runs off the session process (OTP review 2)
+  # but the writer lock must stay owned by the SESSION pid; otherwise the
+  # task's exit would immediately release a lock the session still uses.
+  defp lock_owner(opts), do: Keyword.get(opts, :lock_owner, self())
 
   defp claim_locks(session_id, sandboxes, pid, opts) do
     roots = lock_roots(sandboxes)

@@ -44,6 +44,24 @@ defmodule CodingAgent.Core.Session.SubscribeTest do
   # `restart: :temporary`, so it can die in between. `subscribe/1` used to
   # be the one public action without `safe_call/4` and took the caller (the
   # TUI server) down with the `:exit` (review N128).
+  test "repeated subscribe/unsubscribe leaves no duplicate monitors on the session" do
+    id = start_session()
+    [{session_pid, _}] = Registry.lookup(CodingAgent.Registry, {:session, id})
+    _ = session_pid
+
+    assert :ok = Session.subscribe(id)
+    assert :ok = Session.subscribe(id)
+    assert :ok = Session.unsubscribe(id)
+    assert :ok = Session.subscribe(id)
+
+    assert {:monitors, []} = Process.info(session_pid, :monitors)
+    assert {:ok, state} = Session.state(id)
+    assert state.subscribers == []
+
+    assert [{pid, _}] = Registry.lookup(CodingAgent.EventRegistry, {Events.key(), id})
+    assert pid == self()
+  end
+
   test "a dead session returns an error instead of exiting, and leaves no registry entry" do
     id = start_session()
     :ok = Session.stop(id)

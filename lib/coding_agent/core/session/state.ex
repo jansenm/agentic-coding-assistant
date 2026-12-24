@@ -194,11 +194,19 @@ defmodule CodingAgent.Core.Session.State do
     # running the blocking loop in a separate worker task. It holds only
     # the mailbox-level handles, never the worker's live state.
     #
-    # the in-flight worker's monitor ref, or nil when no turn is running
+    # the in-flight worker's monitor ref/pid, or nil when no turn is running
     worker_ref: nil,
+    worker_pid: nil,
     # the GenServer.from of the caller whose run/decide is deferred until
     # the worker reports back (GenServer.reply/2)
     worker_from: nil,
+    # A boundary operation (undo/move/fork) running in its own supervised
+    # task (OTP review finding 2) so the session stays responsive while git
+    # and config work runs. Runtime-only.
+    boundary_ref: nil,
+    boundary_pid: nil,
+    boundary_from: nil,
+    boundary_kind: nil,
     # calls that arrived while a turn was already in flight, in arrival
     # order: {:run, from, prompt} | {:decide, from, decisions}. They run
     # once the current worker finishes, preserving the old mailbox
@@ -233,6 +241,7 @@ defmodule CodingAgent.Core.Session.State do
     # ran (a new turn started), the result is discarded rather than
     # applied to a context it no longer matches. Runtime-only.
     idle_compaction_ref: nil,
+    idle_compaction_pid: nil,
     idle_compaction_fp: nil
   ]
 
@@ -290,7 +299,12 @@ defmodule CodingAgent.Core.Session.State do
           checkpoint_warned: boolean(),
           compaction_backoff: non_neg_integer(),
           worker_ref: reference() | nil,
+          worker_pid: pid() | nil,
           worker_from: GenServer.from() | nil,
+          boundary_ref: reference() | nil,
+          boundary_pid: pid() | nil,
+          boundary_from: GenServer.from() | nil,
+          boundary_kind: atom() | term() | nil,
           queued_calls: [tuple()],
           pending_agent: term(),
           pending_model: term(),
@@ -299,6 +313,7 @@ defmodule CodingAgent.Core.Session.State do
           idle_compaction_runner: (State.t() -> {State.t(), boolean()}) | nil,
           cost_module: module() | nil,
           idle_compaction_ref: reference() | nil,
+          idle_compaction_pid: pid() | nil,
           idle_compaction_fp: term()
         }
 
@@ -717,7 +732,12 @@ defmodule CodingAgent.Core.Session.State do
       # turn bookkeeping is process-local: a snapshot must never carry a
       # stale worker ref/queue back into a fresh process
       worker_ref: nil,
+      worker_pid: nil,
       worker_from: nil,
+      boundary_ref: nil,
+      boundary_pid: nil,
+      boundary_from: nil,
+      boundary_kind: nil,
       queued_calls: [],
       pending_agent: :none,
       pending_model: :none,
@@ -727,6 +747,7 @@ defmodule CodingAgent.Core.Session.State do
       # fingerprint must not resurrect, and the test seam is a closure
       idle_compaction_runner: nil,
       idle_compaction_ref: nil,
+      idle_compaction_pid: nil,
       idle_compaction_fp: nil,
       cost_module: nil,
       status: idle_or_interrupted(state),

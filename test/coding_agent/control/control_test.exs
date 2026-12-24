@@ -23,6 +23,14 @@ defmodule CodingAgent.ControlTest do
     end
   end
 
+  defp restart_control_server do
+    if Process.whereis(Server) == nil do
+      _ = Supervisor.restart_child(CodingAgent.Supervisor, Server)
+    end
+
+    :ok
+  end
+
   test "embedded control facade creates, lists, attaches and detaches sessions" do
     root = CodingAgent.TestScope.root!("control-api")
     workspace = Workspace.new(name: "demo@topic", project: "demo", topic: "topic", root: root)
@@ -139,5 +147,88 @@ defmodule CodingAgent.ControlTest do
     send(Server, {:nodedown, node(self())})
     assert wait_until(fn -> not Enum.member?(Server.subscriptions().clients, self()) end)
     assert Server.subscriptions().sessions[session_id] == nil
+  end
+
+  test "concurrent create_session with the same explicit id has one winner" do
+    root = CodingAgent.TestScope.root!("control-race")
+    workspace = Workspace.new(name: "race@topic", project: "race", topic: "topic", root: root)
+    sandbox = Sandbox.from_root(root, id: "local", repo: "race", member: "race", name: "race")
+    id = "control-race-#{System.unique_integer([:positive])}"
+
+    on_exit(fn ->
+      Control.stop_session(id)
+      Store.delete(id)
+    end)
+
+    results =
+      [1, 2]
+      |> Enum.map(fn _ ->
+        Task.async(fn ->
+          Control.create_session(workspace,
+            id: id,
+            sandboxes: [sandbox],
+            model: "openai:gpt-4o",
+            agent: "build",
+            test_mode: true
+          )
+        end)
+      end)
+      |> Task.await_many(5_000)
+
+    winners = Enum.filter(results, &match?({:ok, _}, &1))
+    assert length(winners) == 1
+    assert Enum.count(results, &(&1 == {:error, :exists})) == 1
+    assert {:ok, %{id: ^id}} = hd(winners)
+  end
+
+  test "control server restart loses subscriptions and re-subscribe is idempotent" do
+    session_id = "control-restart-#{System.unique_integer([:positive])}"
+    on_exit(fn -> Control.unsubscribe_all(self()) end)
+    on_exit(fn -> restart_control_server() end)
+
+    assert :ok = Control.subscribe(session_id, self())
+    old_pid = Process.whereis(Server)
+    assert :ok = Supervisor.terminate_child(CodingAgent.Supervisor, Server)
+    assert Process.whereis(Server) == nil
+
+    assert {:ok, new_pid} = Supervisor.restart_child(CodingAgent.Supervisor, Server)
+    assert new_pid != old_pid
+    refute self() in Server.subscriptions().clients
+    refute Map.has_key?(Server.subscriptions().sessions, session_id)
+
+    # The old subscription is gone; clients re-subscribe (idempotently).
+    Events.publish(session_id, {:status_changed, :running})
+    refute_receive {:coding_agent_event, ^session_id, _}, 100
+
+    assert :ok = Control.subscribe(session_id, self())
+    assert :ok = Control.subscribe(session_id, self())
+    Events.publish(session_id, {:status_changed, :running})
+    assert_receive {:coding_agent_event, ^session_id, {:status_changed, :running}}, 200
+    refute_receive {:coding_agent_event, ^session_id, _}, 50
+    assert :ok = Control.unsubscribe(session_id, self())
+  end
+
+  test "detach of another client does not unregister the caller's local event registration" do
+    session_id = "control-detach-#{System.unique_integer([:positive])}"
+    {:ok, _} = Registry.register(CodingAgent.EventRegistry, {Events.key(), session_id}, nil)
+
+    on_exit(fn -> Registry.unregister(CodingAgent.EventRegistry, {Events.key(), session_id}) end)
+
+    client =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    on_exit(fn -> if Process.alive?(client), do: Process.exit(client, :kill) end)
+
+    assert :ok = Control.subscribe(session_id, client)
+    assert :ok = Control.detach(session_id, client)
+    assert [_ | _] = Registry.lookup(CodingAgent.EventRegistry, {Events.key(), session_id})
+    refute client in Server.subscriptions().clients
+
+    assert :ok = Control.detach(session_id, self())
+    assert Registry.lookup(CodingAgent.EventRegistry, {Events.key(), session_id}) == []
   end
 end

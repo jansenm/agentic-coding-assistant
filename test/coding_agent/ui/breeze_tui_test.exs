@@ -602,7 +602,11 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert palette.title =~ "/other:model"
 
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
-    assert Breeze.Test.metadata(session).assigns.session_id == other_id
+
+    assert wait_until(fn ->
+             Breeze.Test.metadata(session).assigns.session_id == other_id
+           end)
+
     assert Breeze.Test.metadata(session).assigns.palette == nil
   end
 
@@ -636,12 +640,21 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     renamed = "picker-renamed-#{suffix}"
     assert {:noreply, "overlay", true} = type(session, renamed)
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
-    assert {:ok, ^renamed} = Store.resolve_id(renamed)
+
+    assert wait_until(fn ->
+             Store.resolve_id(renamed) == {:ok, renamed} and
+               Enum.any?(
+                 Breeze.Test.metadata(session).assigns.entries,
+                 &(&1[:text] =~ "renamed #{target_id}")
+               )
+           end)
+
     assert {:error, :enoent} = Store.resolve_id(target_id)
-    meta = Breeze.Test.metadata(session).assigns
-    assert Enum.any?(meta.entries, &(&1[:text] =~ "renamed #{target_id}"))
-    assert Breeze.Test.metadata(session).assigns.palette.filter == target_id
-    assert Breeze.Test.metadata(session).assigns.palette.items == []
+
+    assert wait_until(fn ->
+             Breeze.Test.metadata(session).assigns.palette.filter == target_id and
+               Breeze.Test.metadata(session).assigns.palette.items == []
+           end)
 
     # the rename happened; the old filter matches nothing, so close and reopen
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
@@ -650,18 +663,24 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     # export the renamed session (md and json)
     open_sessions.(renamed)
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "e")
-    assert File.exists?(Path.join(root, "#{renamed}.md"))
+    assert wait_until(fn -> File.exists?(Path.join(root, "#{renamed}.md")) end)
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "E")
-    assert File.exists?(Path.join(root, "#{renamed}.json"))
+    assert wait_until(fn -> File.exists?(Path.join(root, "#{renamed}.json")) end)
 
     # delete with y confirmation
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "d")
     assert Breeze.Test.metadata(session).assigns.palette.op == {:delete, renamed}
     assert Breeze.Test.render_text!(session) =~ "y confirms"
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "y")
-    assert {:error, :enoent} = Store.resolve_id(renamed)
-    meta = Breeze.Test.metadata(session).assigns
-    assert Enum.any?(meta.entries, &(&1[:text] =~ "deleted session #{renamed}"))
+
+    assert wait_until(fn ->
+             Store.resolve_id(renamed) == {:error, :enoent} and
+               Enum.any?(
+                 Breeze.Test.metadata(session).assigns.entries,
+                 &(&1[:text] =~ "deleted session #{renamed}")
+               )
+           end)
+
     assert Breeze.Test.metadata(session).assigns.palette.op == nil
 
     # new session from the picker closes it and switches
@@ -670,6 +689,11 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     old_sid = Breeze.Test.metadata(session).assigns.session_id
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "n")
+
+    assert wait_until(fn ->
+             Breeze.Test.metadata(session).assigns.session_id != old_sid
+           end)
+
     meta = Breeze.Test.metadata(session).assigns
     assert meta.palette == nil
     assert meta.session_id != old_sid
@@ -1336,6 +1360,77 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     output = collect_until("", "Message the agent", 2_000)
     assert BackBreeze.Utils.strip_escape_chars(output) =~ "○ idle"
+  end
+
+  test "a crashed async UI task is reported and removed from supervision" do
+    runner = fn state ->
+      receive do
+        :release -> {state, {:ok, state}}
+      after
+        10_000 -> {state, {:error, :never_released}}
+      end
+    end
+
+    {session, _sid} = start_breeze(test_mode: false, turn_runner: runner)
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "run")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn -> map_size(Breeze.Test.metadata(session).assigns.ui_tasks) == 1 end)
+    [{_ref, {:run, task_pid}}] = Map.to_list(Breeze.Test.metadata(session).assigns.ui_tasks)
+    Process.exit(task_pid, :kill)
+
+    assert wait_until(fn ->
+             meta = Breeze.Test.metadata(session).assigns
+
+             meta.ui_tasks == %{} and
+               Enum.any?(meta.entries, &(&1[:text] =~ "could not start the turn"))
+           end)
+  end
+
+  test "stopping the view terminates its running UI tasks" do
+    runner = fn state ->
+      receive do
+        :release -> {state, {:ok, state}}
+      after
+        10_000 -> {state, {:error, :never_released}}
+      end
+    end
+
+    {session, _sid} = start_breeze(test_mode: false, turn_runner: runner)
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "run")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn -> map_size(Breeze.Test.metadata(session).assigns.ui_tasks) == 1 end)
+    [{_ref, {_kind, task_pid}}] = Map.to_list(Breeze.Test.metadata(session).assigns.ui_tasks)
+    assert Process.alive?(task_pid)
+
+    Breeze.Test.stop(session)
+    assert wait_until(fn -> not Process.alive?(task_pid) end)
+  end
+
+  test "/undo runs asynchronously and reports its result" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/undo")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "undoing"))
+
+    assert wait_until(fn ->
+             meta = Breeze.Test.metadata(session).assigns
+
+             meta.ui_tasks == %{} and
+               Enum.any?(meta.entries, &(&1[:text] =~ "nothing to undo"))
+           end)
   end
 
   defp flush_terminal do

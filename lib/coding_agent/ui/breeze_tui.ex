@@ -85,7 +85,13 @@ defmodule CodingAgent.UI.BreezeTui do
       stop_armed_at: 0,
       quit_confirm?: false,
       quit_armed_at: 0,
-      test_mode?: test_mode?
+      test_mode?: test_mode?,
+      # Per-view task supervision (OTP review finding 5): every async
+      # Session/Store/Export action runs as a monitored task under this
+      # supervisor; it is stopped when the view process ends, taking the
+      # view's background work with it.
+      task_supervisor: start_view_task_supervisor(),
+      ui_tasks: %{}
     }
 
     term =
@@ -99,6 +105,60 @@ defmodule CodingAgent.UI.BreezeTui do
     end
 
     {:ok, term}
+  end
+
+  # Start a per-view Task.Supervisor linked to this view process. A link to
+  # a normal GenServer.stop is ignored by the supervisor, so a tiny watcher
+  # stops it when the view ends normally; an abnormal view exit kills it
+  # through the link (OTP review finding 5).
+  defp start_view_task_supervisor do
+    {:ok, supervisor} = Task.Supervisor.start_link()
+    view = self()
+
+    spawn(fn ->
+      view_ref = Process.monitor(view)
+      supervisor_ref = Process.monitor(supervisor)
+
+      receive do
+        {:DOWN, ^view_ref, :process, ^view, _reason} ->
+          stop_view_task_supervisor(supervisor)
+
+        {:DOWN, ^supervisor_ref, :process, ^supervisor, _reason} ->
+          :ok
+      end
+    end)
+
+    supervisor
+  end
+
+  defp stop_view_task_supervisor(supervisor) do
+    if Process.alive?(supervisor), do: Supervisor.stop(supervisor, :shutdown)
+    :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp run_ui_task(term, kind, fun) when is_function(fun, 0) do
+    task = Task.Supervisor.async_nolink(term.assigns.task_supervisor, fun)
+    track_ui_task(term, task, kind)
+  end
+
+  defp track_ui_task(term, task, kind) do
+    update_in_assigns(term, fn assigns ->
+      tasks = Map.get(assigns, :ui_tasks, %{})
+      Map.put(assigns, :ui_tasks, Map.put(tasks, task.ref, {kind, task.pid}))
+    end)
+  end
+
+  defp untrack_ui_task(term, ref) do
+    update_in_assigns(term, fn assigns ->
+      tasks =
+        assigns
+        |> Map.get(:ui_tasks, %{})
+        |> Map.delete(ref)
+
+      Map.put(assigns, :ui_tasks, tasks)
+    end)
   end
 
   @impl true
@@ -598,6 +658,141 @@ defmodule CodingAgent.UI.BreezeTui do
 
   def handle_info({:__file_list__, _ref, _result}, term), do: {:noreply, term}
 
+  # -- Async UI task supervision (OTP review finding 5) ----------------------
+
+  def handle_info({ref, _result}, %{assigns: %{ui_tasks: tasks}} = term)
+      when is_map_key(tasks, ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, untrack_ui_task(term, ref)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{assigns: %{ui_tasks: tasks}} = term)
+      when is_map_key(tasks, ref) do
+    {kind, _pid} = Map.fetch!(tasks, ref)
+    term = untrack_ui_task(term, ref)
+    {:noreply, ui_task_failed(term, kind, reason)}
+  end
+
+  def handle_info({:__undo_done__, result}, term) do
+    note =
+      case result do
+        {:ok, 0} -> "· undone — no earlier checkpoint left"
+        {:ok, n} -> "· undone — #{n} earlier checkpoint(s) left"
+        {:error, :nothing_to_undo} -> "· nothing to undo"
+        {:error, :busy} -> "· cannot undo while a turn runs"
+        {:error, reason} -> "· undo failed: #{inspect(reason)}"
+      end
+
+    {:noreply, term |> append_entry(%{role: :info, text: note}) |> focus_composer()}
+  end
+
+  def handle_info({:__export_done__, id, result}, term) do
+    note =
+      case result do
+        {:ok, path} -> "· exported #{id} → #{path}"
+        {:error, reason} -> "· export failed: #{inspect(reason)}"
+      end
+
+    {:noreply, term |> append_entry(%{role: :info, text: note})}
+  end
+
+  def handle_info({:__session_renamed__, id, result}, term) do
+    case result do
+      {:ok, renamed} ->
+        palette = term.assigns.palette
+
+        term =
+          term
+          |> append_entry(%{role: :info, text: "· renamed #{id} → #{renamed}"})
+          |> then(fn t ->
+            if palette, do: reload_session_palette(t, palette), else: t
+          end)
+
+        {:noreply, term}
+
+      {:error, :running} ->
+        {:noreply,
+         term
+         |> append_entry(%{role: :info, text: "· cannot rename a running session"})
+         |> focus_composer()}
+
+      {:error, reason} ->
+        {:noreply,
+         term
+         |> append_entry(%{role: :info, text: "· rename failed: #{inspect(reason)}"})
+         |> focus_composer()}
+    end
+  end
+
+  def handle_info({:__session_deleted__, id, result}, term) do
+    case result do
+      :ok ->
+        palette = term.assigns.palette
+
+        term =
+          term
+          |> append_entry(%{role: :info, text: "· deleted session #{id}"})
+          |> then(fn t ->
+            if palette, do: reload_session_palette(t, palette), else: t
+          end)
+
+        {:noreply, term}
+
+      {:error, reason} ->
+        {:noreply,
+         term
+         |> append_entry(%{role: :info, text: "· delete failed: #{inspect(reason)}"})
+         |> focus_composer()}
+    end
+  end
+
+  def handle_info({:__new_session_started__, result}, term) do
+    case result do
+      {:ok, state} ->
+        {:noreply, switch_to_session(term, state, "· new session #{state.id}")}
+
+      {:error, :current_state_unavailable} ->
+        {:noreply,
+         term
+         |> append_entry(%{
+           role: :info,
+           text: "· cannot start a new session: current state unavailable"
+         })
+         |> focus_composer()}
+
+      {:error, :state_failed} ->
+        {:noreply,
+         term
+         |> append_entry(%{
+           role: :info,
+           text: "· new session started but state failed"
+         })
+         |> focus_composer()}
+
+      {:error, reason} ->
+        {:noreply,
+         term
+         |> append_entry(%{role: :info, text: "· new session failed: #{inspect(reason)}"})
+         |> focus_composer()}
+    end
+  end
+
+  def handle_info({:__session_switched__, id, result}, term) do
+    case result do
+      {:ok, state} ->
+        {:noreply, switch_to_session(term, state, "· switched to session #{state.id}")}
+
+      {:error, reason} ->
+        {:noreply,
+         term
+         |> append_entry(%{
+           role: :info,
+           text: "· could not load session #{id}: #{error_text(reason)}"
+         })
+         |> focus_composer()}
+    end
+  end
+
   def handle_info(_msg, term), do: {:noreply, term}
 
   # -- Actions -----------------------------------------------------------------
@@ -639,12 +834,10 @@ defmodule CodingAgent.UI.BreezeTui do
         else
           parent = self()
 
-          Task.start(fn ->
+          run_ui_task(term, :run, fn ->
             result = Session.run(session_id, text)
             send(parent, {:__ran__, result})
           end)
-
-          term
         end
     end
   end
@@ -675,16 +868,16 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp run_command(term, %{action: :undo}, _args) do
-    note =
-      case Session.undo(term.assigns.session_id) do
-        {:ok, 0} -> "· undone — no earlier checkpoint left"
-        {:ok, n} -> "· undone — #{n} earlier checkpoint(s) left"
-        {:error, :nothing_to_undo} -> "· nothing to undo"
-        {:error, :busy} -> "· cannot undo while a turn runs"
-        {:error, reason} -> "· undo failed: #{inspect(reason)}"
-      end
+    session_id = term.assigns.session_id
+    parent = self()
 
-    term |> append_entry(%{role: :info, text: note}) |> focus_composer()
+    term
+    |> run_ui_task(:undo, fn ->
+      result = Session.undo(session_id)
+      send(parent, {:__undo_done__, result})
+    end)
+    |> append_entry(%{role: :info, text: "· undoing…"})
+    |> focus_composer()
   end
 
   defp run_command(term, %{action: :compact}, _args) do
@@ -1146,20 +1339,19 @@ defmodule CodingAgent.UI.BreezeTui do
         |> append_entry(%{role: :info, text: "· cannot rename a running session"})
 
       true ->
-        case Store.rename(id, new_id) do
-          {:ok, renamed} ->
-            palette = %{palette | op: nil}
+        parent = self()
 
-            term
-            |> assign(palette: palette)
-            |> reload_session_palette(palette)
-            |> append_entry(%{role: :info, text: "· renamed #{id} → #{renamed}"})
+        term
+        |> assign(palette: %{palette | op: nil})
+        |> run_ui_task(:rename, fn ->
+          result =
+            cond do
+              match?({:ok, _}, Session.state(id)) -> {:error, :running}
+              true -> Store.rename(id, new_id)
+            end
 
-          {:error, reason} ->
-            term
-            |> assign(palette: %{palette | op: nil})
-            |> append_entry(%{role: :info, text: "· rename failed: #{inspect(reason)}"})
-        end
+          send(parent, {:__session_renamed__, id, result})
+        end)
     end
   end
 
@@ -1169,14 +1361,16 @@ defmodule CodingAgent.UI.BreezeTui do
       |> assign(palette: %{palette | op: nil})
       |> append_entry(%{role: :info, text: "· cannot delete the active session"})
     else
-      Session.stop(id)
-      :ok = Store.delete(id)
+      parent = self()
       palette = %{palette | op: nil, index: 0}
 
       term
       |> assign(palette: palette)
-      |> reload_session_palette(palette)
-      |> append_entry(%{role: :info, text: "· deleted session #{id}"})
+      |> run_ui_task(:delete, fn ->
+        Session.stop(id)
+        result = Store.delete(id)
+        send(parent, {:__session_deleted__, id, result})
+      end)
     end
   end
 
@@ -1186,15 +1380,16 @@ defmodule CodingAgent.UI.BreezeTui do
         term
 
       %{id: id} ->
-        root = session_palette_root(id, palette)
+        parent = self()
+        palette = Map.put(palette, :op, nil)
 
-        case write_export(id, format, root) do
-          {:ok, path} ->
-            append_entry(term, %{role: :info, text: "· exported #{id} → #{path}"})
-
-          {:error, reason} ->
-            append_entry(term, %{role: :info, text: "· export failed: #{inspect(reason)}"})
-        end
+        term
+        |> assign(palette: palette)
+        |> run_ui_task({:export, id}, fn ->
+          root = session_palette_root(id, palette)
+          result = write_export(id, format, root)
+          send(parent, {:__export_done__, id, result})
+        end)
     end
   end
 
@@ -1375,18 +1570,15 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp export_session(term, format) do
     id = term.assigns.session_id
+    root = term.assigns.workspace_root
+    parent = self()
 
-    case write_export(id, format, term.assigns.workspace_root) do
-      {:ok, path} ->
-        term
-        |> append_entry(%{role: :info, text: "· exported #{id} → #{path}"})
-        |> focus_composer()
-
-      {:error, reason} ->
-        term
-        |> append_entry(%{role: :info, text: "· export failed: #{inspect(reason)}"})
-        |> focus_composer()
-    end
+    term
+    |> run_ui_task({:export, id}, fn ->
+      result = write_export(id, format, root)
+      send(parent, {:__export_done__, id, result})
+    end)
+    |> focus_composer()
   end
 
   defp write_export(id, format, workspace_root) do
@@ -1414,25 +1606,31 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp start_new_session(term) do
-    state = current_state(term)
+    parent = self()
 
-    cond do
-      is_nil(state) ->
-        term
-        |> append_entry(%{
-          role: :info,
-          text: "· cannot start a new session: current state unavailable"
-        })
-        |> focus_composer()
+    current_id = term.assigns.session_id
+    workspace_root = term.assigns.workspace_root
+    model = term.assigns.model
+    agent = term.assigns.agent
+    test_mode? = term.assigns.test_mode?
 
-      true ->
+    run_ui_task(term, :new_session, fn ->
+      result =
+        start_new_session_result(current_id, workspace_root, model, agent, test_mode?)
+
+      send(parent, {:__new_session_started__, result})
+    end)
+  end
+
+  defp start_new_session_result(current_id, workspace_root, model_fallback, agent, test_mode?) do
+    case Session.state(current_id) do
+      {:ok, state} ->
         workspace =
           State.workspace(state) ||
-            Workspace.from_root(term.assigns.workspace_root || File.cwd!())
+            Workspace.from_root(workspace_root || File.cwd!())
 
         sandboxes = State.sandboxes(state)
-        model = term.assigns.model || Map.get(state, :model)
-
+        model = model_fallback || Map.get(state, :model)
         new_id = Session.new_id()
 
         session_opts = [
@@ -1440,31 +1638,24 @@ defmodule CodingAgent.UI.BreezeTui do
           workspace: workspace,
           sandboxes: sandboxes,
           model: model,
-          agent: term.assigns.agent,
+          agent: agent,
           interactive: true,
-          test_mode: term.assigns.test_mode?
+          test_mode: test_mode?
         ]
 
         case Session.Supervisor.start_session(session_opts) do
           {:ok, _pid} ->
             case Session.state(new_id) do
-              {:ok, new_state} ->
-                switch_to_session(term, new_state, "· new session #{new_id}")
-
-              {:error, reason} ->
-                term
-                |> append_entry(%{
-                  role: :info,
-                  text: "· new session started but state failed: #{error_text(reason)}"
-                })
-                |> focus_composer()
+              {:ok, new_state} -> {:ok, new_state}
+              {:error, _reason} -> {:error, :state_failed}
             end
 
           {:error, reason} ->
-            term
-            |> append_entry(%{role: :info, text: "· new session failed: #{inspect(reason)}"})
-            |> focus_composer()
+            {:error, reason}
         end
+
+      {:error, _reason} ->
+        {:error, :current_state_unavailable}
     end
   end
 
@@ -1472,18 +1663,16 @@ defmodule CodingAgent.UI.BreezeTui do
     if id == term.assigns.session_id do
       focus_composer(term)
     else
-      case ensure_live_session(id, term.assigns.test_mode?) do
-        {:ok, state} ->
-          switch_to_session(term, state, "· switched to session #{id}")
+      parent = self()
+      test_mode? = term.assigns.test_mode?
 
-        {:error, reason} ->
-          term
-          |> append_entry(%{
-            role: :info,
-            text: "· could not load session #{id}: #{error_text(reason)}"
-          })
-          |> focus_composer()
-      end
+      term
+      |> run_ui_task(:switch_session, fn ->
+        result = ensure_live_session(id, test_mode?)
+        send(parent, {:__session_switched__, id, result})
+      end)
+      |> append_entry(%{role: :info, text: "· loading session #{id}…"})
+      |> focus_composer()
     end
   end
 
@@ -1781,8 +1970,8 @@ defmodule CodingAgent.UI.BreezeTui do
     parent = self()
     scope = file_scope(term)
 
-    {:ok, pid} =
-      Task.start(fn ->
+    task =
+      Task.Supervisor.async_nolink(term.assigns.task_supervisor, fn ->
         send(parent, {:__file_list__, ref, ListFiles.list(scope)})
       end)
 
@@ -1793,12 +1982,13 @@ defmodule CodingAgent.UI.BreezeTui do
       matches: [],
       index: 0,
       ref: ref,
-      pid: pid,
+      pid: task.pid,
       base: base,
       original: original
     }
 
     term
+    |> track_ui_task(task, {:file_list, ref})
     |> assign(file_popup: popup, composer: base)
     |> focus_overlay()
   end
@@ -1927,12 +2117,13 @@ defmodule CodingAgent.UI.BreezeTui do
       parent = self()
       session_id = term.assigns.session_id
 
-      Task.start(fn ->
+      term
+      |> run_ui_task(:decide, fn ->
         result = Session.decide(session_id, decisions)
         send(parent, {:__decided__, result})
       end)
-
-      term |> assign(pending: [], status: :running) |> focus_composer()
+      |> assign(pending: [], status: :running)
+      |> focus_composer()
     end
   end
 
@@ -1950,19 +2141,22 @@ defmodule CodingAgent.UI.BreezeTui do
     choice = if decision == :yes, do: :continue, else: :stop
     session_id = term.assigns.session_id
 
-    unless term.assigns.test_mode? do
-      parent = self()
+    term =
+      if term.assigns.test_mode? do
+        term
+      else
+        parent = self()
 
-      Task.start(fn ->
-        result =
-          case Session.budget_decision(session_id, choice) do
-            {:ok, session_state} -> {:ok, session_state.status}
-            {:error, reason} -> {:error, reason}
-          end
+        run_ui_task(term, :budget, fn ->
+          result =
+            case Session.budget_decision(session_id, choice) do
+              {:ok, session_state} -> {:ok, session_state.status}
+              {:error, reason} -> {:error, reason}
+            end
 
-        send(parent, {:__budget_decided__, result})
-      end)
-    end
+          send(parent, {:__budget_decided__, result})
+        end)
+      end
 
     term |> assign(budget_prompt: nil, status: :running) |> focus_composer()
   end
@@ -1973,19 +2167,22 @@ defmodule CodingAgent.UI.BreezeTui do
     choice = if decision == :yes, do: :continue, else: :reject
     session_id = term.assigns.session_id
 
-    unless term.assigns.test_mode? do
-      parent = self()
+    term =
+      if term.assigns.test_mode? do
+        term
+      else
+        parent = self()
 
-      Task.start(fn ->
-        result =
-          case Session.doom_decision(session_id, choice) do
-            {:ok, session_state} -> {:ok, session_state.status}
-            {:error, reason} -> {:error, reason}
-          end
+        run_ui_task(term, :doom, fn ->
+          result =
+            case Session.doom_decision(session_id, choice) do
+              {:ok, session_state} -> {:ok, session_state.status}
+              {:error, reason} -> {:error, reason}
+            end
 
-        send(parent, {:__doom_decided__, result})
-      end)
-    end
+          send(parent, {:__doom_decided__, result})
+        end)
+      end
 
     term |> assign(doom_prompt: nil, status: :running) |> focus_composer()
   end
@@ -2157,17 +2354,20 @@ defmodule CodingAgent.UI.BreezeTui do
     session_id = term.assigns.session_id
     parent = self()
 
-    unless term.assigns.test_mode? do
-      Task.start(fn ->
-        result =
-          case Session.answer_question(session_id, answers) do
-            {:ok, session_state} -> {:ok, session_state.status}
-            {:error, reason} -> {:error, reason}
-          end
+    term =
+      if term.assigns.test_mode? do
+        term
+      else
+        run_ui_task(term, :question, fn ->
+          result =
+            case Session.answer_question(session_id, answers) do
+              {:ok, session_state} -> {:ok, session_state.status}
+              {:error, reason} -> {:error, reason}
+            end
 
-        send(parent, {:__question_answered__, result})
-      end)
-    end
+          send(parent, {:__question_answered__, result})
+        end)
+      end
 
     term
     |> assign(question_prompt: nil, question_state: nil, status: :running)
@@ -2217,6 +2417,48 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp truthy?(value), do: value in [true, "true"]
+
+  defp ui_task_failed(term, :run, reason),
+    do: fail_async(term, "could not start the turn", reason)
+
+  defp ui_task_failed(term, :decide, reason),
+    do: fail_async(term, "decision failed", reason)
+
+  defp ui_task_failed(term, :budget, reason),
+    do: fail_async(term, "budget answer failed", reason)
+
+  defp ui_task_failed(term, :doom, reason),
+    do: fail_async(term, "doom answer failed", reason)
+
+  defp ui_task_failed(term, :question, reason),
+    do: fail_async(term, "answer failed", reason)
+
+  defp ui_task_failed(term, {:file_list, token}, reason) do
+    case term.assigns.file_popup do
+      %{ref: ^token} = popup ->
+        term
+        |> assign(file_popup: nil, composer: popup.original)
+        |> append_entry(%{role: :info, text: "· " <> error_text(reason)})
+        |> focus_composer()
+
+      _ ->
+        term
+    end
+  end
+
+  defp ui_task_failed(term, kind, reason) do
+    label =
+      case kind do
+        {:export, _id} -> "export"
+        other when is_atom(other) -> Atom.to_string(other)
+        _ -> "operation"
+      end
+
+    term
+    |> touch()
+    |> append_entry(%{role: :info, text: "· #{label} failed: #{error_text(reason)}"})
+    |> focus_composer()
+  end
 
   defp fail_async(term, label, reason) do
     term =

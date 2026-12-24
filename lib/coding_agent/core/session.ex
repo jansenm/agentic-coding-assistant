@@ -56,6 +56,7 @@ defmodule CodingAgent.Core.Session do
   alias CodingAgent.Core.Events
   alias CodingAgent.Core.Interrupt
   alias CodingAgent.Core.Permissions
+  alias CodingAgent.Core.TaskGuard
   alias CodingAgent.Core.ToolCall
   alias CodingAgent.Core.Tools
   alias CodingAgent.Core.Workspace
@@ -938,6 +939,7 @@ defmodule CodingAgent.Core.Session do
       )
 
     state = note_dropped_todos(state, dropped_todos)
+    guard_session_interrupt(id)
 
     if state.depth == 0 do
       case WriterLock.set_owners(state.id, State.sandbox_roots(state), self()) do
@@ -1335,43 +1337,49 @@ defmodule CodingAgent.Core.Session do
   @impl true
   def handle_call(:state, _from, state), do: {:reply, {:ok, state}, state}
 
-  # Move/Fork (phase 04 step 4): boundary verbs handled in the session
-  # process so a live session's state and writer lock update atomically.
-  def handle_call({:move, opts}, _from, state) do
-    case Transition.move(state, opts) do
-      {:ok, new_state, meta} ->
-        persist(new_state)
+  # Move/Fork (phase 04 step 4): boundary verbs. The git/config work runs
+  # in a supervised boundary task (OTP review finding 2) so state/1 and
+  # other calls keep answering; the state/lock application stays in the
+  # session process when the task reports back.
+  def handle_call({:move, _opts}, _from, %{worker_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, {:error, :busy}, state}
 
-        if new_state.persist? do
-          note = "· moved to #{meta.workspace || meta.workspace_root} (#{meta.to_binding_id})"
-          _ = Store.append_display(new_state.id, :info, note)
-        end
+  def handle_call({:move, _opts}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, {:error, :busy}, state}
 
-        broadcast(new_state, {:binding_changed, meta})
-        {:reply, {:ok, new_state}, new_state}
+  def handle_call({:move, opts}, from, state) do
+    case Transition.boundary(state) do
+      :ok ->
+        session = self()
+
+        spawn_boundary(state, from, :move, fn snapshot ->
+          Transition.move(snapshot, Keyword.put(opts, :lock_owner, session))
+        end)
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
     end
   end
 
-  def handle_call({:fork, opts}, _from, state) do
-    case Transition.fork(state, opts) do
-      {:ok, fork_state, _meta} ->
-        case ensure_new_session_id(fork_state.id) do
-          :ok ->
-            case persist_fork(fork_state, state.id) do
-              {:ok, live} ->
-                {:reply, {:ok, live}, state}
+  def handle_call({:fork, _opts}, _from, %{worker_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, {:error, :busy}, state}
 
-              {:error, reason} ->
-                {:reply, {:error, reason}, state}
-            end
+  def handle_call({:fork, _opts}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, {:error, :busy}, state}
 
-          {:error, reason} ->
-            _ = WriterLock.release(fork_state.id)
-            {:reply, {:error, reason}, state}
-        end
+  def handle_call({:fork, opts}, from, state) do
+    case Transition.boundary(state) do
+      :ok ->
+        session = self()
+        source_id = state.id
+
+        spawn_boundary(state, from, :fork, fn snapshot ->
+          run_fork(snapshot, opts, session, source_id)
+        end)
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -1387,22 +1395,14 @@ defmodule CodingAgent.Core.Session do
       when is_reference(ref),
       do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:undo, opts}, _from, state) do
-    case undo_sandboxes(state, opts) do
-      {{:ok_count, n}, state} ->
-        persist(state)
-        {:reply, {:ok, n}, state}
+  def handle_call({:undo, _opts}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, {:error, :busy}, state}
 
-      {{:undo_partial, report}, state} ->
-        persist(state)
-        {:reply, {:error, {:undo_partial, report}}, state}
-
-      {{:error, reason}, state} ->
-        {:reply, {:error, reason}, state}
-
-      {reason, state} ->
-        {:reply, {:error, reason}, state}
-    end
+  def handle_call({:undo, opts}, from, state) do
+    # Checkpoint restore shells out to confined git: run it as a supervised
+    # boundary task so the session stays responsive (OTP review 2).
+    spawn_boundary(state, from, :undo, fn snapshot -> undo_sandboxes(snapshot, opts) end)
   end
 
   # Manual `/compact` / ctrl-x c (ADR 037): summarize now regardless of
@@ -1416,6 +1416,10 @@ defmodule CodingAgent.Core.Session do
   def handle_call(:compact, _from, %{status: status} = state) when status != :idle,
     do: {:reply, :turn_running, state}
 
+  def handle_call(:compact, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, :turn_running, state}
+
   def handle_call(:compact, _from, %{idle_compaction_ref: ref} = state)
       when is_reference(ref),
       do: {:reply, :already_compacting, state}
@@ -1423,9 +1427,10 @@ defmodule CodingAgent.Core.Session do
   def handle_call(:compact, _from, state) do
     if Compactor.can_compact?(state) do
       fp = context_fingerprint(state)
-      ref = spawn_compaction(state, :user)
+      {ref, pid} = spawn_compaction(state, :user)
 
-      {:reply, :started, %{state | idle_compaction_ref: ref, idle_compaction_fp: fp}}
+      {:reply, :started,
+       %{state | idle_compaction_ref: ref, idle_compaction_pid: pid, idle_compaction_fp: fp}}
     else
       {:reply, :nothing, state}
     end
@@ -1500,11 +1505,13 @@ defmodule CodingAgent.Core.Session do
     end
   end
 
-  def handle_call(:subscribe, {pid, _}, state) do
-    # registry registration happened in the caller (see subscribe/1);
-    # the monitor lets the session drop dead subscribers
-    monitor = Process.monitor(pid)
-    {:reply, :ok, %{state | subscribers: [monitor | state.subscribers]}}
+  def handle_call(:subscribe, _from, state) do
+    # Event delivery goes through EventRegistry, which removes a dead
+    # registrant itself. The old per-call Process.monitor/1 accumulated
+    # duplicate monitors on every re-subscribe and unsubscribe never
+    # removed them (OTP review finding 8), so the session keeps no
+    # subscriber monitors at all.
+    {:reply, :ok, state}
   end
 
   # A turn is ALREADY in flight: queue instead of running inline. This
@@ -1514,6 +1521,10 @@ defmodule CodingAgent.Core.Session do
       when is_reference(ref) do
     {:noreply, %{state | queued_calls: state.queued_calls ++ [{:run, from, prompt}]}}
   end
+
+  def handle_call({:run, _prompt}, _from, %{boundary_ref: ref} = state)
+      when is_reference(ref),
+      do: {:reply, {:error, :busy}, state}
 
   def handle_call({:run, prompt}, from, state) do
     {:noreply, start_run(state, from, prompt)}
@@ -1593,12 +1604,12 @@ defmodule CodingAgent.Core.Session do
       {state, _result} = wrap_up(state, budget)
       {:reply, {:ok, state}, state}
     else
-      ref =
+      task =
         spawn_turn(state, fn snapshot ->
           wrap_up(snapshot, budget)
         end)
 
-      {:noreply, %{state | worker_ref: ref, worker_from: from}}
+      {:noreply, book_worker(state, from, task)}
     end
   end
 
@@ -1613,12 +1624,12 @@ defmodule CodingAgent.Core.Session do
       {state, _result} = run_round(state, calls)
       {:reply, {:ok, state}, state}
     else
-      ref =
+      task =
         spawn_turn(state, fn snapshot ->
           run_round(snapshot, calls)
         end)
 
-      {:noreply, %{state | worker_ref: ref, worker_from: from}}
+      {:noreply, book_worker(state, from, task)}
     end
   end
 
@@ -1637,8 +1648,8 @@ defmodule CodingAgent.Core.Session do
       {state, _result} = run_round(state, calls)
       {:reply, {:ok, state}, state}
     else
-      ref = spawn_turn(state, fn snapshot -> run_round(snapshot, calls) end)
-      {:noreply, %{state | worker_ref: ref, worker_from: from}}
+      task = spawn_turn(state, fn snapshot -> run_round(snapshot, calls) end)
+      {:noreply, book_worker(state, from, task)}
     end
   end
 
@@ -1659,8 +1670,8 @@ defmodule CodingAgent.Core.Session do
       {state, _result} = steer_round(state, calls, reason)
       {:reply, {:ok, state}, state}
     else
-      ref = spawn_turn(state, fn snapshot -> steer_round(snapshot, calls, reason) end)
-      {:noreply, %{state | worker_ref: ref, worker_from: from}}
+      task = spawn_turn(state, fn snapshot -> steer_round(snapshot, calls, reason) end)
+      {:noreply, book_worker(state, from, task)}
     end
   end
 
@@ -1686,8 +1697,8 @@ defmodule CodingAgent.Core.Session do
       {state, _result} = execute_round(state, calls, results)
       {:reply, {:ok, state}, state}
     else
-      ref = spawn_turn(state, fn snapshot -> execute_round(snapshot, calls, results) end)
-      {:noreply, %{state | worker_ref: ref, worker_from: from}}
+      task = spawn_turn(state, fn snapshot -> execute_round(snapshot, calls, results) end)
+      {:noreply, book_worker(state, from, task)}
     end
   end
 
@@ -1930,23 +1941,34 @@ defmodule CodingAgent.Core.Session do
   # task started (fingerprint match) — otherwise a new turn/compaction
   # began while the summary ran and the result is stale. Never reply or
   # broadcast idle: the session was already idle.
-  def handle_info({ref, {new_state, _changed?}}, %{idle_compaction_ref: ref} = state)
+  def handle_info({ref, {{new_state, _changed?}, events}}, %{idle_compaction_ref: ref} = state)
       when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    {:noreply, apply_compaction_result(state, new_state)}
+    {:noreply, apply_compaction_result(state, new_state, events)}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{idle_compaction_ref: ref} = state)
       when is_reference(ref) do
     # the compaction task crashed/shut down: drop the handles, keep the
     # context (the hard, pre-call pass still guards the window)
-    {:noreply, %{state | idle_compaction_ref: nil, idle_compaction_fp: nil}}
+    {:noreply,
+     %{state | idle_compaction_ref: nil, idle_compaction_pid: nil, idle_compaction_fp: nil}}
   end
 
-  # A subscribed process died: drop its monitor.
-  def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
-    {:noreply, %{state | subscribers: List.delete(state.subscribers, monitor)}}
+  # A boundary task (undo/move/fork) returned its result.
+  def handle_info({ref, result}, %{boundary_ref: ref} = state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish_boundary(state, result)}
   end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{boundary_ref: ref} = state)
+      when is_reference(ref) do
+    Logger.error("boundary task crashed: #{inspect(reason)}")
+    {:noreply, finish_boundary(state, {:error, {:boundary_task_exit, reason}})}
+  end
+
+  # Subscriber monitors were removed (OTP review finding 8); any other
+  # :DOWN is ignored below.
 
   # The model catalog finished loading (ADR 039). Re-resolve the window if
   # it was provisional (no configured `context_window`): while the catalog
@@ -1963,11 +1985,60 @@ defmodule CodingAgent.Core.Session do
 
   @impl true
   def terminate(_reason, %State{} = state) do
+    # OTP review findings 1/3: a session stop must take its in-flight turn
+    # worker, boundary task and background compaction task down with it,
+    # and clear the interrupt flag/cancel handle. A :kill skips this
+    # callback; each task is also guarded by TaskGuard and the session
+    # guardian below clears a non-normal interrupt.
+    stop_task_pid(state.worker_pid)
+    stop_task_pid(state.boundary_pid)
+    stop_task_pid(state.idle_compaction_pid)
+    Interrupt.clear(state.id)
     WriterLock.release(state.id)
     :ok
   end
 
   def terminate(_reason, _state), do: :ok
+
+  # A session killed with :kill skips terminate/2; this tiny monitor clears
+  # the interrupt flag/cancel handle for a non-normal end (OTP review 1/7).
+  # Normal stops clear synchronously in terminate/2, so a fast resume under
+  # the same id cannot have its fresh flag wiped by a late guardian.
+  defp guard_session_interrupt(id) do
+    session = self()
+
+    spawn(fn ->
+      ref = Process.monitor(session)
+
+      receive do
+        {:DOWN, ^ref, :process, ^session, :normal} ->
+          :ok
+
+        {:DOWN, ^ref, :process, ^session, _reason} ->
+          Interrupt.clear(id)
+          :ok
+      end
+    end)
+
+    :ok
+  end
+
+  defp stop_task_pid(pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+
+      receive do
+        {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+      after
+        1_000 -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp stop_task_pid(_pid), do: :ok
 
   # Re-resolve the window/limits against the now-loaded catalog. A
   # configured window never listens (it always wins), but re-resolving is
@@ -2075,15 +2146,19 @@ defmodule CodingAgent.Core.Session do
     state = begin_run(state, prompt)
     runner = state.turn_runner
 
-    ref =
+    task =
       spawn_turn(state, fn snapshot ->
+        # Single-sandbox checkpointing runs in the worker (OTP review 2):
+        # snapshotting is confined git I/O and must not freeze the session.
+        snapshot = take_turn_checkpoint(snapshot)
+
         case runner do
           nil -> continue_loop(snapshot)
           fun -> fun.(snapshot)
         end
       end)
 
-    %{state | worker_ref: ref, worker_from: from}
+    book_worker(state, from, task)
   end
 
   # Resume a parked turn after decisions. The decisions are applied and
@@ -2091,7 +2166,7 @@ defmodule CodingAgent.Core.Session do
   defp start_decide(state, from, decisions) do
     runner = state.turn_runner
 
-    ref =
+    task =
       spawn_turn(state, fn snapshot ->
         state = resolve_decisions_for(snapshot, decisions)
 
@@ -2101,7 +2176,7 @@ defmodule CodingAgent.Core.Session do
         end
       end)
 
-    %{state | worker_ref: ref, worker_from: from}
+    book_worker(state, from, task)
   end
 
   # The blocking prep that must be visible to `state/1` immediately:
@@ -2117,27 +2192,17 @@ defmodule CodingAgent.Core.Session do
     # aligned with real turns, one entry per user prompt.
     agent = if state.agent, do: state.agent.name, else: nil
 
-    # Single-sandbox compatibility: snapshot the one worktree before the
-    # turn can write anything (ADR 036). Multi-sandbox turns checkpoint
-    # lazily, per sandbox, before the first mutating call in the worker.
+    # Single-sandbox compatibility: the worktree snapshot happens at the
+    # start of the turn worker (see start_run/3), never in the session
+    # process. Multi-sandbox turns checkpoint lazily, per sandbox, before
+    # the first mutating call in the worker.
     state = %{state | checkpointed_sandboxes: []}
-    state = if length(State.sandboxes(state)) <= 1, do: take_checkpoint(state), else: state
 
-    # A new turn invalidates any in-flight background compaction (idle
-    # soft pass or manual /compact): its result would be for a context
-    # that no longer matches (the fingerprint check in
-    # apply_compaction_result discards it anyway), so drop the
-    # monitor here and forget it. The task itself is harmless: async_nolink
-    # and supervised, its messages simply no longer match a clause.
-    state =
-      case state.idle_compaction_ref do
-        ref when is_reference(ref) ->
-          Process.demonitor(ref, [:flush])
-          %{state | idle_compaction_ref: nil, idle_compaction_fp: nil}
-
-        _ ->
-          state
-      end
+    # A new turn cancels any in-flight background compaction (idle soft
+    # pass or manual /compact): its provider call would be for a context
+    # that no longer matches, so stop the task instead of leaving it
+    # running and potentially emitting stale events (OTP review 2/3).
+    state = cancel_idle_compaction(state)
 
     # the loop guard is PER TURN: the counter previously only reset in
     # the debug path, so it accumulated across a session's lifetime —
@@ -2175,6 +2240,10 @@ defmodule CodingAgent.Core.Session do
 
   # Single-sandbox eager compatibility path; multi-sandbox turns use
   # `maybe_checkpoint_calls/2` lazily before a mutating tool call.
+  defp take_turn_checkpoint(state) do
+    if length(State.sandboxes(state)) <= 1, do: take_checkpoint(state), else: state
+  end
+
   defp take_checkpoint(state) do
     case State.sandbox(state) do
       nil ->
@@ -2408,24 +2477,44 @@ defmodule CodingAgent.Core.Session do
 
   defp checkpoint_reason(other), do: inspect(other)
 
-  # Starts the worker under the turn supervisor and returns the monitor
-  # ref. The worker gets a snapshot with the session's runtime
+  # Starts the worker under the turn supervisor and returns {ref, pid}.
+  # The task is guarded by TaskGuard against the session disappearing
+  # (OTP review finding 1): even a :kill of the session stops a blocked
+  # worker. The worker gets a snapshot with the session's runtime
   # bookkeeping stripped (it must never persist a stale worker ref, and
   # it must not carry the queue/pending switches the SESSION owns while
   # the turn runs).
   defp spawn_turn(state, fun) do
     snapshot = worker_snapshot(state)
-    task = Task.Supervisor.async_nolink(task_supervisor(), fn -> fun.(snapshot) end)
-    task.ref
+    session = self()
+
+    task =
+      Task.Supervisor.async_nolink(task_supervisor(), fn ->
+        TaskGuard.guard(self(), session)
+        fun.(snapshot)
+      end)
+
+    {task.ref, task.pid}
+  end
+
+  defp book_worker(state, from, {ref, pid}) do
+    %{state | worker_ref: ref, worker_pid: pid, worker_from: from}
   end
 
   defp task_supervisor do
     case Process.whereis(CodingAgent.Core.Session.TurnTaskSupervisor) do
       nil ->
-        # bare tests without the app tree: lazy, like the compactor's
+        # bare tests without the app tree: lazy, like the compactor's, but
+        # UNLINKED from the first session (OTP review finding 9): a linked
+        # supervisor would die with that session and take other sessions'
+        # workers with it.
         case Task.Supervisor.start_link(name: CodingAgent.Core.Session.TurnTaskSupervisor) do
-          {:ok, _pid} -> CodingAgent.Core.Session.TurnTaskSupervisor
-          {:error, {:already_started, _pid}} -> CodingAgent.Core.Session.TurnTaskSupervisor
+          {:ok, pid} ->
+            Process.unlink(pid)
+            CodingAgent.Core.Session.TurnTaskSupervisor
+
+          {:error, {:already_started, _pid}} ->
+            CodingAgent.Core.Session.TurnTaskSupervisor
         end
 
       pid when is_pid(pid) ->
@@ -2447,7 +2536,12 @@ defmodule CodingAgent.Core.Session do
     %{
       state
       | worker_ref: nil,
+        worker_pid: nil,
         worker_from: nil,
+        boundary_ref: nil,
+        boundary_pid: nil,
+        boundary_from: nil,
+        boundary_kind: nil,
         queued_calls: [],
         pending_agent: :none,
         pending_model: :none,
@@ -2456,6 +2550,7 @@ defmodule CodingAgent.Core.Session do
         # must never carry its ref (the result is adopted by the SESSION,
         # not the worker)
         idle_compaction_ref: nil,
+        idle_compaction_pid: nil,
         idle_compaction_fp: nil,
         # the runner is captured in the worker closure, not the snapshot:
         # a closure must never be persisted
@@ -2479,8 +2574,17 @@ defmodule CodingAgent.Core.Session do
           turn_runner: session.turn_runner,
           subagent_runner: session.subagent_runner,
           cost_module: session.cost_module,
+          idle_compaction_runner: session.idle_compaction_runner,
           worker_ref: nil,
+          worker_pid: nil,
           worker_from: nil,
+          boundary_ref: nil,
+          boundary_pid: nil,
+          boundary_from: nil,
+          boundary_kind: nil,
+          idle_compaction_ref: session.idle_compaction_ref,
+          idle_compaction_pid: session.idle_compaction_pid,
+          idle_compaction_fp: session.idle_compaction_fp,
           queued_calls: session.queued_calls,
           pending_agent: :none,
           pending_model: :none
@@ -2493,6 +2597,137 @@ defmodule CodingAgent.Core.Session do
 
     if session.worker_from, do: GenServer.reply(session.worker_from, reply)
     drain_queue(start_idle_compaction_then_drain(new_state))
+  end
+
+  # -- Boundary tasks (undo/move/fork) --------------------------------------
+
+  defp run_fork(snapshot, opts, session, source_id) do
+    case Transition.fork(snapshot, Keyword.put(opts, :lock_owner, session)) do
+      {:ok, fork_state, _meta} ->
+        case ensure_new_session_id(fork_state.id) do
+          :ok ->
+            persist_fork(fork_state, source_id)
+
+          {:error, reason} ->
+            _ = WriterLock.release(fork_state.id)
+            {:error, reason}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp spawn_boundary(state, from, kind, fun) do
+    snapshot = worker_snapshot(state)
+    session = self()
+
+    task =
+      Task.Supervisor.async_nolink(task_supervisor(), fn ->
+        TaskGuard.guard(self(), session)
+        fun.(snapshot)
+      end)
+
+    {:noreply,
+     %{
+       state
+       | boundary_ref: task.ref,
+         boundary_pid: task.pid,
+         boundary_from: from,
+         boundary_kind: kind
+     }}
+  end
+
+  defp finish_boundary(state, result) do
+    from = state.boundary_from
+    kind = state.boundary_kind
+
+    state = %{
+      state
+      | boundary_ref: nil,
+        boundary_pid: nil,
+        boundary_from: nil,
+        boundary_kind: nil
+    }
+
+    {reply, state} =
+      case {kind, result} do
+        {:undo, {outcome, new_state}} ->
+          new_state = merge_runtime(state, new_state)
+
+          case outcome do
+            {:ok_count, n} ->
+              persist(new_state)
+              {{:ok, n}, new_state}
+
+            {:undo_partial, report} ->
+              persist(new_state)
+              {{:error, {:undo_partial, report}}, new_state}
+
+            {:error, reason} ->
+              {{:error, reason}, state}
+
+            reason ->
+              {{:error, reason}, state}
+          end
+
+        {:move, {:ok, new_state, meta}} ->
+          new_state = merge_runtime(state, new_state)
+          persist(new_state)
+
+          if new_state.persist? do
+            note = "· moved to #{meta.workspace || meta.workspace_root} (#{meta.to_binding_id})"
+            _ = Store.append_display(new_state.id, :info, note)
+          end
+
+          broadcast(new_state, {:binding_changed, meta})
+          {{:ok, new_state}, new_state}
+
+        {:move, {:error, reason}} ->
+          {{:error, reason}, state}
+
+        {:fork, {:ok, live}} ->
+          {{:ok, live}, state}
+
+        {:fork, {:error, reason}} ->
+          {{:error, reason}, state}
+
+        {_kind, {:error, reason}} ->
+          {{:error, reason}, state}
+
+        {_kind, other} ->
+          {{:error, other}, state}
+      end
+
+    if from, do: GenServer.reply(from, reply)
+    state
+  end
+
+  # The task ran on a snapshot (runtime fields stripped). Merge the live
+  # session's process-local fields back so runners/subscribers/queue survive.
+  defp merge_runtime(session, new_state) do
+    %{
+      new_state
+      | subscribers: session.subscribers,
+        id: session.id,
+        worker_ref: session.worker_ref,
+        worker_pid: session.worker_pid,
+        worker_from: session.worker_from,
+        boundary_ref: nil,
+        boundary_pid: nil,
+        boundary_from: nil,
+        boundary_kind: nil,
+        queued_calls: session.queued_calls,
+        pending_agent: session.pending_agent,
+        pending_model: session.pending_model,
+        turn_runner: session.turn_runner,
+        subagent_runner: session.subagent_runner,
+        idle_compaction_runner: session.idle_compaction_runner,
+        cost_module: session.cost_module,
+        idle_compaction_ref: session.idle_compaction_ref,
+        idle_compaction_pid: session.idle_compaction_pid,
+        idle_compaction_fp: session.idle_compaction_fp
+    }
   end
 
   # The idle soft pass must be spawned by the SESSION process (the task
@@ -3333,27 +3568,188 @@ defmodule CodingAgent.Core.Session do
   # kills the caller instead — found in review F1 (a corrupted child
   # context made `summarize/1` raise, taking the parent's turn worker
   # down and leaving the session failed with no summary).
+  defp run_subagents(_state, []), do: []
+
   defp run_subagents(state, task_calls) do
     Enum.each(task_calls, fn _call ->
       Events.publish(state.id, {:tool_started, CodingAgent.Core.Tools.Task.name()})
     end)
 
     cap = CodingAgent.Core.Config.subagent_concurrency(runtime_snapshot(state))
+    indexed = task_calls |> Enum.with_index() |> Enum.map(fn {call, idx} -> {idx, call} end)
 
-    Task.Supervisor.async_stream_nolink(
-      task_supervisor(),
-      task_calls,
-      fn call -> CodingAgent.Core.Session.Subagent.run(state, call) end,
-      max_concurrency: cap,
-      ordered: true,
-      # a child is a whole turn: it may run long, so no wall-clock cap.
-      timeout: :infinity
-    )
-    |> Enum.zip(task_calls)
-    |> Enum.map(fn
-      {{:ok, result}, _call} -> result
-      {{:exit, reason}, call} -> subagent_exit_result(call, reason)
+    # A task-local supervisor, linked to this turn worker: if the worker is
+    # killed, its subagent stream tasks die with it. `run_subagents/2`
+    # explicitly stops the supervisor on the normal return path so it can
+    # never outlive the round (OTP review findings 1/4).
+    {:ok, supervisor} = Task.Supervisor.start_link()
+
+    try do
+      loop_subagent_tasks(state, indexed, %{}, %{}, %{}, cap, supervisor, length(indexed))
+    after
+      stop_temp_supervisor(supervisor)
+    end
+  end
+
+  defp stop_temp_supervisor(supervisor) do
+    if Process.alive?(supervisor), do: Supervisor.stop(supervisor, :normal)
+    :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp loop_subagent_tasks(state, pending, running, results, children, cap, supervisor, total) do
+    cond do
+      Interrupt.requested?(state.id) ->
+        children = drain_subagent_children(children)
+        cancel_subagent_tasks(pending, running, results, children, supervisor, total)
+
+      map_size(results) == total ->
+        Enum.map(0..(total - 1), &Map.fetch!(results, &1))
+
+      true ->
+        {pending, running} = fill_subagent_slots(state, pending, running, cap, supervisor)
+
+        receive do
+          {:subagent_child, idx, child_id} ->
+            children = Map.update(children, idx, [child_id], &[child_id | &1])
+
+            loop_subagent_tasks(
+              state,
+              pending,
+              running,
+              results,
+              children,
+              cap,
+              supervisor,
+              total
+            )
+
+          {ref, result} when is_map_key(running, ref) ->
+            {{idx, _call, _pid}, running} = Map.pop(running, ref)
+            Process.demonitor(ref, [:flush])
+            results = Map.put(results, idx, result)
+            children = Map.delete(children, idx)
+
+            loop_subagent_tasks(
+              state,
+              pending,
+              running,
+              results,
+              children,
+              cap,
+              supervisor,
+              total
+            )
+
+          {:DOWN, ref, :process, _pid, reason} when is_map_key(running, ref) ->
+            {{idx, call, _pid}, running} = Map.pop(running, ref)
+            retire_children(Map.get(children, idx, []))
+            results = Map.put(results, idx, subagent_exit_result(call, reason))
+            children = Map.delete(children, idx)
+
+            loop_subagent_tasks(
+              state,
+              pending,
+              running,
+              results,
+              children,
+              cap,
+              supervisor,
+              total
+            )
+        after
+          100 ->
+            loop_subagent_tasks(
+              state,
+              pending,
+              running,
+              results,
+              children,
+              cap,
+              supervisor,
+              total
+            )
+        end
+    end
+  end
+
+  defp fill_subagent_slots(_state, [], running, _cap, _supervisor), do: {[], running}
+
+  defp fill_subagent_slots(state, pending, running, cap, supervisor)
+       when map_size(running) < cap do
+    [{idx, call} | rest] = pending
+    owner = self()
+
+    task =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        CodingAgent.Core.Session.Subagent.run(state, call,
+          on_started: fn child_id -> send(owner, {:subagent_child, idx, child_id}) end
+        )
+      end)
+
+    running = Map.put(running, task.ref, {idx, call, task.pid})
+    fill_subagent_slots(state, rest, running, cap, supervisor)
+  end
+
+  defp fill_subagent_slots(_state, pending, running, _cap, _supervisor), do: {pending, running}
+
+  defp drain_subagent_children(children) do
+    receive do
+      {:subagent_child, idx, child_id} ->
+        drain_subagent_children(Map.update(children, idx, [child_id], &[child_id | &1]))
+    after
+      0 -> children
+    end
+  end
+
+  defp cancel_subagent_tasks(pending, running, results, children, supervisor, total) do
+    Enum.each(children, fn {_idx, ids} -> retire_children(ids) end)
+
+    Enum.each(running, fn {_ref, {_idx, _call, pid}} ->
+      stop_subagent_task(supervisor, pid)
     end)
+
+    calls =
+      Map.new(pending, fn {idx, call} -> {idx, call} end)
+      |> Map.merge(Map.new(running, fn {_ref, {idx, call, _pid}} -> {idx, call} end))
+
+    results =
+      Enum.reduce(0..(total - 1), results, fn idx, acc ->
+        if Map.has_key?(acc, idx) do
+          acc
+        else
+          Map.put(acc, idx, subagent_exit_result(Map.fetch!(calls, idx), :interrupted))
+        end
+      end)
+
+    Enum.map(0..(total - 1), &Map.fetch!(results, &1))
+  end
+
+  defp stop_subagent_task(supervisor, pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      Task.Supervisor.terminate_child(supervisor, pid)
+    end
+
+    :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp stop_subagent_task(_supervisor, _pid), do: :ok
+
+  defp retire_children([]), do: :ok
+
+  defp retire_children(ids) do
+    Enum.each(ids, fn child_id ->
+      try do
+        CodingAgent.Core.Session.Subagent.retire(child_id)
+      catch
+        _, _ -> :ok
+      end
+    end)
+
+    :ok
   end
 
   defp subagent_exit_result(call, reason) do
@@ -4239,6 +4635,22 @@ defmodule CodingAgent.Core.Session do
     end
   end
 
+  # Cancel the background compaction task and forget its handles. Used
+  # when a new turn begins and on session teardown (OTP review 2/3).
+  defp cancel_idle_compaction(%{idle_compaction_ref: ref} = state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    stop_task_pid(state.idle_compaction_pid)
+
+    %{
+      state
+      | idle_compaction_ref: nil,
+        idle_compaction_pid: nil,
+        idle_compaction_fp: nil
+    }
+  end
+
+  defp cancel_idle_compaction(state), do: state
+
   # -- Background compaction (ADR 037): the idle soft pass and /compact -------
 
   # Start the background soft pass when a turn ends IDLE and the session
@@ -4252,9 +4664,14 @@ defmodule CodingAgent.Core.Session do
       state
     else
       fp = context_fingerprint(state)
-      ref = spawn_compaction(state, :soft)
+      {ref, pid} = spawn_compaction(state, :soft)
 
-      %{state | idle_compaction_ref: ref, idle_compaction_fp: fp}
+      %{
+        state
+        | idle_compaction_ref: ref,
+          idle_compaction_pid: pid,
+          idle_compaction_fp: fp
+      }
     end
   end
 
@@ -4266,14 +4683,21 @@ defmodule CodingAgent.Core.Session do
   defp spawn_compaction(state, mode) do
     snapshot = worker_snapshot(state)
     runner = state.idle_compaction_runner
+    session = self()
 
-    body =
-      case runner do
-        nil -> fn -> default_compact(snapshot, mode) end
-        fun -> fn -> fun.(snapshot) end
-      end
+    body = fn ->
+      TaskGuard.guard(self(), session)
 
-    Task.Supervisor.async_nolink(task_supervisor(), body).ref
+      Compactor.with_deferred_events(fn ->
+        case runner do
+          nil -> default_compact(snapshot, mode)
+          fun -> fun.(snapshot)
+        end
+      end)
+    end
+
+    task = Task.Supervisor.async_nolink(task_supervisor(), body)
+    {task.ref, task.pid}
   end
 
   defp default_compact(state, :soft), do: Compactor.maybe_compact_idle(state)
@@ -4292,16 +4716,23 @@ defmodule CodingAgent.Core.Session do
   # successful compaction resets `last_input_tokens` to the shrunk
   # context's estimate (see Compactor.note_shrunk_context/1), and the
   # sidebar must stop showing the pre-compaction count.
-  defp apply_compaction_result(state, new_state) do
+  defp apply_compaction_result(state, new_state, events) do
     fp = state.idle_compaction_fp
-    state = %{state | idle_compaction_ref: nil, idle_compaction_fp: nil}
+
+    state = %{
+      state
+      | idle_compaction_ref: nil,
+        idle_compaction_pid: nil,
+        idle_compaction_fp: nil
+    }
 
     cond do
       fp == nil ->
         state
 
       context_fingerprint(state) != fp ->
-        # stale: the context changed under the summary; drop it
+        # stale: the context changed under the summary; drop it together
+        # with its deferred events (OTP review finding 3)
         state
 
       true ->
@@ -4313,6 +4744,7 @@ defmodule CodingAgent.Core.Session do
         }
 
         persist(state)
+        Compactor.deliver_events(state, events)
         state
     end
   end

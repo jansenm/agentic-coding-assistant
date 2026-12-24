@@ -102,6 +102,53 @@ defmodule CodingAgent.Core.ExecTest do
     end
   end
 
+  describe "stdin caller death (OTP review finding 6)" do
+    test "killing the caller stops the helper and its OS child", %{profile: profile} do
+      tag = "exec-caller-death-#{System.unique_integer([:positive])}"
+      marker = tmp("#{tag}.marker")
+
+      caller =
+        spawn(fn ->
+          Exec.run(
+            {:shell, "sleep 1; touch #{marker}"},
+            @tmp_root,
+            10,
+            profile,
+            stdin: "x"
+          )
+        end)
+
+      on_exit(fn -> if Process.alive?(caller), do: Process.exit(caller, :kill) end)
+
+      ref = Process.monitor(caller)
+      assert eventually(fn -> os_process_with?(tag) end)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^caller, :killed}, 1_000
+
+      assert eventually(fn -> not os_process_with?(tag) end, 80)
+      Process.sleep(1_200)
+      refute File.exists?(marker)
+    end
+  end
+
+  defp os_process_with?(needle) do
+    {out, _} = System.cmd("ps", ["-eo", "args"], stderr_to_stdout: true)
+    String.contains?(out, needle)
+  end
+
+  defp eventually(fun, tries \\ 100)
+
+  defp eventually(_fun, 0), do: false
+
+  defp eventually(fun, tries) do
+    if fun.() do
+      true
+    else
+      Process.sleep(20)
+      eventually(fun, tries - 1)
+    end
+  end
+
   describe "run/5 env" do
     test "overrides are visible to the child", %{profile: profile} do
       assert {:ok, output, 0} =

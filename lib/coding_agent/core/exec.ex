@@ -179,6 +179,26 @@ defmodule CodingAgent.Core.Exec do
     {pid, mon} =
       spawn_monitor(fn ->
         Process.flag(:trap_exit, true)
+        helper = self()
+
+        # OTP review finding 6: the stdin helper is unlinked so a port
+        # :epipe cannot kill the caller, but it must not outlive the
+        # caller either — a killed turn/session would leave a write or
+        # shell command running to its deadline. The watcher tells the
+        # helper to kill its port when the caller dies.
+        spawn(fn ->
+          caller_ref = Process.monitor(caller)
+          helper_ref = Process.monitor(helper)
+
+          receive do
+            {:DOWN, ^caller_ref, :process, ^caller, _reason} ->
+              send(helper, :exec_caller_down)
+
+            {:DOWN, ^helper_ref, :process, ^helper, _reason} ->
+              :ok
+          end
+        end)
+
         send(caller, {ref, fun.()})
       end)
 
@@ -251,6 +271,10 @@ defmodule CodingAgent.Core.Exec do
   # not O(output).
   defp collect(port, deadline, acc, cut, session_id) do
     receive do
+      :exec_caller_down ->
+        kill(port)
+        {:ok, finish(acc, cut), 1}
+
       {^port, {:data, data}} ->
         case ingest(acc, data) do
           {:ok, acc} ->

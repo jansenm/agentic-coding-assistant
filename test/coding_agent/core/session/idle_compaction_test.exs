@@ -151,8 +151,10 @@ defmodule CodingAgent.Core.Session.IdleCompactionTest do
     assert {:ok, _} = Session.run(id, "hello")
     assert_receive {:idle_started, idle_task}, 1_000
 
-    # change the context while the idle summary is in flight
+    # change the context while the idle summary is in flight: the task is
+    # cancelled, not merely ignored (OTP review finding 3)
     assert {:ok, _} = Session.run(id, "again")
+    assert eventually(fn -> not Process.alive?(idle_task) end)
 
     send(idle_task, :release)
 

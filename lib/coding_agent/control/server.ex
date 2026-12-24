@@ -16,13 +16,23 @@ defmodule CodingAgent.Control.Server do
   remote node (`:nodedown`) drops its subscriptions and unregisters session
   watches that no longer have subscribers. Subscription sets are idempotent,
   so duplicate subscribe calls cannot duplicate events.
+
+  ## Restart / retry contract
+
+  Fan-out state is in this process's GenServer state. If the server is
+  restarted, existing subscriptions are gone; clients that want continuity
+  monitor `CodingAgent.Control.Server` (or detect the missing events) and
+  call `Control.subscribe/2` again — subscriptions are idempotent, so a
+  duplicate subscribe after a reconnect never duplicates events. Node
+  monitoring is armed once when distribution becomes alive, not on every
+  subscribe call.
   """
 
   use GenServer
 
   alias CodingAgent.Core.Events
 
-  defstruct clients: %{}, sessions: %{}, watched: MapSet.new()
+  defstruct clients: %{}, sessions: %{}, watched: MapSet.new(), node_monitoring?: false
 
   # -- Client API -------------------------------------------------------------
 
@@ -57,8 +67,8 @@ defmodule CodingAgent.Control.Server do
 
   @impl true
   def init(nil) do
-    enable_node_monitoring()
-    {:ok, %__MODULE__{}}
+    state = maybe_enable_node_monitoring(%__MODULE__{})
+    {:ok, state}
   end
 
   @impl true
@@ -68,8 +78,8 @@ defmodule CodingAgent.Control.Server do
       |> ensure_client(client_pid)
       |> put_subscription(client_pid, session_id)
       |> ensure_watched(session_id)
+      |> maybe_enable_node_monitoring()
 
-    enable_node_monitoring()
     {:reply, :ok, state}
   end
 
@@ -185,8 +195,13 @@ defmodule CodingAgent.Control.Server do
 
   defp maybe_drop_client(state, client_pid) do
     case Map.get(state.clients, client_pid) do
-      %{sessions: sessions} when map_size(sessions) == 0 -> remove_client(state, client_pid)
-      _ -> state
+      %{sessions: sessions} ->
+        # MapSet is a struct, so map_size/1 is not its element count;
+        # MapSet.size/1 is (OTP review observation: empty clients leaked).
+        if MapSet.size(sessions) == 0, do: remove_client(state, client_pid), else: state
+
+      _ ->
+        state
     end
   end
 
@@ -244,15 +259,19 @@ defmodule CodingAgent.Control.Server do
     :ok
   end
 
-  defp enable_node_monitoring do
+  defp maybe_enable_node_monitoring(%{node_monitoring?: true} = state), do: state
+
+  defp maybe_enable_node_monitoring(state) do
     if Node.alive?() do
       try do
         :net_kernel.monitor_nodes(true)
       catch
         _, _ -> :ok
       end
-    end
 
-    :ok
+      %{state | node_monitoring?: true}
+    else
+      state
+    end
   end
 end

@@ -27,6 +27,9 @@ defmodule CodingAgent.Application do
       {Registry, keys: :unique, name: CodingAgent.Registry},
       {Registry,
        keys: :duplicate, name: CodingAgent.EventRegistry, partitions: System.schedulers_online()},
+      # stable owner of the interrupt flag/cancel ETS table (OTP review 7):
+      # the table survives a restart of the coordinator process
+      CodingAgent.Core.Interrupt.Table,
       CodingAgent.Core.Interrupt,
       # writer ownership per sandbox checkout (phase 04 step 4); the table
       # owner preserves registrations across a WriterLock restart

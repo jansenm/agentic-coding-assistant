@@ -61,19 +61,36 @@ defmodule CodingAgent.Core.Session.Supervisor do
   @doc "Starts a session with the given options; idempotent per session id."
   @spec start_session(keyword()) :: {:ok, pid()} | {:error, term()}
   def start_session(opts) do
-    id = Keyword.fetch!(opts, :id)
-
-    child = %{
-      id: id,
-      start: {CodingAgent.Core.Session, :start_link, [opts]},
-      restart: :temporary
-    }
-
-    case DynamicSupervisor.start_child(__MODULE__, child) do
+    case DynamicSupervisor.start_child(__MODULE__, session_child_spec(opts)) do
       {:ok, pid} -> {:ok, pid}
       {:error, {:already_started, pid}} -> {:ok, pid}
       error -> error
     end
+  end
+
+  @doc """
+  Creates a NEW session, refusing an already-live id with `{:error, :exists}`.
+  Used by Control.create_session for atomic explicit-id reservation: the old
+  check-then-start let two concurrent creates with the same id both succeed
+  (OTP review observation).
+  """
+  @spec start_new_session(keyword()) :: {:ok, pid()} | {:error, term()}
+  def start_new_session(opts) do
+    case DynamicSupervisor.start_child(__MODULE__, session_child_spec(opts)) do
+      {:ok, pid} -> {:ok, pid}
+      {:error, {:already_started, _pid}} -> {:error, :exists}
+      error -> error
+    end
+  end
+
+  defp session_child_spec(opts) do
+    id = Keyword.fetch!(opts, :id)
+
+    %{
+      id: id,
+      start: {CodingAgent.Core.Session, :start_link, [opts]},
+      restart: :temporary
+    }
   end
 
   @impl true
