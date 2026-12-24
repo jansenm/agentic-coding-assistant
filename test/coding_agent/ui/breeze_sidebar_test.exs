@@ -146,6 +146,25 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert index(lines, "tokens in") > 15
   end
 
+  test "renders sandbox badges with branch and read-only state for multi-repo workspaces" do
+    panel =
+      Sidebar.new(
+        workspace: "demo@topic",
+        sandboxes: [
+          %{id: "alpha", repo: "alpha", branch: "main", read_only: false},
+          %{id: "beta", repo: "beta", branch: "dev", read_only: true}
+        ],
+        session_id: "session-1",
+        next_agent: "build",
+        model: "openai:gpt-4o"
+      )
+
+    text = panel |> Sidebar.lines() |> Enum.join("\n")
+    assert text =~ ~r/sandboxes\s+2 repos/
+    assert text =~ "alpha @main (rw)"
+    assert text =~ "beta @dev (ro)"
+  end
+
   test "marks an assumed window and omits empty optional rows" do
     panel =
       Sidebar.new(

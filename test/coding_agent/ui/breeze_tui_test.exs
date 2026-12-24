@@ -2526,6 +2526,207 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.render_text!(session) =~ "parent tool line 8"
   end
 
+  test "/projects and /workspaces navigate project -> workspace -> sessions" do
+    {session, _sid} = start_breeze()
+    meta = Breeze.Test.metadata(session).assigns
+    root = meta.workspace_root
+
+    suffix = System.unique_integer([:positive])
+    project = "navproj#{suffix}"
+    workspace_name = "#{project}@topic"
+    demo_root = CodingAgent.TestScope.root!("breeze-nav-demo")
+    demo_root = CodingAgent.TestScope.declare_window!(demo_root)
+    File.mkdir_p!(demo_root)
+
+    demo_workspace =
+      Workspace.new(name: workspace_name, project: project, topic: "topic", root: demo_root)
+
+    demo_sandbox = Sandbox.from_root(demo_root, repo: "demo")
+
+    demo_id =
+      save_session!(
+        "nav-demo-#{suffix}",
+        demo_workspace,
+        [demo_sandbox],
+        "openai:gpt-4o"
+      )
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/projects")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.kind == :projects
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Projects"
+    assert text =~ project
+    assert text =~ "workspace(s)"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "/")
+    assert {:noreply, "overlay", true} = type(session, project)
+    assert Enum.map(Breeze.Test.metadata(session).assigns.palette.items, & &1.value) == [project]
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.kind == :workspaces
+    assert meta.palette.title =~ "Workspaces"
+    text = Breeze.Test.render_text!(session)
+    assert text =~ workspace_name
+    assert text =~ demo_root
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.kind == :sessions
+    assert meta.palette.workspace_name == workspace_name
+    assert meta.palette.workspace == demo_root
+    assert Enum.any?(meta.palette.items, &(&1.value == demo_id))
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Sessions (#{workspace_name})"
+    assert text =~ demo_id
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    assert wait_until(fn -> Breeze.Test.metadata(session).assigns.session_id == demo_id end)
+    assert Breeze.Test.metadata(session).assigns.workspace_root == Path.expand(demo_root)
+    assert is_binary(root)
+  end
+
+  test "workspace palette n starts a fresh session in the selected workspace" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    target_root = CodingAgent.TestScope.root!("breeze-nav-new")
+    target_root = CodingAgent.TestScope.declare_window!(target_root)
+    File.mkdir_p!(target_root)
+
+    suffix = System.unique_integer([:positive])
+    project = "fresh#{suffix}"
+
+    target_workspace =
+      Workspace.new(name: "#{project}@topic", project: project, topic: "topic", root: target_root)
+
+    target_sandbox = Sandbox.from_root(target_root, repo: "fresh")
+
+    save_session!(
+      "nav-fresh-#{suffix}",
+      target_workspace,
+      [target_sandbox],
+      "openai:gpt-4o"
+    )
+
+    assert {:noreply, "composer", true} = type(session, "/workspaces")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "/")
+    assert {:noreply, "overlay", true} = type(session, "#{project}@topic")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "n")
+
+    assert wait_until(fn ->
+             m = Breeze.Test.metadata(session).assigns
+
+             is_binary(m.session_id) and m.session_id != sid and
+               m.workspace_root == Path.expand(target_root)
+           end)
+
+    meta = Breeze.Test.metadata(session).assigns
+    on_exit(fn -> Session.stop(meta.session_id) end)
+    on_exit(fn -> Store.delete(meta.session_id) end)
+  end
+
+  test "multi-sandbox sidebar and approval show repo policy targets" do
+    root = CodingAgent.TestScope.root!("breeze-multi-sandbox")
+    root = CodingAgent.TestScope.declare_window!(root)
+    alpha_root = Path.join(root, "alpha")
+    beta_root = Path.join(root, "beta")
+    File.mkdir_p!(alpha_root)
+    File.mkdir_p!(beta_root)
+
+    workspace =
+      Workspace.new(name: "multi@topic", project: "multi", topic: "topic", root: root)
+
+    alpha =
+      Sandbox.from_root(alpha_root,
+        id: "alpha",
+        repo: "alpha",
+        member: "alpha",
+        name: "alpha",
+        branch: "main",
+        ownership: "owned"
+      )
+
+    beta =
+      Sandbox.from_root(beta_root,
+        id: "beta",
+        repo: "beta",
+        member: "beta",
+        name: "beta",
+        branch: "dev",
+        ownership: "borrowed"
+      )
+
+    assert {:ok, state} =
+             CodingAgent.Core.Control.create_session(workspace,
+               sandboxes: [alpha, beta],
+               model: "openai:gpt-4o",
+               agent: "build",
+               test_mode: true
+             )
+
+    on_exit(fn ->
+      Session.stop(state.id)
+      Store.delete(state.id)
+    end)
+
+    {session, _sid} =
+      start_breeze(
+        session_id: state.id,
+        workspace: workspace,
+        sandboxes: [alpha, beta]
+      )
+
+    Breeze.Test.render_text!(session)
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "sandboxes"
+    assert text =~ "alpha @main (rw)"
+    assert text =~ "beta @dev (ro)"
+    assert text =~ "build · model openai:gpt-4o · alpha, beta"
+
+    assert {:noreply, "composer", true} = type(session, "/workspace")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_title_override == "workspace"
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "workspace: multi@topic"
+    assert text =~ "bindings:"
+    assert text =~ "alpha @main"
+    assert text =~ "beta @dev"
+    assert text =~ "checkpoints"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    _ = Breeze.Test.render_text!(session)
+
+    pending = [
+      %{id: "call-1", name: "write_file", arguments: %{"repo" => "beta", "path" => "x"}}
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, state.id, {:status_changed, :interrupted, pending}}
+             )
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Approval required"
+    assert text =~ "target: beta @dev · read-only"
+  end
+
   defp flush_terminal do
     receive do
       {:terminal_write, _data} -> flush_terminal()

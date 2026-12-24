@@ -28,6 +28,15 @@ by ``test/coding_agent/ui/commands_test.exs`` and
    * - ``/sessions``
      - Switch to another session.
      - ``ctrl-x s``
+   * - ``/projects``
+     - Browse projects and their workspaces.
+     -
+   * - ``/workspaces``
+     - Switch workspace and browse its sessions.
+     - ``ctrl-x w``
+   * - ``/workspace``
+     - Show the current workspace, bindings and sandbox/checkpoint context.
+     -
    * - ``/model [name]``
      - Switch the model for the next turn. Without a name, opens the
        model list.

@@ -25,6 +25,10 @@ defmodule CodingAgent.Control.Remote do
 
   def list_projects(node), do: call(node, :list_projects)
   def list_workspaces(node), do: call(node, :list_workspaces)
+
+  def list_workspace_inventory(node, opts \\ []),
+    do: call(node, :list_workspace_inventory, [opts])
+
   def list_sessions(node, filters \\ []), do: call(node, :list_sessions, [filters])
   def session_detail(node, id), do: call(node, :session_detail, [id])
 

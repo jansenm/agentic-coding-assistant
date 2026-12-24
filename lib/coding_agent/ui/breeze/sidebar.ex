@@ -29,6 +29,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
     "project",
     "topic",
     "sandbox",
+    "sandboxes",
     "session",
     "agent",
     "model",
@@ -53,6 +54,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   @type t :: %__MODULE__{
           workspace: String.t() | nil,
           sandbox: String.t() | nil,
+          sandboxes: [map()],
           session_id: String.t(),
           running_agent: String.t() | nil,
           next_agent: String.t() | nil,
@@ -74,6 +76,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
 
   defstruct workspace: nil,
             sandbox: nil,
+            sandboxes: [],
             session_id: "",
             running_agent: nil,
             next_agent: nil,
@@ -184,8 +187,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
     {project, topic} = split_workspace(panel.workspace)
     topic_rows = if is_binary(topic), do: row_lines("topic", topic, width), else: []
 
-    sandbox =
-      if is_binary(panel.sandbox), do: row_lines("sandbox", panel.sandbox, width), else: []
+    sandbox = sandbox_rows(panel, width)
 
     row_lines("project", project, width) ++
       topic_rows ++
@@ -194,6 +196,25 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
       agent_rows(panel.running_agent, panel.next_agent, panel.busy?, width) ++
       model_rows(panel.model, width)
   end
+
+  defp sandbox_rows(%{sandboxes: [_ | _] = sandboxes}, width) when length(sandboxes) > 1 do
+    row_lines("sandboxes", "#{length(sandboxes)} repos", width) ++
+      Enum.flat_map(sandboxes, fn sandbox ->
+        label = sandbox[:repo] || sandbox[:id] || "sandbox"
+        mode = if sandbox[:read_only], do: "ro", else: "rw"
+        branch = if is_binary(sandbox[:branch]), do: " @#{sandbox[:branch]}", else: ""
+        fit_line("  #{label}#{branch} (#{mode})", width)
+      end)
+  end
+
+  defp sandbox_rows(%{sandbox: sandbox}, width) when is_binary(sandbox) and sandbox != "",
+    do: row_lines("sandbox", sandbox, width)
+
+  defp sandbox_rows(%{sandboxes: [single | _]}, width) do
+    row_lines("sandbox", single[:repo] || single[:id] || "sandbox", width)
+  end
+
+  defp sandbox_rows(_panel, _width), do: []
 
   defp split_workspace(workspace) when is_binary(workspace) and workspace != "" do
     case String.split(workspace, "@", parts: 2) do
@@ -421,7 +442,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
     }
   end
 
-  defp style_line(line) when line in ["subagents", "todo"],
+  defp style_line(line) when line in ["sandboxes", "subagents", "todo"],
     do: %{parts: [%{class: @heading_class, text: line}]}
 
   defp style_line(line) do

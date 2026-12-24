@@ -34,6 +34,16 @@ defmodule CodingAgent.Core.Control do
   @spec list_workspaces() :: [Index.WorkspaceRef.t()]
   def list_workspaces, do: Store.list_workspaces()
 
+  @doc """
+  Project/workspace inventory for the navigator: Gitspace's workspace list
+  (via the JSON CLI contract, when available) merged with session-index
+  workspaces. Options: `:current` (workspace/root to include), `:cwd`,
+  `:env`, `:gitspace_runner` (test/integration seam).
+  """
+  @spec list_workspace_inventory(keyword()) :: [Workspace.Inventory.Entry.t()]
+  def list_workspace_inventory(opts \\ []) when is_list(opts),
+    do: Workspace.Inventory.list(opts)
+
   @doc "Lists indexed sessions, newest first; filters are those of `Store.query/1`."
   @spec list_sessions(keyword() | map()) :: [Index.Summary.t()]
   def list_sessions(filters \\ []), do: Store.query(filters)
