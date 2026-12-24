@@ -263,8 +263,8 @@ defmodule CodingAgent.UI.BreezeTui do
     <box class={@root_class}>
       <box class={@row_class}>
         <box :if={@sidebar_visible} class={@sidebar_class}>
-          <box :for={line <- @sidebar_lines} class="width-full height-1 overflow-hidden text-muted">
-            {line}
+          <box :for={line <- @sidebar_lines} class="inline width-full height-1 overflow-hidden">
+            <box :for={part <- line.parts} class={part.class}>{part.text}</box>
           </box>
         </box>
         <box class={@main_class}>
@@ -2968,11 +2968,14 @@ defmodule CodingAgent.UI.BreezeTui do
       )
 
     if assigns.mode == :inline do
-      panel |> Sidebar.lines() |> Enum.take(deck_height)
+      panel |> Sidebar.styled_lines() |> Enum.take(deck_height)
     else
       height = max(screen_height - 1, 1)
-      lines = Sidebar.panel_lines(panel, height)
-      if screen_height > 1, do: lines ++ [""], else: Enum.take(lines, screen_height)
+      lines = Sidebar.panel_styled_lines(panel, height)
+
+      if screen_height > 1,
+        do: lines ++ [%{parts: []}],
+        else: Enum.take(lines, screen_height)
     end
   end
 
@@ -2996,7 +2999,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp footer_keybindings(assigns) do
     existing = get_in(assigns, [:breeze, :keybindings]) || []
-    [%{key: "CTRL-T", label: "Tools"} | existing]
+
+    [
+      %{key: "CTRL-T", label: "Tools"},
+      %{key: "/sidebar", label: "hides"}
+      | existing
+    ]
   end
 
   defp debug_text(assigns) do

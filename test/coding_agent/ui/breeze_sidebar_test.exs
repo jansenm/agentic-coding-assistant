@@ -62,14 +62,14 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert text =~ "hard at    96.0k tok"
     assert text =~ "last round 800 ms + 200 ms"
     assert text =~ ~r/cost\s+\$0\.0120/
-    assert text =~ "/sidebar hides"
+    refute text =~ "/sidebar hides"
 
     assert index(lines, "subagents") < index(lines, "todo")
     assert index(lines, "todo") < index(lines, "effort")
     assert index(lines, "effort") < index(lines, "catalog")
     assert index(lines, "catalog") < index(lines, "tokens in")
     assert index(lines, "tokens in") < index(lines, "last round")
-    assert index(lines, "last round") < index(lines, "/sidebar hides")
+    assert index(lines, "last round") < index(lines, "cost")
     refute text =~ "CTRL-T Tools"
   end
 
@@ -139,7 +139,7 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert length(lines) == 30
     assert hd(lines) =~ ~r/^project\s+demo$/
     assert index(lines, "project") < index(lines, "topic")
-    assert List.last(lines) == "/sidebar hides"
+    assert List.last(lines) =~ "last round"
     assert index(lines, "effort") < index(lines, "catalog")
     assert index(lines, "catalog") < index(lines, "tokens in")
     assert index(lines, "tokens in") > 15
@@ -165,6 +165,35 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     refute text =~ "todo"
     refute text =~ "cost"
     refute text =~ "cached in"
+  end
+
+  test "styled_lines/1 separates sidebar titles from values" do
+    panel =
+      Sidebar.new(
+        workspace: "demo@topic",
+        sandbox: "alpha",
+        session_id: "session-1",
+        next_agent: "build",
+        model: "openai:gpt-4o",
+        effort: :high,
+        width: Sidebar.width_for(100)
+      )
+
+    styled = Sidebar.styled_lines(panel)
+
+    project =
+      Enum.find(
+        styled,
+        &(Enum.map(&1.parts, fn p -> p.text end) |> Enum.join() |> String.starts_with?("project"))
+      )
+
+    assert Enum.any?(project.parts, &(&1.class == "text-primary" and &1.text =~ "project"))
+    assert Enum.any?(project.parts, &(&1.class == "text-muted" and &1.text == "demo"))
+
+    section =
+      Enum.find(styled, &Enum.any?(&1.parts, fn p -> String.trim(p.text) == "effort" end))
+
+    assert Enum.any?(section.parts, &(&1.class == "text-muted" and &1.text == "high"))
   end
 
   defp index(lines, needle) do

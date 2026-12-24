@@ -25,6 +25,30 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   @label_width 10
   @todo_cap 8
   @subagent_cap 8
+  @row_labels [
+    "project",
+    "topic",
+    "sandbox",
+    "session",
+    "agent",
+    "model",
+    "provider",
+    "health",
+    "effort",
+    "catalog",
+    "tokens in",
+    "cached in",
+    "tokens out",
+    "context",
+    "soft at",
+    "hard at",
+    "last round",
+    "cost",
+    "credits"
+  ]
+  @title_class "text-primary"
+  @value_class "text-muted"
+  @heading_class "bold text-primary"
 
   @type t :: %__MODULE__{
           workspace: String.t() | nil,
@@ -102,6 +126,10 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
     top_lines(panel, width) ++ [""] ++ bottom_lines(panel, width)
   end
 
+  @doc "The full panel lines with styled title/value segments."
+  @spec styled_lines(t()) :: [map()]
+  def styled_lines(%__MODULE__{} = panel), do: panel |> lines() |> Enum.map(&style_line/1)
+
   @doc "Top and bottom groups padded to exactly `height` lines so the lower group sits at the bottom."
   @spec panel_lines(t(), pos_integer()) :: [String.t()]
   def panel_lines(%__MODULE__{} = panel, height) when is_integer(height) and height > 0 do
@@ -125,6 +153,12 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
 
   def panel_lines(%__MODULE__{} = panel, _height), do: lines(panel)
 
+  @doc "`panel_lines/2` with styled title/value segments."
+  @spec panel_styled_lines(t(), pos_integer()) :: [map()]
+  def panel_styled_lines(%__MODULE__{} = panel, height) do
+    panel |> panel_lines(height) |> Enum.map(&style_line/1)
+  end
+
   @doc "Identity/configuration group anchored at the top of the sidebar."
   @spec top_lines(t(), pos_integer() | nil) :: [String.t()]
   def top_lines(%__MODULE__{} = panel, width \\ nil) do
@@ -141,7 +175,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   @spec bottom_lines(t(), pos_integer() | nil) :: [String.t()]
   def bottom_lines(%__MODULE__{} = panel, width \\ nil) do
     width = width || content_width(panel)
-    figures(panel, width) ++ money_section(panel, width) ++ help()
+    figures(panel, width) ++ money_section(panel, width)
   end
 
   defp content_width(panel), do: max(panel.width - 2, 8)
@@ -337,10 +371,6 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
     end
   end
 
-  defp help do
-    ["", "/sidebar hides"]
-  end
-
   defp row_lines(label, value, width) do
     label = to_string(label)
     value = normalize_value(value)
@@ -377,6 +407,41 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
       [text]
     else
       wrap_value(text, width)
+    end
+  end
+
+  defp style_line(""), do: %{parts: []}
+
+  defp style_line(line) when line in ["subagents", "todo"],
+    do: %{parts: [%{class: @heading_class, text: line}]}
+
+  defp style_line(line) do
+    cond do
+      String.starts_with?(line, " ") ->
+        %{parts: [%{class: @value_class, text: line}]}
+
+      label = row_prefix(line) ->
+        value = String.slice(line, 11, max(String.length(line) - 11, 0))
+        parts = [%{class: @title_class, text: label}]
+        parts = if value == "", do: parts, else: parts ++ [%{class: @value_class, text: value}]
+        %{parts: parts}
+
+      line in @row_labels ->
+        %{parts: [%{class: @title_class, text: line}]}
+
+      true ->
+        %{parts: [%{class: @value_class, text: line}]}
+    end
+  end
+
+  defp row_prefix(line) do
+    if String.length(line) > 11 do
+      label = line |> String.slice(0, 10) |> String.trim_trailing()
+      separator = String.slice(line, 10, 1)
+
+      if label in @row_labels and separator == " " do
+        String.slice(line, 0, 11)
+      end
     end
   end
 

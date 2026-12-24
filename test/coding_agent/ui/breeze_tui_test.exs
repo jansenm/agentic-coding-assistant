@@ -1414,6 +1414,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert output =~ "\e[?25l"
     initial = BackBreeze.Utils.strip_escape_chars(output)
     assert initial =~ "CTRL-T Tools"
+    assert initial =~ "/sidebar hides"
     assert initial =~ "F10 Quit"
 
     flush_terminal()
