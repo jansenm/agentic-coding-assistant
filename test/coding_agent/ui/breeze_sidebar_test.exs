@@ -62,7 +62,7 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert text =~ "hard at    96.0k tok"
     assert text =~ "last round 800 ms + 200 ms"
     assert text =~ ~r/cost\s+\$0\.0120/
-    refute text =~ "/sidebar hides"
+    assert text =~ "/sidebar hides"
 
     assert index(lines, "subagents") < index(lines, "todo")
     assert index(lines, "todo") < index(lines, "effort")
@@ -70,6 +70,7 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert index(lines, "catalog") < index(lines, "tokens in")
     assert index(lines, "tokens in") < index(lines, "last round")
     assert index(lines, "last round") < index(lines, "cost")
+    assert index(lines, "cost") < index(lines, "/sidebar hides")
     refute text =~ "CTRL-T Tools"
   end
 
@@ -139,7 +140,7 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert length(lines) == 30
     assert hd(lines) =~ ~r/^project\s+demo$/
     assert index(lines, "project") < index(lines, "topic")
-    assert List.last(lines) =~ "last round"
+    assert List.last(lines) == "/sidebar hides"
     assert index(lines, "effort") < index(lines, "catalog")
     assert index(lines, "catalog") < index(lines, "tokens in")
     assert index(lines, "tokens in") > 15
@@ -194,6 +195,10 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
       Enum.find(styled, &Enum.any?(&1.parts, fn p -> String.trim(p.text) == "effort" end))
 
     assert Enum.any?(section.parts, &(&1.class == "text-muted" and &1.text == "high"))
+
+    help = List.last(styled)
+    assert Enum.any?(help.parts, &(&1.class == "text-accent bold" and &1.text == "/sidebar"))
+    assert Enum.any?(help.parts, &(&1.class == "text" and &1.text =~ "hides"))
   end
 
   defp index(lines, needle) do

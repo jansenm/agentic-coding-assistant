@@ -3000,11 +3000,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp footer_keybindings(assigns) do
     existing = get_in(assigns, [:breeze, :keybindings]) || []
 
-    [
-      %{key: "CTRL-T", label: "Tools"},
-      %{key: "/sidebar", label: "hides"}
-      | existing
-    ]
+    [%{key: "CTRL-T", label: "Tools"} | existing]
   end
 
   defp debug_text(assigns) do

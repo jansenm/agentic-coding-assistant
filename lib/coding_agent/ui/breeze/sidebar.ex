@@ -175,7 +175,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   @spec bottom_lines(t(), pos_integer() | nil) :: [String.t()]
   def bottom_lines(%__MODULE__{} = panel, width \\ nil) do
     width = width || content_width(panel)
-    figures(panel, width) ++ money_section(panel, width)
+    figures(panel, width) ++ money_section(panel, width) ++ help()
   end
 
   defp content_width(panel), do: max(panel.width - 2, 8)
@@ -412,6 +412,15 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
 
   defp style_line(""), do: %{parts: []}
 
+  defp style_line("/sidebar hides") do
+    %{
+      parts: [
+        %{class: "text-accent bold", text: "/sidebar"},
+        %{class: "text", text: " hides"}
+      ]
+    }
+  end
+
   defp style_line(line) when line in ["subagents", "todo"],
     do: %{parts: [%{class: @heading_class, text: line}]}
 
@@ -443,6 +452,10 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
         String.slice(line, 0, 11)
       end
     end
+  end
+
+  defp help do
+    ["", "/sidebar hides"]
   end
 
   # Break at path/word-ish separators first so long workspace and path values
