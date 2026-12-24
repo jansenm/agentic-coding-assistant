@@ -56,13 +56,22 @@ defmodule CodingAgent.UI.Breeze.Transcript do
     role = Map.get(entry, :role, :info)
     markdown? = role in @markdown_roles and is_integer(markdown_width) and markdown_width > 0
 
+    markdown_spans =
+      if markdown? do
+        case Map.get(entry, :markdown_cache) do
+          %{width: ^markdown_width, spans: spans} -> spans
+          _ -> render_markdown(text, markdown_width)
+        end
+      end
+
     %{
       label: Map.get(entry, :label) || entry_label(role, Map.get(entry, :agent)),
       text: text,
       label_class: role_label_class(role),
       body_class: role_body_class(role),
       markdown?: markdown?,
-      markdown_width: markdown_width
+      markdown_width: markdown_width,
+      markdown_spans: markdown_spans
     }
   end
 

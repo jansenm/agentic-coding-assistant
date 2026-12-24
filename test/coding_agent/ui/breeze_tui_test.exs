@@ -2312,6 +2312,75 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     end
   end
 
+  test "streaming deltas coalesce into throttled renders and keep input responsive" do
+    root = CodingAgent.TestScope.root!("breeze-stream-coalesce")
+    root = CodingAgent.TestScope.declare_window!(root)
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+    sid = "breeze-stream-coalesce-#{System.unique_integer([:positive])}"
+
+    sink = self()
+    reader = make_ref()
+    size = %{width: 100, height: 30}
+    adapter = %{sink: sink, reader: reader, size: size}
+
+    terminal = %Termite.Terminal{
+      adapter: {CodingAgent.UI.BreezeTui.FakeTerminal, adapter},
+      reader: reader,
+      size: size
+    }
+
+    opts =
+      CodingAgent.CLI.breeze_server_options(
+        [
+          mode: :panel,
+          session_id: sid,
+          workspace: workspace,
+          sandboxes: [sandbox],
+          model: "openai:gpt-4o",
+          agent: "build",
+          test_mode: false,
+          provider_health: false
+        ],
+        fn _event, term -> {:stop, term} end
+      )
+
+    {:ok, pid} = Breeze.Server.start_link(opts ++ [terminal: terminal, enhanced_keyboard: true])
+
+    on_exit(fn ->
+      Breeze.Server.stop(pid)
+      Session.stop(sid)
+      Store.delete(sid)
+    end)
+
+    _output = collect_until_plain("", "Message the agent", 2_000)
+    server = Breeze.Server.runtime_pid(pid)
+    before = GenServer.call(server, :stats)
+
+    for i <- 1..500 do
+      CodingAgent.Core.Events.publish(sid, {:reasoning_deltas, "chunk #{i}\n"})
+    end
+
+    Process.sleep(150)
+    after_stats = GenServer.call(server, :stats)
+
+    invalidations =
+      Map.get(after_stats, :child_invalidated_count, 0) -
+        Map.get(before, :child_invalidated_count, 0)
+
+    renders =
+      Map.get(after_stats, :render_base_count, 0) -
+        Map.get(before, :render_base_count, 0)
+
+    assert invalidations <= 10
+    assert renders <= 10
+
+    flush_terminal()
+    send(pid, {reader, {:data, "ok"}})
+    typed = collect_until_plain("", "ok", 2_000)
+    assert BackBreeze.Utils.strip_escape_chars(typed) =~ "ok"
+  end
+
   test "inline mode runs under a real Breeze.Server with the compact deck" do
     root = CodingAgent.TestScope.root!("breeze-inline")
     root = CodingAgent.TestScope.declare_window!(root)

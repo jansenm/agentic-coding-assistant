@@ -38,6 +38,13 @@ defmodule CodingAgent.UI.BreezeTui do
   @composer_max_height 14
   @composer_chrome 2
   @spin_ms 120
+  # Streaming deltas arrive far faster than a readable frame cadence; one
+  # full Breeze render parses markdown for the transcript, so invalidating
+  # per delta buried input behind a render train (the old TUI's message
+  # storm, back on Breeze). Deltas only fold text and mark themselves
+  # invalid; one timer tick per window does the single render. 60ms reads
+  # as live (~16fps) while keeping input between frames.
+  @stream_render_ms 60
   @spinner_frames ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
   @impl true
@@ -143,6 +150,7 @@ defmodule CodingAgent.UI.BreezeTui do
       tool_started_at: nil,
       spin_frame: 0,
       spin_timer: nil,
+      stream_render_timer: nil,
       startup_picker?: startup_picker_root != nil,
       picker_opts: if(startup_picker_root, do: opts, else: nil),
       # Per-view task supervision (OTP review finding 5): every async
@@ -374,7 +382,7 @@ defmodule CodingAgent.UI.BreezeTui do
                   :if={entry.markdown?}
                   class={entry.body_class <> " width-full height-auto"}
                 >
-                  {Transcript.render_markdown(entry.text, entry.markdown_width)}
+                  {entry.markdown_spans}
                 </box>
                 <box
                   :if={not entry.markdown?}
@@ -625,18 +633,38 @@ defmodule CodingAgent.UI.BreezeTui do
   def handle_info({:agent, _other_id, _event}, term), do: {:noreply, term}
 
   def handle_info({:agent, {:llm_deltas, delta}}, term) do
-    {:noreply,
-     term
-     |> touch()
-     |> update_in_assigns(&Map.put(&1, :stream, Map.get(&1, :stream, "") <> delta))}
+    term =
+      term
+      |> touch()
+      |> update_in_assigns(&Map.put(&1, :stream, Map.get(&1, :stream, "") <> delta))
+      |> schedule_stream_render()
+
+    {:noreply, term, invalidate: false}
   end
 
   def handle_info({:agent, {:reasoning_deltas, delta}}, term) do
-    {:noreply,
-     term
-     |> touch()
-     |> update_in_assigns(&Map.put(&1, :reasoning, Map.get(&1, :reasoning, "") <> delta))}
+    term =
+      term
+      |> touch()
+      |> update_in_assigns(&Map.put(&1, :reasoning, Map.get(&1, :reasoning, "") <> delta))
+      |> schedule_stream_render()
+
+    {:noreply, term, invalidate: false}
   end
+
+  def handle_info(
+        {:__stream_render__, ref},
+        %{assigns: %{stream_render_timer: {ref, _timer}}} = term
+      ) do
+    {:noreply, assign(term, stream_render_timer: nil)}
+  end
+
+  def handle_info({:__stream_render__, _ref}, term), do: {:noreply, term}
+
+  def handle_info(:__stream_render__, term),
+    do: {:noreply, assign(term, stream_render_timer: nil)}
+
+  def handle_info(:resize, term), do: {:noreply, refresh_entry_caches(term)}
 
   def handle_info({:agent, {:tool_started, name}}, term) do
     {:noreply,
@@ -1293,6 +1321,7 @@ defmodule CodingAgent.UI.BreezeTui do
           term
           |> append_entry(%{role: :user, text: text, agent: term.assigns.agent})
           |> touch()
+          |> cancel_stream_render()
           |> assign(
             composer: "",
             status: :running,
@@ -1452,6 +1481,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp run_command(term, %{action: :toggle_sidebar}, _args) do
     term
     |> assign(sidebar_visible?: not Map.get(term.assigns, :sidebar_visible?, true))
+    |> refresh_entry_caches()
     |> focus_composer()
   end
 
@@ -3253,7 +3283,7 @@ defmodule CodingAgent.UI.BreezeTui do
     end
 
     Session.subscribe(state.id)
-    term = cancel_spin_timer(term)
+    term = term |> cancel_spin_timer() |> cancel_stream_render()
 
     term =
       assign(term, %{
@@ -3309,6 +3339,7 @@ defmodule CodingAgent.UI.BreezeTui do
         tool_started_at: nil,
         spin_frame: 0,
         spin_timer: nil,
+        stream_render_timer: nil,
         composer: ""
       })
 
@@ -3335,6 +3366,7 @@ defmodule CodingAgent.UI.BreezeTui do
       |> Store.display()
       |> Enum.map(&Transcript.from_display/1)
       |> Enum.map(&seed_tool_entry(&1, term.assigns.tool_output_expanded?))
+      |> Enum.map(&cache_entry_markdown(&1, term))
 
     assign(term, entries: entries)
   end
@@ -4361,6 +4393,7 @@ defmodule CodingAgent.UI.BreezeTui do
   # -- Display / helpers -------------------------------------------------------
 
   defp flush_stream(term, final_text \\ nil) do
+    term = cancel_stream_render(term)
     reasoning = String.trim(term.assigns.reasoning)
     stream = String.trim(term.assigns.stream)
 
@@ -4436,6 +4469,8 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp append_entry(%{assigns: %{mode: :panel}} = term, entry) do
+    entry = cache_entry_markdown(entry, term)
+
     update_in_assigns(
       term,
       &Map.update(&1, :entries, [entry], fn entries -> entries ++ [entry] end)
@@ -4448,6 +4483,7 @@ defmodule CodingAgent.UI.BreezeTui do
       |> Store.display()
       |> Enum.map(&Transcript.from_display/1)
       |> Enum.map(&seed_tool_entry(&1, term.assigns.tool_output_expanded?))
+      |> Enum.map(&cache_entry_markdown(&1, term))
 
     assign(term, entries: entries)
   end
@@ -4472,6 +4508,49 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp seed_tool_entry(entry, _expanded?), do: entry
+
+  # Markdown parsing is the expensive part of a panel render (measured
+  # ~80ms for a 61-entry transcript). Cache the spans on the entry at the
+  # width they were rendered for, so stream frames only parse the live
+  # entry; a resize/sidebar toggle refreshes the cache for the new width.
+  defp cache_entry_markdown(
+         %{role: role, text: text} = entry,
+         term
+       )
+       when role in [:assistant, :reasoning, :summary] and is_binary(text) do
+    width = current_markdown_width(term)
+
+    Map.put(entry, :markdown_cache, %{
+      width: width,
+      spans: Transcript.render_markdown(text, width)
+    })
+  end
+
+  defp cache_entry_markdown(entry, _term), do: entry
+
+  defp refresh_entry_caches(%{assigns: assigns} = term) do
+    entries =
+      assigns
+      |> Map.get(:entries, [])
+      |> Enum.map(&cache_entry_markdown(&1, term))
+
+    assign(term, entries: entries)
+  end
+
+  defp current_markdown_width(term) do
+    assigns = Map.get(term, :assigns, term)
+
+    screen_width =
+      case Map.get(term, :terminal) do
+        %{size: %{width: width}} when is_integer(width) -> width
+        _ -> get_in(assigns, [:breeze, :terminal, :width]) || 80
+      end
+
+    sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
+    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
+    content_width = max(screen_width - sidebar_width, 20)
+    max(content_width - 2, 10)
+  end
 
   defp focus_composer(term), do: Breeze.View.focus(term, "composer")
   defp focus_overlay(term), do: Breeze.View.focus(term, "overlay")
@@ -4510,6 +4589,26 @@ defmodule CodingAgent.UI.BreezeTui do
     end
 
     assign(term, spin_timer: nil)
+  end
+
+  defp schedule_stream_render(term) do
+    if Map.get(term.assigns, :stream_render_timer) == nil and
+         not Map.get(term.assigns, :test_mode?, false) do
+      ref = make_ref()
+      timer = Process.send_after(self(), {:__stream_render__, ref}, @stream_render_ms)
+      assign(term, stream_render_timer: {ref, timer})
+    else
+      term
+    end
+  end
+
+  defp cancel_stream_render(term) do
+    case Map.get(term.assigns, :stream_render_timer) do
+      {_ref, timer} when is_reference(timer) -> Process.cancel_timer(timer)
+      _ -> :ok
+    end
+
+    assign(term, stream_render_timer: nil)
   end
 
   defp maybe_check_provider_health(term) do
