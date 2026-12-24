@@ -44,6 +44,8 @@ Options
 
    * - Flag
      - Meaning
+   * - ``--help``, ``-h`` (also ``help``)
+     - Print the usage text and exit without starting the TUI or service.
    * - ``--resume <id>``, ``-r <id>``
      - Continue a persisted session instead of starting a fresh one.
        ``<id>`` may be a unique prefix, as in the session picker.
