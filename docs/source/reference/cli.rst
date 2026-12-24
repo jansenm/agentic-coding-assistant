@@ -82,6 +82,15 @@ the target sandbox. A sandbox inside a git checkout resolves repository-level
 config and ``.git`` up to the repo root; the sandbox root itself stays the
 member checkout.
 
+TUI keys
+--------
+
+Ctrl+Enter or Shift+Enter sends the composer; plain Enter inserts a newline.
+``PageUp``/``PageDown`` scroll the panel-mode transcript (``PgDn`` returns to
+the live tail; the status line shows when you are scrolled back). In inline
+mode the terminal's own scrollback/copy mode is used. F10 quits; a double
+Esc quits when idle.
+
 Environment variables
 ---------------------
 

@@ -151,6 +151,8 @@ defmodule CodingAgent.UI.BreezeTui do
       spin_frame: 0,
       spin_timer: nil,
       stream_render_timer: nil,
+      entry_cache_refresh_timer: nil,
+      transcript_scroll_end: nil,
       startup_picker?: startup_picker_root != nil,
       picker_opts: if(startup_picker_root, do: opts, else: nil),
       # Per-view task supervision (OTP review finding 5): every async
@@ -627,7 +629,12 @@ defmodule CodingAgent.UI.BreezeTui do
     tabs = Tabs.fold(term.assigns.tabs, child_id, event)
     term = assign(term, tabs: tabs)
     term = append_child_growth_if_active(term, child_id)
-    {:noreply, term}
+
+    if stream_delta?(event) do
+      {:noreply, schedule_stream_render(term), invalidate: false}
+    else
+      {:noreply, term}
+    end
   end
 
   def handle_info({:agent, _other_id, _event}, term), do: {:noreply, term}
@@ -664,7 +671,23 @@ defmodule CodingAgent.UI.BreezeTui do
   def handle_info(:__stream_render__, term),
     do: {:noreply, assign(term, stream_render_timer: nil)}
 
-  def handle_info(:resize, term), do: {:noreply, refresh_entry_caches(term)}
+  def handle_info(:resize, term) do
+    {:noreply, schedule_entry_cache_refresh(term), invalidate: false}
+  end
+
+  def handle_info(
+        {:__refresh_entry_caches__, ref},
+        %{assigns: %{entry_cache_refresh_timer: {ref, _timer}}} = term
+      ) do
+    term =
+      term
+      |> assign(entry_cache_refresh_timer: nil)
+      |> refresh_entry_caches()
+
+    {:noreply, term, invalidate: false}
+  end
+
+  def handle_info({:__refresh_entry_caches__, _ref}, term), do: {:noreply, term}
 
   def handle_info({:agent, {:tool_started, name}}, term) do
     {:noreply,
@@ -1300,6 +1323,10 @@ defmodule CodingAgent.UI.BreezeTui do
 
   def handle_info(_msg, term), do: {:noreply, term}
 
+  defp stream_delta?({:llm_deltas, _delta}), do: true
+  defp stream_delta?({:reasoning_deltas, _delta}), do: true
+  defp stream_delta?(_event), do: false
+
   # -- Actions -----------------------------------------------------------------
 
   defp send_prompt(term, raw) do
@@ -1327,6 +1354,7 @@ defmodule CodingAgent.UI.BreezeTui do
             status: :running,
             stream: "",
             reasoning: "",
+            transcript_scroll_end: nil,
             active_tool: nil,
             tool_started_at: nil,
             last_activity_at: now_ms(),
@@ -2972,7 +3000,7 @@ defmodule CodingAgent.UI.BreezeTui do
     tabs = Tabs.open(term.assigns.tabs, nil)
 
     term
-    |> assign(tabs: tabs)
+    |> assign(tabs: tabs, transcript_scroll_end: nil)
     |> append_entry(%{role: :info, text: "· view: primary"})
     |> focus_composer()
   end
@@ -2981,7 +3009,7 @@ defmodule CodingAgent.UI.BreezeTui do
     tabs = Tabs.open(term.assigns.tabs, id)
 
     term
-    |> assign(tabs: tabs)
+    |> assign(tabs: tabs, transcript_scroll_end: nil)
     |> append_active_child_transcript()
     |> append_entry(%{role: :info, text: "· view: #{subagent_label(tabs, id)}"})
     |> focus_composer()
@@ -3340,6 +3368,8 @@ defmodule CodingAgent.UI.BreezeTui do
         spin_frame: 0,
         spin_timer: nil,
         stream_render_timer: nil,
+        entry_cache_refresh_timer: nil,
+        transcript_scroll_end: nil,
         composer: ""
       })
 
@@ -3442,6 +3472,8 @@ defmodule CodingAgent.UI.BreezeTui do
          :switch_agent,
          :history_prev,
          :history_next,
+         :scroll_up,
+         :scroll_down,
          :interrupt,
          :abort,
          :menu
@@ -3509,6 +3541,8 @@ defmodule CodingAgent.UI.BreezeTui do
   defp run_key_action(term, :switch_agent), do: {:noreply, cycle_agent(term)}
   defp run_key_action(term, :history_prev), do: {:noreply, history_step(term, +1)}
   defp run_key_action(term, :history_next), do: {:noreply, history_step(term, -1)}
+  defp run_key_action(term, :scroll_up), do: {:noreply, scroll_transcript(term, :up)}
+  defp run_key_action(term, :scroll_down), do: {:noreply, scroll_transcript(term, :down)}
   defp run_key_action(term, :interrupt), do: interrupt(term)
   defp run_key_action(term, :abort), do: {:stop, term}
   defp run_key_action(term, :menu), do: menu_prefix(term)
@@ -3734,6 +3768,88 @@ defmodule CodingAgent.UI.BreezeTui do
         |> assign(composer: value, history_index: idx)
         |> focus_composer()
     end
+  end
+
+  defp scroll_transcript(%{assigns: %{mode: :inline}} = term, _direction), do: term
+
+  defp scroll_transcript(term, direction) do
+    entries = raw_panel_entries(term.assigns)
+    total = length(entries)
+
+    if total == 0 do
+      term
+    else
+      height = transcript_height_for_term(term)
+      page = max(height - 1, 1)
+      width = current_markdown_width(term)
+      current = Map.get(term.assigns, :transcript_scroll_end) || total
+
+      new_end =
+        case direction do
+          :up -> scroll_end_up(entries, current, page, width)
+          :down -> scroll_end_down(entries, current, page, width)
+        end
+
+      scroll_end = if new_end >= total, do: nil, else: max(new_end, 1)
+      term = assign(term, transcript_scroll_end: scroll_end)
+
+      if is_integer(scroll_end), do: refresh_entry_caches(term), else: term
+    end
+  end
+
+  defp scroll_end_up(entries, end_index, page, width) do
+    {dropped, _lines} =
+      entries
+      |> Enum.take(end_index)
+      |> Enum.reverse()
+      |> Enum.reduce_while({0, 0}, fn entry, {dropped, lines} ->
+        lines = lines + estimated_entry_lines(entry, width)
+        next = dropped + 1
+
+        if lines >= page, do: {:halt, {next, lines}}, else: {:cont, {next, lines}}
+      end)
+
+    max(end_index - dropped, 1)
+  end
+
+  defp scroll_end_down(entries, end_index, page, width) do
+    {new_end, _lines} =
+      entries
+      |> Enum.drop(end_index)
+      |> Enum.reduce_while({end_index, 0}, fn entry, {idx, lines} ->
+        lines = lines + estimated_entry_lines(entry, width)
+        next = idx + 1
+
+        if lines >= page, do: {:halt, {next, lines}}, else: {:cont, {next, lines}}
+      end)
+
+    new_end
+  end
+
+  defp transcript_height_for_term(term) do
+    assigns = term.assigns
+
+    {screen_width, screen_height} =
+      case Map.get(term, :terminal) do
+        %{size: %{width: width, height: height}}
+        when is_integer(width) and is_integer(height) ->
+          {width, height}
+
+        _ ->
+          {
+            get_in(assigns, [:breeze, :terminal, :width]) || 80,
+            get_in(assigns, [:breeze, :terminal, :height]) || 24
+          }
+      end
+
+    sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
+    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
+    content_width = max(screen_width - sidebar_width, 20)
+    tab_rows = if (Tabs.tab_line(assigns.tabs) || "") == "", do: 0, else: 1
+    deck_height = deck_height_for(assigns, content_width, tab_rows)
+    header_visible? = assigns.mode == :panel and not sidebar_visible?
+    header_height = if header_visible?, do: 1, else: 0
+    max(screen_height - header_height - deck_height, 1)
   end
 
   defp interrupt(term) do
@@ -4466,13 +4582,21 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp append_entry(%{assigns: %{mode: :panel}} = term, entry) do
-    entry = cache_entry_markdown(entry, term)
+    entry =
+      entry
+      |> ensure_entry_id()
+      |> cache_entry_markdown(term)
 
     update_in_assigns(
       term,
       &Map.update(&1, :entries, [entry], fn entries -> entries ++ [entry] end)
     )
   end
+
+  defp ensure_entry_id(%{id: id} = entry) when is_binary(id), do: entry
+
+  defp ensure_entry_id(entry),
+    do: Map.put(entry, :id, "entry-#{System.unique_integer([:positive])}")
 
   defp maybe_seed_history(term, session_id, :panel) do
     entries =
@@ -4531,19 +4655,49 @@ defmodule CodingAgent.UI.BreezeTui do
        when role in [:assistant, :reasoning, :summary] and is_binary(text) do
     width = current_markdown_width(term)
 
-    Map.put(entry, :markdown_cache, %{
-      width: width,
-      spans: Transcript.render_markdown(text, width)
-    })
+    case Map.get(entry, :markdown_cache) do
+      %{width: ^width, spans: _spans} ->
+        entry
+
+      _ ->
+        Map.put(entry, :markdown_cache, %{
+          width: width,
+          spans: Transcript.render_markdown(text, width, role)
+        })
+    end
   end
 
   defp cache_entry_markdown(entry, _term), do: entry
 
+  # Only the entries in the current window are re-parsed on a width change;
+  # the rest of the history stays lazily cached and is refreshed when it
+  # enters the window (scroll/sidebar/resize). Same-width refreshes are a
+  # no-op, so repeated SIGWINCH / resize storms cannot re-parse the history.
+  defp refresh_entry_caches(%{assigns: %{mode: :inline}} = term), do: term
+
   defp refresh_entry_caches(%{assigns: assigns} = term) do
+    assigns =
+      assigns
+      |> Map.put(:transcript_height, transcript_height_for_term(term))
+      |> Map.put(:mode, :panel)
+
+    visible_ids =
+      assigns
+      |> raw_panel_entries()
+      |> window_panel_entries(assigns)
+      |> Enum.map(&Map.get(&1, :id))
+      |> MapSet.new()
+
     entries =
       assigns
       |> Map.get(:entries, [])
-      |> Enum.map(&cache_entry_markdown(&1, term))
+      |> Enum.map(fn entry ->
+        if MapSet.member?(visible_ids, Map.get(entry, :id)) do
+          cache_entry_markdown(entry, term)
+        else
+          entry
+        end
+      end)
 
     assign(term, entries: entries)
   end
@@ -4620,6 +4774,17 @@ defmodule CodingAgent.UI.BreezeTui do
     end
 
     assign(term, stream_render_timer: nil)
+  end
+
+  defp schedule_entry_cache_refresh(term) do
+    case Map.get(term.assigns, :entry_cache_refresh_timer) do
+      {_ref, timer} when is_reference(timer) -> Process.cancel_timer(timer)
+      _ -> :ok
+    end
+
+    ref = make_ref()
+    timer = Process.send_after(self(), {:__refresh_entry_caches__, ref}, @stream_render_ms)
+    assign(term, entry_cache_refresh_timer: {ref, timer})
   end
 
   defp maybe_check_provider_health(term) do
@@ -4844,6 +5009,12 @@ defmodule CodingAgent.UI.BreezeTui do
     todo = if assigns.todos not in [nil, []], do: " · #{length(assigns.todos)} todos", else: ""
     view = if Tabs.empty?(assigns.tabs), do: "", else: " · view #{active_view_label(assigns)}"
 
+    scroll =
+      case Map.get(assigns, :transcript_scroll_end) do
+        index when is_integer(index) -> " · ↑ scrolled (PgDn=bottom)"
+        _ -> ""
+      end
+
     confirm =
       cond do
         Map.get(assigns, :quit_confirm?, false) -> " · Esc again to quit"
@@ -4857,7 +5028,7 @@ defmodule CodingAgent.UI.BreezeTui do
         else: ""
 
     "#{status}#{elapsed}#{provider} · #{assigns.active_agent || assigns.agent} · #{assigns.model}" <>
-      "#{todo}#{view}#{confirm}"
+      "#{todo}#{view}#{scroll}#{confirm}"
   end
 
   defp status_label(assigns) do
@@ -4926,6 +5097,12 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp panel_entries(assigns) do
+    assigns
+    |> raw_panel_entries()
+    |> window_panel_entries(assigns)
+  end
+
+  defp raw_panel_entries(assigns) do
     entries =
       if Tabs.active_id(assigns.tabs) != nil do
         active_child_panel_entries(assigns.tabs) ++ active_child_stream_entries(assigns.tabs)
@@ -4936,8 +5113,7 @@ defmodule CodingAgent.UI.BreezeTui do
     global_expanded? = Map.get(assigns, :tool_output_expanded?, false)
     open_id = Tabs.open_tool_id(assigns.tabs)
 
-    entries
-    |> Enum.map(fn
+    Enum.map(entries, fn
       %{role: :tool, content: content} = entry when is_binary(content) ->
         expanded? = global_expanded? or (is_binary(open_id) and Map.get(entry, :id) == open_id)
         Map.put(entry, :text, tool_text(content, expanded?))
@@ -4945,34 +5121,36 @@ defmodule CodingAgent.UI.BreezeTui do
       entry ->
         entry
     end)
-    |> window_panel_entries(assigns)
   end
 
   # Breeze renders every child in the scroll subtree on every frame; a
   # long session's transcript made each keypress re-layout hundreds of
   # off-screen entries (measured ~60ms per key with 249 entries, enough
-  # to build a typing backlog). Keep a generous tail window sized to the
-  # viewport: the transcript is tail-following, so this shows everything
-  # visible without paying for the whole history each frame.
+  # to build a typing backlog). Keep a viewport-sized window: tail-follow
+  # ends at the newest entry, while PageUp/PageDown move the window end
+  # through the history without rendering everything in between.
   defp window_panel_entries(entries, assigns) do
-    height = Map.get(assigns, :transcript_height, 18) || 18
-    budget = max(height * 3, 48)
+    height = max(Map.get(assigns, :transcript_height, 18) || 18, 1)
     width = current_markdown_width(assigns)
+    total = length(entries)
 
-    {kept, _used} =
-      entries
-      |> Enum.reverse()
-      |> Enum.reduce_while({[], 0}, fn entry, {acc, used} ->
-        lines = estimated_entry_lines(entry, width)
+    end_index =
+      case Map.get(assigns, :transcript_scroll_end) do
+        nil -> total
+        index when is_integer(index) -> index |> max(1) |> min(max(total, 1))
+      end
 
-        if used > 0 and used + lines > budget do
-          {:halt, {acc, used}}
-        else
-          {:cont, {[entry | acc], used + lines}}
-        end
-      end)
-
-    kept
+    entries
+    |> Enum.take(end_index)
+    |> Enum.reverse()
+    |> Enum.reduce_while({[], 0}, fn entry, {acc, used} ->
+      if used >= height do
+        {:halt, {acc, used}}
+      else
+        {:cont, {[entry | acc], used + estimated_entry_lines(entry, width)}}
+      end
+    end)
+    |> elem(0)
   end
 
   defp estimated_entry_lines(entry, width) do

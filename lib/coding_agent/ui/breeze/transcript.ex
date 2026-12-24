@@ -32,21 +32,36 @@ defmodule CodingAgent.UI.Breeze.Transcript do
   @doc """
   Render markdown for a transcript entry as Breeze text spans, stripping the
   leading `#` marker from headings while preserving Breeze's heading style.
+  Reasoning entries use the muted variant: no heading/code colour pops out,
+  and every span is italic so thinking stays visually subordinate to the
+  agent's actual answer.
   """
-  @spec render_markdown(String.t(), pos_integer()) :: [BackBreeze.TextSpan.t()]
-  def render_markdown(text, width) do
-    text
-    |> Breeze.Markdown.render(width)
-    |> Enum.map(fn
-      %BackBreeze.TextSpan{style: %{background_color: 3}, text: span_text} = span ->
-        stripped = Regex.replace(~r/^#+\s*/, span_text, "")
-        padding = String.length(span_text) - String.length(stripped)
+  @spec render_markdown(String.t(), pos_integer(), role() | nil) :: [BackBreeze.TextSpan.t()]
+  def render_markdown(text, width, role \\ nil) do
+    spans =
+      text
+      |> Breeze.Markdown.render(width)
+      |> Enum.map(fn
+        %BackBreeze.TextSpan{style: %{background_color: 3}, text: span_text} = span ->
+          stripped = Regex.replace(~r/^#+\s*/, span_text, "")
+          padding = String.length(span_text) - String.length(stripped)
 
-        %{span | text: stripped <> String.duplicate(" ", max(padding, 0))}
+          %{span | text: stripped <> String.duplicate(" ", max(padding, 0))}
 
-      span ->
-        span
-    end)
+        span ->
+          span
+      end)
+
+    if role == :reasoning, do: Enum.map(spans, &mute_span/1), else: spans
+  end
+
+  defp mute_span(%BackBreeze.TextSpan{style: style} = span) do
+    style =
+      style
+      |> Map.drop([:foreground_color, :background_color])
+      |> Map.put(:italic, true)
+
+    %{span | style: style}
   end
 
   @spec panel_view(entry() | map(), pos_integer() | nil) :: map()
@@ -60,7 +75,7 @@ defmodule CodingAgent.UI.Breeze.Transcript do
       if markdown? do
         case Map.get(entry, :markdown_cache) do
           %{width: ^markdown_width, spans: spans} -> spans
-          _ -> render_markdown(text, markdown_width)
+          _ -> render_markdown(text, markdown_width, role)
         end
       end
 
@@ -77,7 +92,8 @@ defmodule CodingAgent.UI.Breeze.Transcript do
 
   @spec from_display(map()) :: entry()
   def from_display(%{kind: kind, text: text} = row) do
-    base = %{role: map_kind(kind), text: text}
+    seq = Map.get(row, :seq)
+    base = %{role: map_kind(kind), text: text, id: "display-#{seq}"}
 
     base =
       case Map.get(row, :agent) do
@@ -96,7 +112,7 @@ defmodule CodingAgent.UI.Breeze.Transcript do
 
         base
         |> Map.put(:label, label)
-        |> Map.put(:id, "tool-display-#{Map.get(row, :seq)}")
+        |> Map.put(:id, "tool-display-#{seq}")
 
       _ ->
         base
@@ -139,7 +155,7 @@ defmodule CodingAgent.UI.Breeze.Transcript do
 
   defp role_label_class(:user), do: "bold text-primary"
   defp role_label_class(:assistant), do: "bold text-success"
-  defp role_label_class(:reasoning), do: "italic text-warning"
+  defp role_label_class(:reasoning), do: "italic text-muted"
   defp role_label_class(:tool), do: "bold text-accent"
   defp role_label_class(:summary), do: "bold text-primary"
   defp role_label_class(:handoff), do: "bold text-primary"

@@ -84,7 +84,8 @@ defmodule CodingAgent.CLI do
       CODING_AGENT_WORKSPACE_MANIFEST, GITSPACE_* context.
 
     In the TUI: Ctrl+Enter or Shift+Enter sends, Enter adds a newline.
-    F10 quits; Esc twice quits when idle.
+    PageUp/PageDown scroll the panel transcript; F10 quits; Esc twice
+    quits when idle.
     """
   end
 

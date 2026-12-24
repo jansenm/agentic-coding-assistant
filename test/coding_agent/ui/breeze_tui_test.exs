@@ -762,6 +762,58 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute text =~ "marker 1\n"
   end
 
+  test "PageUp/PageDown scroll the panel transcript back and return to the tail" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    for i <- 1..30 do
+      assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:info, "marker #{i}"}})
+    end
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "marker 30"
+    refute text =~ "↑ scrolled"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "PageUp")
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "↑ scrolled (PgDn=bottom)"
+    refute text =~ "marker 30"
+    assert text =~ ~r/marker (2[0-9]|1[0-9])/
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "PageDown")
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "marker 30"
+    refute text =~ "↑ scrolled"
+  end
+
+  test "reasoning markdown is muted and italic, distinct from assistant markdown" do
+    text = "## Think\n\n- **bold** item and `code`"
+
+    reasoning =
+      CodingAgent.UI.Breeze.Transcript.panel_view(
+        %{role: :reasoning, text: text},
+        60
+      )
+
+    assert reasoning.label_class == "italic text-muted"
+
+    assert Enum.all?(reasoning.markdown_spans, fn span ->
+             span.style[:italic] == true and
+               not Map.has_key?(span.style, :foreground_color) and
+               not Map.has_key?(span.style, :background_color)
+           end)
+
+    assistant =
+      CodingAgent.UI.Breeze.Transcript.panel_view(
+        %{role: :assistant, text: text},
+        60
+      )
+
+    assert assistant.label_class == "bold text-success"
+    refute Enum.all?(assistant.markdown_spans, &(&1.style[:italic] == true))
+  end
+
   test "printable input recovers when focus is stale and no modal is open" do
     {session, _sid} = start_breeze()
     Breeze.Test.render_text!(session)
@@ -2406,6 +2458,22 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert invalidations <= 10
     assert renders <= 10
+
+    view = :sys.get_state(server).view_pid
+    child_id = "stream-child-#{System.unique_integer([:positive])}"
+    send(view, {:agent, sid, {:subagent_started, child_id, "explore", "openai:gpt-4o"}})
+    Process.sleep(100)
+    before_child = GenServer.call(server, :stats)
+
+    for i <- 1..500 do
+      send(view, {:agent, child_id, {:reasoning_deltas, "child chunk #{i}\n"}})
+    end
+
+    Process.sleep(150)
+    after_child = GenServer.call(server, :stats)
+
+    assert Map.get(after_child, :child_invalidated_count, 0) -
+             Map.get(before_child, :child_invalidated_count, 0) <= 10
 
     flush_terminal()
     send(pid, {reader, {:data, "ok"}})

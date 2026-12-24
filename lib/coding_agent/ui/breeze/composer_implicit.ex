@@ -37,6 +37,8 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
     :switch_agent,
     :history_prev,
     :history_next,
+    :scroll_up,
+    :scroll_down,
     :interrupt,
     :abort,
     :menu

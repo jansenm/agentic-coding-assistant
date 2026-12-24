@@ -122,10 +122,9 @@ defmodule CodingAgent.UI.Keymap do
       kill_line: [key(:ctrl_u)],
       history_prev: [key(:ctrl_p), key(:arrow_up, :ctrl)],
       history_next: [key(:ctrl_n), key(:arrow_down, :ctrl)],
-      # Reserved for terminal scrollback in the default inline Breeze view:
-      # the transcript lives in terminal scrollback, so use the terminal's
-      # own scrolling keys (e.g. Shift+PageUp). Kept as named defaults for
-      # compatibility and fullscreen components; the app does not consume them.
+      # Panel transcript scrolling (PgUp/PgDn); the inline view's completed
+      # transcript lives in terminal scrollback, so terminal copy-mode /
+      # Shift+PageUp remains the way to scroll there.
       scroll_up: [key(:page_up)],
       scroll_down: [key(:page_down)],
       # tool-output toggle: ctrl-t ('t' must stay free for text input;
