@@ -187,6 +187,34 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
     assert Process.alive?(pid)
   end
 
+  test "server logs pending roots as session workspace roots" do
+    test_pid = self()
+    previous_level = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: previous_level) end)
+
+    log =
+      capture_log(fn ->
+        {:ok, pid} =
+          Reaper.Server.start_link(
+            name: nil,
+            initial_delay_ms: 0,
+            interval_ms: :never,
+            runner: fn ->
+              send(test_pid, :scan_ran)
+              %{sessions: 0, handoffs: 0, pending: 3}
+            end
+          )
+
+        assert_receive :scan_ran, 1_000
+        _ = :sys.get_state(pid)
+        GenServer.stop(pid)
+      end)
+
+    assert log =~ "workspace reaper: 3 missing session workspace root(s) in grace period"
+    refute log =~ "missing workspace root"
+  end
+
   test "waits for the grace period and clears tracking when the workspace reappears" do
     dir = dir!("grace")
     id = "reaper-grace-#{System.unique_integer([:positive])}"

@@ -68,7 +68,9 @@ defmodule CodingAgent.Core.Workspace.Reaper.Server do
       end
 
       if pending > 0 do
-        Logger.info("workspace reaper: #{pending} missing workspace root(s) in grace period")
+        Logger.info(
+          "workspace reaper: #{pending} missing session workspace root(s) in grace period"
+        )
       end
     end
 

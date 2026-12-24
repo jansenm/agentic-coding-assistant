@@ -4,13 +4,14 @@
 
 defmodule CodingAgent.Core.Workspace.Reaper do
   @moduledoc """
-  Reconciles store rows against workspaces that no longer exist on disk
-  (phase 04 step 5 follow-up, ADR 055).
+  Reconciles store rows against persisted session-workspace roots that no
+  longer exist on disk (phase 04 step 5 follow-up, ADR 055).
 
-  A workspace can disappear without any lifecycle notification — most
-  commonly via `rm -rf`. On startup and periodically, this pass tracks
-  missing workspace roots for a grace period (default 7 days) and only
-  deletes after the grace elapsed:
+  A session workspace root — a Gitspace workspace root, a member checkout or
+  a plain fallback directory — can disappear without any lifecycle
+  notification, most commonly via `rm -rf`. On startup and periodically,
+  this pass tracks these missing session workspace roots for a grace period
+  (default 7 days) and only deletes after the grace elapsed:
 
     * persisted sessions whose active workspace root has been missing for
       at least the grace period are deleted (skipping live sessions;
@@ -50,7 +51,7 @@ defmodule CodingAgent.Core.Workspace.Reaper do
   @spec initial_delay_ms() :: non_neg_integer() | :never
   def initial_delay_ms, do: Keyword.get(config(), :initial_delay_ms, @initial_delay_ms)
 
-  @doc "How long a missing workspace root is kept before cleanup (default 7 days)."
+  @doc "How long a missing session workspace root is kept before cleanup (default 7 days)."
   @spec grace_ms() :: non_neg_integer()
   def grace_ms, do: Keyword.get(config(), :grace_ms, @grace_ms)
 
@@ -63,8 +64,8 @@ defmodule CodingAgent.Core.Workspace.Reaper do
     * `:grace_ms` — override the configured grace period.
 
   Returns `%{sessions:, handoffs:, pending:}` where `pending` is the count
-  of missing workspace roots / rootless orphan artifacts still inside their
-  grace period.
+  of missing session workspace roots / rootless orphan artifacts still inside
+  their grace period.
   """
   @spec run(keyword()) :: %{
           sessions: non_neg_integer(),
