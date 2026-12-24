@@ -72,6 +72,16 @@ Consequences
   (panel transcript or inline scrollback). The question wizard supports
   single/multi-select, default selection, custom answers and Esc-skip-all,
   and async session/decision failures resync status instead of leaving the
-  view stuck on `running`. The default `mix tui` remains ExRatatui until
-  full parity (remaining command actions like /tools and /sidebar) and
-  real-terminal cutover gates are complete.
+  view stuck on `running`. `/tools` toggles compact/expanded tool output
+  (compact is the default; long output shows a head preview and an
+  elision hint, and panel mode re-renders existing tool entries while
+  inline scrollback applies it to output written after the toggle),
+  `/sidebar` opens the session card overlay (identity, todos and active
+  subagents; Breeze has no permanent sidebar), and `/debug` toggles a
+  diagnostics line in the deck. The composer now threads the whole
+  `ui.toml` keymap through `ComposerImplicit`, so non-editing actions
+  (`toggle_tool_output`, `switch_agent`, `history_prev`/`history_next`,
+  `interrupt`, `abort`) and custom bindings are honored; Esc keeps the
+  ExRatatui double-press semantics for stop/quit, and sent prompts feed a
+  recall history. The default `mix tui` remains ExRatatui until full parity
+  (session picker UX, real-terminal cutover gates) is complete.

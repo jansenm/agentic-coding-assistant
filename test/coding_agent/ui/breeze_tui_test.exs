@@ -231,6 +231,206 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.metadata(session).assigns.model == "openai:gpt-4o"
   end
 
+  test "/tools toggles compact and expanded tool output" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+    long = Enum.map_join(1..8, "\n", &"tool line #{&1}")
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:tool_executed, "shell", long, %{}}})
+
+    [entry] = entries(session)
+    assert entry.role == :tool
+    assert entry.text =~ "tool line 4"
+    refute entry.text =~ "tool line 8"
+    assert entry.text =~ "4 more lines"
+    refute Breeze.Test.render_text!(session) =~ "tool line 8"
+
+    assert {:noreply, "composer", true} = type(session, "/tools")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.tool_output_expanded? == true
+    assert Enum.any?(meta.entries, &(&1[:role] == :info and &1[:text] =~ "expanded"))
+    assert Breeze.Test.render_text!(session) =~ "tool line 8"
+
+    _ = Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/tools")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.tool_output_expanded? == false
+    refute Breeze.Test.render_text!(session) =~ "tool line 8"
+  end
+
+  test "/sidebar opens the session card overlay and Esc closes it" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "/sidebar")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_title_override == "sidebar"
+    assert Enum.any?(meta.overlay_lines, &(&1 =~ "session   #{sid}"))
+    assert Enum.any?(meta.overlay_lines, &(&1 =~ "workspace"))
+    assert Enum.any?(meta.overlay_lines, &(&1 =~ "model     openai:gpt-4o"))
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "sidebar"
+    assert text =~ "sandbox"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    assert Breeze.Test.metadata(session).assigns.overlay_lines == nil
+  end
+
+  test "/sidebar shows live todos and active subagents" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    todos = [
+      %{"content" => "write tests", "status" => "completed"},
+      %{"content" => "ship it", "status" => "in_progress"}
+    ]
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:todos_updated, todos}})
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:subagent_started, "child-1", "explore", "openai:gpt-4o"}}
+             )
+
+    assert {:noreply, "composer", true} = type(session, "/sidebar")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    lines = Breeze.Test.metadata(session).assigns.overlay_lines
+    assert Enum.any?(lines, &(&1 =~ "✓ write tests"))
+    assert Enum.any?(lines, &(&1 =~ "◐ ship it"))
+    assert Enum.any?(lines, &(&1 =~ "explore · openai:gpt-4o"))
+  end
+
+  test "/debug toggles the debug line" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+    refute Breeze.Test.render_text!(session) =~ "debug ·"
+
+    assert {:noreply, "composer", true} = type(session, "/debug")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.debug_visible? == true
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "debug ·"
+    assert text =~ "mode=panel"
+    assert text =~ "100x30"
+
+    _ = Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/debug")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    render = Breeze.Test.render_text!(session)
+    refute render =~ "debug ·"
+  end
+
+  test "Tab cycles the primary agent through the configured keymap" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+    assert Breeze.Test.metadata(session).assigns.agent == "build"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Tab")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.agent == "plan"
+    assert Breeze.Test.render_text!(session) =~ "agent → plan"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Tab")
+    assert Breeze.Test.metadata(session).assigns.agent == "build"
+  end
+
+  test "Ctrl-T toggles tool output and custom bindings are honored" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "t", "ctrlKey" => true})
+
+    assert Breeze.Test.metadata(session).assigns.tool_output_expanded? == true
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "\x14")
+    assert Breeze.Test.metadata(session).assigns.tool_output_expanded? == false
+  end
+
+  test "Ctrl-P/Ctrl-N navigate sent prompt history" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    for text <- ["first", "second"] do
+      assert {:noreply, "composer", true} = type(session, text)
+
+      assert {:noreply, "composer", true} =
+               Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+      assert Breeze.Test.metadata(session).assigns.composer == ""
+      _ = Breeze.Test.render_text!(session)
+    end
+
+    assert {:noreply, "composer", true} = type(session, "draft")
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "\x10")
+    assert Breeze.Test.metadata(session).assigns.composer == "second"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "\x10")
+    assert Breeze.Test.metadata(session).assigns.composer == "first"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "\x0e")
+    assert Breeze.Test.metadata(session).assigns.composer == "second"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "\x0e")
+    assert Breeze.Test.metadata(session).assigns.composer == "draft"
+  end
+
+  test "Esc while running needs a second press to interrupt" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "run something")
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert Breeze.Test.metadata(session).assigns.status == :running
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.stop_confirm? == true
+    assert Breeze.Test.render_text!(session) =~ "Esc again to stop"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.stop_confirm? == false
+    assert meta.status == :interrupting
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "interrupting"))
+    assert Session.state(sid) != :not_found
+  end
+
+  test "Esc while idle needs a second press to quit" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    assert Breeze.Test.metadata(session).assigns.quit_confirm? == true
+    assert Breeze.Test.render_text!(session) =~ "Esc again to quit"
+
+    assert {:stop, "composer", true} = Breeze.Test.input(session, "Escape")
+  end
+
   test "question overlay renders, supports single/multi-select and Enter/Esc semantics" do
     {session, sid} = start_breeze()
     Breeze.Test.render_text!(session)

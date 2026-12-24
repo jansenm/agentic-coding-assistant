@@ -27,8 +27,13 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.Session.{Export, State, Store, ToolRunner}
   alias CodingAgent.Core.Tools.ListFiles
   alias CodingAgent.Core.Workspace
-  alias CodingAgent.UI.Breeze.Transcript
+  alias CodingAgent.UI.Breeze.{ComposerImplicit, Transcript}
   alias CodingAgent.UI.{Commands, Display, Keymap, Stats, Tabs}
+
+  # Esc confirmation windows mirror the ExRatatui TUI: a lone Esc never
+  # stops or quits, a second Esc within the window does.
+  @stop_confirm_window 1_500
+  @quit_confirm_window 3_000
 
   @impl true
   def mount(opts, term) do
@@ -72,6 +77,15 @@ defmodule CodingAgent.UI.BreezeTui do
       overlay_lines: nil,
       overlay_title_override: nil,
       note: nil,
+      tool_output_expanded?: false,
+      debug_visible?: false,
+      history: [],
+      history_index: nil,
+      history_draft: nil,
+      stop_confirm?: false,
+      stop_armed_at: 0,
+      quit_confirm?: false,
+      quit_armed_at: 0,
       test_mode?: test_mode?
     }
 
@@ -92,7 +106,7 @@ defmodule CodingAgent.UI.BreezeTui do
   def render(assigns) do
     screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
     screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
-    deck_height = 8
+    deck_height = if Map.get(assigns, :debug_visible?, false), do: 9, else: 8
     transcript_height = max(screen_height - 1 - deck_height, 1)
 
     assigns = Map.put(assigns, :overlay, overlay(assigns))
@@ -122,6 +136,7 @@ defmodule CodingAgent.UI.BreezeTui do
           ),
         status_text: status_text(assigns),
         stream_preview: stream_preview(assigns),
+        debug_text: debug_text(assigns),
         overlay_title: overlay_title(assigns),
         overlay_lines: Map.get(assigns, :overlay_lines) || overlay_lines(assigns),
         overlay_hint: overlay_hint(assigns)
@@ -171,7 +186,13 @@ defmodule CodingAgent.UI.BreezeTui do
           <box :if={@stream_preview != ""} class="text">{@stream_preview}</box>
           <box :if={@stream_preview == ""} class="text-muted"></box>
         </box>
-        <.composer value={@composer} send_spec={@send_spec} />
+        <box
+          :if={@debug_visible?}
+          class="width-full height-1 overflow-hidden text-muted"
+        >
+          {@debug_text}
+        </box>
+        <.composer value={@composer} send_spec={@send_spec} keymap={@keymap} />
         <box class="inline width-full height-1 overflow-hidden">
           <.keybinding_bar keybindings={@breeze.keybindings} />
         </box>
@@ -182,6 +203,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   attr(:value, :string, default: "")
   attr(:send_spec, :string, default: "ctrl-enter,shift-enter,alt-enter")
+  attr(:keymap, :any, default: nil)
 
   defp composer(assigns) do
     ~H"""
@@ -194,6 +216,7 @@ defmodule CodingAgent.UI.BreezeTui do
         br-change="composer_changed"
         br-submit="send"
         composer-send={@send_spec}
+        composer-keymap={@keymap}
         textarea-value={@value}
         textarea-placeholder="Message the agent… (Ctrl+Enter / Shift+Enter send · Enter adds a newline)"
         class="width-full height-full border-none"
@@ -207,8 +230,12 @@ defmodule CodingAgent.UI.BreezeTui do
   # -- Events -----------------------------------------------------------------
 
   @impl true
+  def handle_event("composer_changed", {:key_action, action}, term) do
+    run_key_action(term, action)
+  end
+
   def handle_event("composer_changed", %{value: value}, term) do
-    term = assign(term, composer: value)
+    term = assign(term, composer: value, stop_confirm?: false, quit_confirm?: false)
 
     case file_trigger(value) do
       {:ok, base, query} ->
@@ -249,16 +276,21 @@ defmodule CodingAgent.UI.BreezeTui do
         {:noreply, question_input(term, event)}
 
       true ->
-        next =
-          case key do
-            "y" -> overlay_decision(term, :yes)
-            "n" -> overlay_decision(term, :no)
-            "e" -> overlay_decision(term, :edit)
-            "Escape" -> overlay_decision(term, :escape)
-            _ -> term
-          end
+        if term.assigns.pending != [] or term.assigns.budget_prompt != nil or
+             term.assigns.doom_prompt != nil do
+          decision =
+            case key do
+              "y" -> :yes
+              "n" -> :no
+              "e" -> :edit
+              "Escape" -> :escape
+              _ -> nil
+            end
 
-        {:noreply, next}
+          if decision, do: {:noreply, overlay_decision(term, decision)}, else: {:noreply, term}
+        else
+          keymap_input(term, event)
+        end
     end
   end
 
@@ -310,7 +342,15 @@ defmodule CodingAgent.UI.BreezeTui do
 
   def handle_info({:agent, {:tool_executed, name, content}}, term) do
     term = flush_stream(term)
-    entry = %{role: :tool, label: "tool · #{name}", text: Display.cap_lines(to_string(content))}
+    text = to_string(content)
+
+    entry = %{
+      role: :tool,
+      label: "tool · #{name}",
+      text: tool_text(text, term.assigns.tool_output_expanded?),
+      content: text
+    }
+
     {:noreply, term |> touch() |> append_entry(entry) |> assign(active_tool: nil)}
   end
 
@@ -323,14 +363,25 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   def handle_info({:agent, {:status_changed, :running}}, term) do
-    {:noreply, term |> touch() |> assign(status: :running, pending: []) |> focus_composer()}
+    {:noreply,
+     term
+     |> touch()
+     |> assign(status: :running, pending: [], stop_confirm?: false)
+     |> focus_composer()}
   end
 
   def handle_info({:agent, {:status_changed, :idle}}, term) do
     {:noreply,
      term
      |> touch()
-     |> assign(status: :idle, pending: [], budget_prompt: nil, doom_prompt: nil, active_tool: nil)
+     |> assign(
+       status: :idle,
+       pending: [],
+       budget_prompt: nil,
+       doom_prompt: nil,
+       active_tool: nil,
+       stop_confirm?: false
+     )
      |> focus_composer()}
   end
 
@@ -551,7 +602,18 @@ defmodule CodingAgent.UI.BreezeTui do
           term
           |> append_entry(%{role: :user, text: text})
           |> touch()
-          |> assign(composer: "", status: :running, stream: "", reasoning: "", active_tool: nil)
+          |> assign(
+            composer: "",
+            status: :running,
+            stream: "",
+            reasoning: "",
+            active_tool: nil,
+            history: [text | Map.get(term.assigns, :history, [])],
+            history_index: nil,
+            history_draft: nil,
+            stop_confirm?: false,
+            quit_confirm?: false
+          )
           |> focus_composer()
 
         if term.assigns.test_mode? do
@@ -669,6 +731,27 @@ defmodule CodingAgent.UI.BreezeTui do
     term
     |> assign(overlay_lines: keymap_lines(term.assigns.keymap), overlay_title_override: "keymaps")
     |> focus_overlay()
+  end
+
+  defp run_command(term, %{action: :toggle_tool_output}, _args), do: toggle_tool_output(term)
+
+  defp run_command(term, %{action: :toggle_sidebar}, _args) do
+    if term.assigns.overlay_lines != nil and term.assigns.overlay_title_override == "sidebar" do
+      close_overlay(term)
+    else
+      term
+      |> assign(
+        overlay_lines: sidebar_lines(term),
+        overlay_title_override: "sidebar",
+        palette: nil,
+        file_popup: nil
+      )
+      |> focus_overlay()
+    end
+  end
+
+  defp run_command(term, %{action: :toggle_debug}, _args) do
+    assign(term, debug_visible?: not Map.get(term.assigns, :debug_visible?, false))
   end
 
   defp run_command(term, %{action: action}, _args) do
@@ -1070,17 +1153,24 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp seed_history_after_switch(%{assigns: %{mode: :panel}} = term, session_id) do
-    entries = session_id |> Store.display() |> Enum.map(&Transcript.from_display/1)
+    entries =
+      session_id
+      |> Store.display()
+      |> Enum.map(&Transcript.from_display/1)
+      |> Enum.map(&seed_tool_entry(&1, term.assigns.tool_output_expanded?))
+
     assign(term, entries: entries)
   end
 
   defp seed_history_after_switch(%{assigns: %{mode: :inline}} = term, session_id) do
     if is_pid(Map.get(term, :server)) do
       Enum.reduce(Store.display(session_id), term, fn row, acc ->
-        Breeze.View.append_scrollback(
-          acc,
-          Transcript.format_for_scrollback(Transcript.from_display(row))
-        )
+        entry =
+          row
+          |> Transcript.from_display()
+          |> seed_tool_entry(term.assigns.tool_output_expanded?)
+
+        Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
       end)
     else
       term
@@ -1091,6 +1181,143 @@ defmodule CodingAgent.UI.BreezeTui do
     term
     |> assign(palette: nil, overlay_lines: nil, overlay_title_override: nil)
     |> focus_composer()
+  end
+
+  defp toggle_tool_output(term) do
+    expanded? = not Map.get(term.assigns, :tool_output_expanded?, false)
+
+    note =
+      if expanded?,
+        do: "· tool output: expanded",
+        else: "· tool output: compact (use /tools or Ctrl-T to expand)"
+
+    term
+    |> assign(tool_output_expanded?: expanded?)
+    |> append_entry(%{role: :info, text: note})
+    |> focus_composer()
+  end
+
+  defp keymap_input(term, event) do
+    action = ComposerImplicit.resolve_action(event, term.assigns.keymap)
+
+    if action in [
+         :toggle_tool_output,
+         :switch_agent,
+         :history_prev,
+         :history_next,
+         :interrupt,
+         :abort
+       ] do
+      run_key_action(term, action)
+    else
+      {:noreply, term}
+    end
+  end
+
+  defp run_key_action(term, :toggle_tool_output), do: {:noreply, toggle_tool_output(term)}
+  defp run_key_action(term, :switch_agent), do: {:noreply, cycle_agent(term)}
+  defp run_key_action(term, :history_prev), do: {:noreply, history_step(term, +1)}
+  defp run_key_action(term, :history_next), do: {:noreply, history_step(term, -1)}
+  defp run_key_action(term, :interrupt), do: interrupt(term)
+  defp run_key_action(term, :abort), do: {:stop, term}
+  defp run_key_action(term, _action), do: {:noreply, term}
+
+  defp cycle_agent(term) do
+    names =
+      term
+      |> primary_agents()
+      |> Enum.map(& &1.name)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    case names do
+      [] ->
+        term
+        |> append_entry(%{role: :info, text: "· no primary agents to switch"})
+        |> focus_composer()
+
+      _ ->
+        current = term.assigns.agent
+        idx = Enum.find_index(names, &(&1 == current))
+
+        next =
+          cond do
+            is_nil(idx) -> hd(names)
+            idx == length(names) - 1 -> hd(names)
+            true -> Enum.at(names, idx + 1)
+          end
+
+        set_agent(term, next)
+    end
+  end
+
+  defp history_step(%{assigns: %{history: []}} = term, _dir), do: term
+
+  defp history_step(term, dir) do
+    history = term.assigns.history
+    n = length(history)
+    idx = if term.assigns.history_index == nil, do: -1, else: term.assigns.history_index
+    idx = min(max(idx + dir, -1), n - 1)
+
+    cond do
+      idx == -1 ->
+        draft = Map.get(term.assigns, :history_draft) || ""
+
+        term
+        |> assign(composer: draft, history_index: nil)
+        |> focus_composer()
+
+      term.assigns.history_index == nil ->
+        draft = term.assigns.composer
+        value = Enum.at(history, idx)
+
+        term
+        |> assign(composer: value, history_index: idx, history_draft: draft)
+        |> focus_composer()
+
+      true ->
+        value = Enum.at(history, idx)
+
+        term
+        |> assign(composer: value, history_index: idx)
+        |> focus_composer()
+    end
+  end
+
+  defp interrupt(term) do
+    if term.assigns.status in [:running, :interrupting] do
+      now = System.monotonic_time(:millisecond)
+
+      armed? =
+        Map.get(term.assigns, :stop_confirm?, false) and
+          now - Map.get(term.assigns, :stop_armed_at, 0) <= @stop_confirm_window
+
+      if armed? do
+        Session.interrupt(term.assigns.session_id)
+        Tabs.interrupt_running(term.assigns.tabs)
+
+        term =
+          term
+          |> assign(status: :interrupting, stop_confirm?: false, quit_confirm?: false)
+          |> append_entry(%{role: :info, text: "· interrupting…"})
+
+        {:noreply, term}
+      else
+        {:noreply, assign(term, stop_confirm?: true, stop_armed_at: now)}
+      end
+    else
+      now = System.monotonic_time(:millisecond)
+
+      armed? =
+        Map.get(term.assigns, :quit_confirm?, false) and
+          now - Map.get(term.assigns, :quit_armed_at, 0) <= @quit_confirm_window
+
+      if armed? do
+        {:stop, assign(term, quit_confirm?: false)}
+      else
+        {:noreply, assign(term, quit_confirm?: true, quit_armed_at: now)}
+      end
+    end
   end
 
   defp keymap_lines(keymap) do
@@ -1681,20 +1908,35 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp maybe_seed_history(term, session_id, :panel) do
-    entries = session_id |> Store.display() |> Enum.map(&Transcript.from_display/1)
+    entries =
+      session_id
+      |> Store.display()
+      |> Enum.map(&Transcript.from_display/1)
+      |> Enum.map(&seed_tool_entry(&1, term.assigns.tool_output_expanded?))
+
     assign(term, entries: entries)
   end
 
   defp maybe_seed_history(term, session_id, :inline) do
     if is_pid(Map.get(term, :server)) do
       Enum.reduce(Store.display(session_id), term, fn row, acc ->
-        entry = Transcript.from_display(row)
+        entry =
+          row
+          |> Transcript.from_display()
+          |> seed_tool_entry(term.assigns.tool_output_expanded?)
+
         Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
       end)
     else
       term
     end
   end
+
+  defp seed_tool_entry(%{role: :tool, text: text} = entry, expanded?) do
+    entry |> Map.put(:content, text) |> Map.put(:text, tool_text(text, expanded?))
+  end
+
+  defp seed_tool_entry(entry, _expanded?), do: entry
 
   defp focus_composer(term), do: Breeze.View.focus(term, "composer")
   defp focus_overlay(term), do: Breeze.View.focus(term, "overlay")
@@ -1714,6 +1956,90 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
+  defp sidebar_lines(term) do
+    identity = [
+      "session   #{term.assigns.session_id}",
+      "workspace #{term.assigns.workspace || "-"}",
+      "root      #{term.assigns.workspace_root || "-"}",
+      "sandbox   #{term.assigns.sandbox_label || "single root"}",
+      "agent     #{term.assigns.active_agent || term.assigns.agent || "-"}",
+      "model     #{term.assigns.model || "-"}",
+      "status    #{term.assigns.status}"
+    ]
+
+    live = sidebar_live_lines(term)
+    if live == [], do: identity, else: identity ++ ["" | live]
+  end
+
+  defp sidebar_live_lines(term) do
+    todos =
+      case Map.get(term.assigns, :todos, []) do
+        [] ->
+          []
+
+        list ->
+          lines = list |> Enum.take(8) |> Enum.map(&sidebar_todo_line/1)
+          extra = if length(list) > 8, do: ["… +#{length(list) - 8} more"], else: []
+          ["todos"] ++ lines ++ extra
+      end
+
+    subagents =
+      case term.assigns.tabs.subagents
+           |> Enum.reject(fn {_id, child} -> Map.get(child, :finished?, false) end) do
+        [] ->
+          []
+
+        list ->
+          lines =
+            list
+            |> Enum.take(8)
+            |> Enum.map(fn {id, child} ->
+              active? = term.assigns.tabs.active == id
+              marker = if active?, do: "▸ ", else: "· "
+              "#{marker}#{Map.get(child, :agent) || "?"} · #{Map.get(child, :model) || "-"}"
+            end)
+
+          ["subagents"] ++ lines
+      end
+
+    case Enum.reject([todos, subagents], &(&1 == [])) do
+      [] -> []
+      [only] -> only
+      [first, second] -> first ++ [""] ++ second
+    end
+  end
+
+  defp sidebar_todo_line(todo) do
+    status = to_string(todo["status"] || todo[:status] || "pending")
+    content = to_string(todo["content"] || todo[:content] || "")
+
+    glyph =
+      case status do
+        "completed" -> "✓"
+        "in_progress" -> "◐"
+        _ -> "○"
+      end
+
+    "#{glyph} #{content}"
+  end
+
+  defp debug_text(assigns) do
+    tabs = assigns.tabs
+    focus = get_in(assigns, [:breeze, :focused]) || "-"
+    size = get_in(assigns, [:breeze, :terminal])
+
+    size_text =
+      case size do
+        %{width: w, height: h} -> "#{w}x#{h}"
+        _ -> "-"
+      end
+
+    "debug · #{String.slice(to_string(assigns.session_id), 0, 12)} · mode=#{assigns.mode}" <>
+      " · entries=#{length(assigns.entries)} · pending=#{length(assigns.pending)}" <>
+      " · tabs=#{map_size(tabs.subagents)} · stream=#{byte_size(to_string(assigns.stream))}" <>
+      " · focus=#{focus} · #{size_text}"
+  end
+
   defp status_text(assigns) do
     status =
       case assigns.status do
@@ -1729,14 +2055,53 @@ defmodule CodingAgent.UI.BreezeTui do
     todo = if assigns.todos not in [nil, []], do: " · #{length(assigns.todos)} todos", else: ""
     view = if Tabs.empty?(assigns.tabs), do: "", else: " · view #{active_view_label(assigns)}"
 
-    "#{status} · #{assigns.active_agent || assigns.agent} · #{assigns.model}#{activity}#{todo}#{view}"
+    confirm =
+      cond do
+        Map.get(assigns, :quit_confirm?, false) -> " · Esc again to quit"
+        Map.get(assigns, :stop_confirm?, false) -> " · Esc again to stop"
+        true -> ""
+      end
+
+    "#{status} · #{assigns.active_agent || assigns.agent} · #{assigns.model}" <>
+      "#{activity}#{todo}#{view}#{confirm}"
   end
 
   defp panel_entries(assigns) do
-    if Tabs.active_id(assigns.tabs) != nil do
-      active_child_entries(assigns.tabs)
+    entries =
+      if Tabs.active_id(assigns.tabs) != nil do
+        active_child_entries(assigns.tabs)
+      else
+        assigns.entries
+      end
+
+    expanded? = Map.get(assigns, :tool_output_expanded?, false)
+
+    Enum.map(entries, fn
+      %{role: :tool, content: content} = entry when is_binary(content) ->
+        Map.put(entry, :text, tool_text(content, expanded?))
+
+      entry ->
+        entry
+    end)
+  end
+
+  defp tool_text(content, true), do: Display.cap_lines(content)
+
+  defp tool_text(content, false) do
+    lines =
+      content
+      |> String.split("\n")
+      |> Enum.reverse()
+      |> Enum.drop_while(&(&1 == ""))
+      |> Enum.reverse()
+
+    shown = Enum.take(lines, 4)
+
+    if length(lines) <= 4 do
+      Enum.join(lines, "\n")
     else
-      assigns.entries
+      Enum.join(shown, "\n") <>
+        "\n… #{length(lines) - 4} more lines (/tools or Ctrl-T to expand)"
     end
   end
 
