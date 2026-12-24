@@ -50,6 +50,15 @@ ADR vermerkt.
   entfernen. Dazu: `Prompt.git_repo?/1` prüft nur den Scope-Root.
 * **Pro-Modell-Fenstertabelle?** Die Auflösung ist heute Key plus Katalog;
   offen ist, ob eine `[context_windows]`-Tabelle gewünscht ist (ADR 037).
+* **Borrowed Members: behalten oder entfernen?** Der aktuelle Usecase ist
+  unklar; Gitspace `borrowed` ist ein symlink auf einen externen Checkout
+  (nicht von Gitspace verwaltet), der Coding Agent macht ihn deshalb
+  read-only. Denkbarer Usecase: einen externen Checkout (z. B. einen
+  Redesign-Branch) read-only als Kontext in einen anderen Workspace
+  einbinden, ohne einen eigenen Worktree/Branch anzulegen. Wenn sich dafür
+  kein echter Bedarf zeigt, später vollständig entfernen (Gitspace
+  `--borrow`/Ownership/Teardown-Unlink + Coding-Agent-Read-only-Sonderfall/
+  Sidebar-Badge), statt einen dritten Ownership-Modus daraus zu machen.
 
 ## Zuerst: Live-Smoke
 
