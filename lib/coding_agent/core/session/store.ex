@@ -35,12 +35,18 @@ defmodule CodingAgent.Core.Session.Store do
       display(session_id, seq, kind, text, agent, meta)  -- immutable record
       handoffs(id, source_session_id, ..., title, content, status,
                created_at, updated_at, reviewed_at, delivered_session_id)
+      session_bindings(session_id, binding_id, ..., current_flag, sandbox_count)
+      session_sandboxes(session_id, binding_id, sandbox_id, ..., checkpoints_count)
+      session_checkpoints(session_id, binding_id, sandbox_id, seq, ref, ...)
 
   The v1 `CREATE TABLE` below still declares the legacy ``scope_root`` column;
   migration v3 adds ``workspace_root``/``workspace_name``/``project``/
   ``binding_id`` with ``ALTER TABLE`` and backfills ``workspace_root`` from
   ``scope_root``. New saves write the workspace/binding columns and leave
-  ``scope_root`` unused.
+  ``scope_root`` unused. Migration v8 (ADR 057) adds the session-index
+  metadata columns and the binding/sandbox/checkpoint mirror tables; they are
+  derived from the state on every save and read by `list/0`, `query/1` and
+  `get_index/1` without decoding state BLOBs.
 
   The **agent view** (the context the next request is built from) is one
   `messages` row per `ReqLLM.Message`, each that message's exact
@@ -91,8 +97,10 @@ defmodule CodingAgent.Core.Session.Store do
   same discipline as the permission loader.
   """
 
+  alias CodingAgent.Core.Binding
   alias CodingAgent.Core.Handoff.Artifact
   alias CodingAgent.Core.Session.{Scratch, State}
+  alias CodingAgent.Core.Session.Index
   alias CodingAgent.Core.Workspace
   alias Exqlite.Sqlite3
   alias ReqLLM.Context
@@ -116,7 +124,7 @@ defmodule CodingAgent.Core.Session.Store do
   @format_version 3
 
   # Columns read for a listing; deliberately no `state`.
-  @summary_columns "id, saved_at, model, status, workspace_root, workspace_name, project, binding_id, size_bytes"
+  @summary_columns "id, saved_at, model, status, workspace_root, workspace_name, project, binding_id, size_bytes, title, agent, parent_session_id, lineage_kind, forked_workspace, handoff_id, handoff_source_workspace, handoff_source_project, binding_count, sandbox_count, checkpoint_count"
 
   @handoff_columns "id, source_session_id, source_workspace, source_workspace_root, source_project, target_project, target_workspace_root, title, content, status, created_at, updated_at, reviewed_at, delivered_session_id"
 
@@ -124,7 +132,7 @@ defmodule CodingAgent.Core.Session.Store do
   # of @format_version, which versions the agent-view BLOB's shape. This
   # one is stored in the DB header via `PRAGMA user_version` — the
   # idiomatic SQLite slot, no extra table.
-  @schema_version 7
+  @schema_version 8
 
   # A `delivering` handoff reservation is a lease: if the process dies
   # between reserve and complete/release, a later reserve/reaper can roll
@@ -156,7 +164,8 @@ defmodule CodingAgent.Core.Session.Store do
       {4, &migrate_v4/1},
       {5, &migrate_v5/1},
       {6, &migrate_v6/1},
-      {7, &migrate_v7/1}
+      {7, &migrate_v7/1},
+      {8, &migrate_v8/1}
     ]
   end
 
@@ -242,6 +251,69 @@ defmodule CodingAgent.Core.Session.Store do
   );
   """
 
+  # Schema v8 (ADR 057): read-side session index for phase 02. The derived
+  # tables mirror the bindings/sandboxes/checkpoints inside the state BLOB;
+  # sessions columns carry list/filter metadata. Rebuilt atomically on save.
+  @session_bindings_schema """
+  CREATE TABLE IF NOT EXISTS session_bindings (
+    session_id    TEXT NOT NULL,
+    binding_id    TEXT NOT NULL,
+    position      INTEGER NOT NULL,
+    workspace_name TEXT,
+    project       TEXT,
+    root          TEXT,
+    manifest_hash TEXT,
+    current_flag  INTEGER NOT NULL DEFAULT 0,
+    open_flag     INTEGER NOT NULL DEFAULT 1,
+    created_at    INTEGER,
+    closed_at     INTEGER,
+    reason        TEXT,
+    sandbox_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, binding_id)
+  );
+  CREATE INDEX IF NOT EXISTS session_bindings_session ON session_bindings(session_id, position);
+  CREATE INDEX IF NOT EXISTS session_bindings_root ON session_bindings(root);
+  """
+
+  @session_sandboxes_schema """
+  CREATE TABLE IF NOT EXISTS session_sandboxes (
+    session_id      TEXT NOT NULL,
+    binding_id      TEXT NOT NULL,
+    sandbox_id      TEXT NOT NULL,
+    position        INTEGER NOT NULL,
+    repo            TEXT,
+    member          TEXT,
+    name            TEXT,
+    root            TEXT,
+    ownership       TEXT,
+    role            TEXT,
+    branch          TEXT,
+    ref             TEXT,
+    head_sha        TEXT,
+    checkpoints_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, binding_id, sandbox_id)
+  );
+  CREATE INDEX IF NOT EXISTS session_sandboxes_session
+    ON session_sandboxes(session_id, binding_id, position);
+  """
+
+  @session_checkpoints_schema """
+  CREATE TABLE IF NOT EXISTS session_checkpoints (
+    session_id  TEXT NOT NULL,
+    binding_id  TEXT NOT NULL,
+    sandbox_id  TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    ref         TEXT,
+    commit_sha  TEXT,
+    tree_sha    TEXT,
+    staged_tree TEXT,
+    checkpoint_at INTEGER,
+    PRIMARY KEY (session_id, binding_id, sandbox_id, seq)
+  );
+  CREATE INDEX IF NOT EXISTS session_checkpoints_session
+    ON session_checkpoints(session_id, binding_id, sandbox_id, seq);
+  """
+
   # -- Persistence ------------------------------------------------------------
 
   @doc """
@@ -270,7 +342,8 @@ defmodule CodingAgent.Core.Session.Store do
       with_db(fn db ->
         transaction(db, fn ->
           with :ok <- write(db, state, payload, encoded),
-               :ok <- sync_messages(db, state.id, encoded) do
+               :ok <- sync_messages(db, state.id, encoded),
+               :ok <- sync_session_index(db, state) do
             :ok
           end
         end)
@@ -291,12 +364,16 @@ defmodule CodingAgent.Core.Session.Store do
   defp write(db, state, payload, encoded_messages) do
     message_bytes = Enum.reduce(encoded_messages, 0, fn b, acc -> acc + byte_size(b) end)
     {workspace_root, workspace_name, project, binding_id} = context_columns(state)
+    meta = index_metadata(state)
 
     sql = """
     INSERT INTO sessions
       (id, format_version, saved_at, model, status,
-       workspace_root, workspace_name, project, binding_id, size_bytes, state)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       workspace_root, workspace_name, project, binding_id, size_bytes,
+       title, agent, parent_session_id, lineage_kind, forked_workspace,
+       handoff_id, handoff_source_workspace, handoff_source_project,
+       binding_count, sandbox_count, checkpoint_count, state)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       format_version = excluded.format_version,
       saved_at       = excluded.saved_at,
@@ -307,6 +384,17 @@ defmodule CodingAgent.Core.Session.Store do
       project        = excluded.project,
       binding_id     = excluded.binding_id,
       size_bytes     = excluded.size_bytes,
+      title          = excluded.title,
+      agent          = excluded.agent,
+      parent_session_id = excluded.parent_session_id,
+      lineage_kind   = excluded.lineage_kind,
+      forked_workspace = excluded.forked_workspace,
+      handoff_id     = excluded.handoff_id,
+      handoff_source_workspace = excluded.handoff_source_workspace,
+      handoff_source_project = excluded.handoff_source_project,
+      binding_count  = excluded.binding_count,
+      sandbox_count  = excluded.sandbox_count,
+      checkpoint_count = excluded.checkpoint_count,
       state          = excluded.state
     """
 
@@ -321,6 +409,17 @@ defmodule CodingAgent.Core.Session.Store do
       project,
       binding_id,
       byte_size(payload) + message_bytes,
+      meta.title,
+      meta.agent,
+      meta.parent_session_id,
+      meta.lineage_kind,
+      meta.forked_workspace,
+      meta.handoff_id,
+      meta.handoff_source_workspace,
+      meta.handoff_source_project,
+      meta.binding_count,
+      meta.sandbox_count,
+      meta.checkpoint_count,
       {:blob, payload}
     ]
 
@@ -339,6 +438,189 @@ defmodule CodingAgent.Core.Session.Store do
          workspace && workspace.project, binding.id}
     end
   end
+
+  defp index_metadata(%State{} = state) do
+    bindings = Map.get(state, :bindings) || []
+
+    checkpoint_count =
+      Enum.reduce(bindings, 0, fn raw_binding, acc ->
+        binding = Binding.from_map(raw_binding)
+
+        acc +
+          Enum.reduce(binding.sandboxes, 0, fn raw_sandbox, sum ->
+            sandbox = CodingAgent.Core.Workspace.Sandbox.from_map(raw_sandbox)
+            sum + length(sandbox.checkpoints)
+          end)
+      end)
+
+    sandbox_count =
+      case State.active_binding(state) do
+        %{sandboxes: sandboxes} when is_list(sandboxes) -> length(sandboxes)
+        _ -> 0
+      end
+
+    agent =
+      case Map.get(state, :agent) do
+        %{name: name} when is_binary(name) -> name
+        _ -> nil
+      end
+
+    %{
+      title: Map.get(state, :title),
+      agent: agent,
+      parent_session_id: Map.get(state, :parent_session_id),
+      lineage_kind: lineage_kind_column(Map.get(state, :lineage_kind)),
+      forked_workspace: Map.get(state, :forked_workspace),
+      handoff_id: Map.get(state, :handoff_id),
+      handoff_source_workspace: Map.get(state, :handoff_source_workspace),
+      handoff_source_project: Map.get(state, :handoff_source_project),
+      binding_count: length(bindings),
+      sandbox_count: sandbox_count,
+      checkpoint_count: checkpoint_count
+    }
+  end
+
+  defp lineage_kind_column(nil), do: nil
+  defp lineage_kind_column(kind) when kind in [:root, :fork, :handoff], do: Atom.to_string(kind)
+  defp lineage_kind_column(kind) when is_binary(kind), do: kind
+  defp lineage_kind_column(_), do: nil
+
+  defp sync_session_index(db, %State{} = state) do
+    with :ok <- exec(db, "DELETE FROM session_checkpoints WHERE session_id = ?", [state.id]),
+         :ok <- exec(db, "DELETE FROM session_sandboxes WHERE session_id = ?", [state.id]),
+         :ok <- exec(db, "DELETE FROM session_bindings WHERE session_id = ?", [state.id]) do
+      bindings = Map.get(state, :bindings) || []
+      active_id = Index.active_binding_id(state)
+
+      bindings
+      |> Enum.with_index()
+      |> Enum.reduce_while(:ok, fn {raw_binding, position}, _acc ->
+        case write_binding_index(db, state.id, raw_binding, position, active_id) do
+          :ok -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+    end
+  end
+
+  defp write_binding_index(db, session_id, raw_binding, position, active_id) do
+    binding = Binding.from_map(raw_binding)
+    workspace = binding.workspace || Workspace.from_root(binding.root)
+    binding_id = binding.id || "binding-#{session_id}-#{position}"
+    workspace_name = binding.workspace_name || workspace.name
+    project = binding.project || workspace.project
+    root = binding.root || Workspace.root(workspace)
+    manifest_hash = binding.manifest_hash || workspace.manifest_hash
+    current = if active_id != nil and binding_id == active_id, do: 1, else: 0
+    open = if is_nil(binding.closed_at), do: 1, else: 0
+    sandbox_count = length(binding.sandboxes)
+
+    binding_sql = """
+    INSERT INTO session_bindings
+      (session_id, binding_id, position, workspace_name, project, root,
+       manifest_hash, current_flag, open_flag, created_at, closed_at,
+       reason, sandbox_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+    with :ok <-
+           exec(db, binding_sql, [
+             session_id,
+             binding_id,
+             position,
+             workspace_name,
+             project,
+             root,
+             manifest_hash,
+             current,
+             open,
+             to_ms(binding.created_at),
+             to_ms(binding.closed_at),
+             reason_text(binding.reason),
+             sandbox_count
+           ]) do
+      binding.sandboxes
+      |> Enum.with_index()
+      |> Enum.reduce_while(:ok, fn {raw_sandbox, sandbox_position}, _acc ->
+        case write_sandbox_index(
+               db,
+               session_id,
+               binding_id,
+               raw_sandbox,
+               sandbox_position
+             ) do
+          :ok -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+    end
+  end
+
+  defp write_sandbox_index(db, session_id, binding_id, raw_sandbox, position) do
+    sandbox = CodingAgent.Core.Workspace.Sandbox.from_map(raw_sandbox)
+    sandbox_id = sandbox.id || sandbox.repo || sandbox.member || sandbox.name || "sandbox"
+    checkpoints = sandbox.checkpoints
+
+    sandbox_sql = """
+    INSERT INTO session_sandboxes
+      (session_id, binding_id, sandbox_id, position, repo, member, name, root,
+       ownership, role, branch, ref, head_sha, checkpoints_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+    with :ok <-
+           exec(db, sandbox_sql, [
+             session_id,
+             binding_id,
+             sandbox_id,
+             position,
+             sandbox.repo,
+             sandbox.member,
+             sandbox.name,
+             sandbox.root,
+             sandbox.ownership,
+             sandbox.role,
+             sandbox.branch,
+             sandbox.ref,
+             sandbox.head_sha,
+             length(checkpoints)
+           ]) do
+      checkpoints
+      |> Enum.with_index()
+      |> Enum.reduce_while(:ok, fn {checkpoint, seq}, _acc ->
+        checkpoint_sql = """
+        INSERT INTO session_checkpoints
+          (session_id, binding_id, sandbox_id, seq, ref, commit_sha, tree_sha,
+           staged_tree, checkpoint_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+
+        case exec(db, checkpoint_sql, [
+               session_id,
+               binding_id,
+               sandbox_id,
+               seq,
+               field(checkpoint, :ref),
+               field(checkpoint, :commit),
+               field(checkpoint, :tree),
+               field(checkpoint, :staged_tree),
+               field(checkpoint, :at)
+             ]) do
+          :ok -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+    end
+  end
+
+  defp field(map, key) when is_map(map),
+    do: Map.get(map, key) || Map.get(map, Atom.to_string(key))
+
+  defp field(_, _), do: nil
+
+  defp reason_text(nil), do: nil
+  defp reason_text(reason) when is_binary(reason), do: reason
+  defp reason_text(reason), do: inspect(reason)
 
   # Bring the stored message rows in line with the in-memory list. The
   # common PREFIX (unchanged bytes at unchanged indexes) is left on disk;
@@ -1487,6 +1769,9 @@ defmodule CodingAgent.Core.Session.Store do
     with_db(fn db ->
       _ = exec(db, "DELETE FROM messages WHERE session_id = ?", [id])
       _ = exec(db, "DELETE FROM display WHERE session_id = ?", [id])
+      _ = exec(db, "DELETE FROM session_checkpoints WHERE session_id = ?", [id])
+      _ = exec(db, "DELETE FROM session_sandboxes WHERE session_id = ?", [id])
+      _ = exec(db, "DELETE FROM session_bindings WHERE session_id = ?", [id])
 
       _ =
         exec(db, "DELETE FROM handoffs WHERE source_session_id = ? OR delivered_session_id = ?", [
@@ -1640,6 +1925,7 @@ defmodule CodingAgent.Core.Session.Store do
 
         with :ok <-
                write(db, new_state, :erlang.term_to_binary({@format_version, base}), encoded),
+             :ok <- sync_session_index(db, new_state),
              # the messages and display views are keyed by session_id too:
              # re-key them so a rename never orphans either view
              :ok <-
@@ -1658,6 +1944,11 @@ defmodule CodingAgent.Core.Session.Store do
                  "UPDATE handoffs SET delivered_session_id = ? WHERE delivered_session_id = ?",
                  [new_id, id]
                ),
+             # the index rows for the old id are replaced by the write above
+             # under new_id; remove the old-id mirror rows.
+             :ok <- exec(db, "DELETE FROM session_checkpoints WHERE session_id = ?", [id]),
+             :ok <- exec(db, "DELETE FROM session_sandboxes WHERE session_id = ?", [id]),
+             :ok <- exec(db, "DELETE FROM session_bindings WHERE session_id = ?", [id]),
              :ok <- exec(db, "DELETE FROM sessions WHERE id = ?", [id]) do
           Scratch.move_session(id, new_id)
           {:ok, new_id}
@@ -1714,39 +2005,250 @@ defmodule CodingAgent.Core.Session.Store do
   # -- Listing ----------------------------------------------------------------
 
   @doc """
-  Lists persisted sessions, newest first. Each entry carries the storage
-  footprint (`:size`, bytes — R13) and the current workspace/binding
-  metadata. Reads columns only — never decodes a state (``R9``).
+  Lists persisted sessions, newest first. Each entry is an
+  `Core.Session.Index.Summary` carrying the storage footprint (`:size`,
+  bytes — R13), the current workspace/binding metadata, lineage/title/agent
+  and index counts. Reads columns only — never decodes a state (``R9``).
   """
-  @spec list() :: [map()]
-  def list, do: list_summaries("SELECT #{@summary_columns} FROM sessions ORDER BY saved_at DESC")
+  @spec list() :: [Index.Summary.t()]
+  def list, do: query([])
 
   @doc """
   Sessions for one workspace root, newest first (the picker's this-dir
-  view). Accepts a workspace context or legacy path string. Filters on the
-  persisted workspace_root column; legacy rows were backfilled in schema
-  migration v3.
+  view). Accepts a workspace context or legacy path string.
   """
-  @spec list_in(Workspace.context()) :: [map()]
+  @spec list_in(Workspace.context()) :: [Index.Summary.t()]
   def list_in(workspace) do
     case Workspace.root(workspace) do
-      nil ->
-        []
-
-      root ->
-        list_summaries(
-          "SELECT #{@summary_columns} FROM sessions WHERE workspace_root = ? ORDER BY saved_at DESC",
-          [root]
-        )
+      nil -> []
+      root -> query(workspace_root: root)
     end
   end
 
-  @spec list_summaries(String.t(), [term()]) :: [map()]
-  defp list_summaries(sql, params \\ []) do
+  @filter_columns %{
+    project: "project",
+    workspace_name: "workspace_name",
+    model: "model",
+    agent: "agent",
+    status: "status",
+    lineage_kind: "lineage_kind",
+    parent_session_id: "parent_session_id",
+    binding_id: "binding_id"
+  }
+
+  @doc """
+  Filters indexed sessions by metadata columns and returns
+  `Core.Session.Index.Summary` rows newest first.
+
+  Supported filters (all optional; nil values are ignored):
+  `:workspace`/`:workspace_root`, `:workspace_name`, `:project`, `:status`,
+  `:model`, `:agent`, `:lineage_kind`, `:parent_session_id`, `:binding_id`,
+  and pagination `:limit`/`:offset` (non-negative integers). Unknown filter
+  keys raise `ArgumentError` — typos must not silently widen a listing.
+  """
+  @spec query(keyword() | map()) :: [Index.Summary.t()]
+  def query(filters \\ []) do
+    filters = if is_map(filters), do: Map.to_list(filters), else: filters
+
+    {conditions, params, opts} =
+      Enum.reduce(filters, {[], [], %{}}, fn {key, value}, {conds, params, opts} ->
+        case {key, value} do
+          {_, nil} ->
+            {conds, params, opts}
+
+          {:workspace, workspace} ->
+            case Workspace.root(workspace) do
+              nil -> {conds ++ ["0"], params, opts}
+              root -> {conds ++ ["workspace_root = ?"], params ++ [root], opts}
+            end
+
+          {:workspace_root, root} when is_binary(root) ->
+            {conds ++ ["workspace_root = ?"], params ++ [Path.expand(root)], opts}
+
+          {:limit, limit} when is_integer(limit) and limit >= 0 ->
+            {conds, params, Map.put(opts, :limit, limit)}
+
+          {:offset, offset} when is_integer(offset) and offset >= 0 ->
+            {conds, params, Map.put(opts, :offset, offset)}
+
+          {key, value} ->
+            case Map.fetch(@filter_columns, key) do
+              {:ok, column} when is_atom(value) or is_binary(value) ->
+                {conds ++ ["#{column} = ?"], params ++ [to_string(value)], opts}
+
+              {:ok, _column} ->
+                raise ArgumentError, "invalid value for session filter #{inspect(key)}"
+
+              :error ->
+                raise ArgumentError, "unknown session filter #{inspect(key)}"
+            end
+        end
+      end)
+
+    where = if conditions == [], do: "", else: " WHERE " <> Enum.join(conditions, " AND ")
+
+    {limit_sql, params} =
+      case Map.get(opts, :limit) do
+        nil -> {"", params}
+        limit -> {" LIMIT ?", params ++ [limit]}
+      end
+
+    {offset_sql, params} =
+      case Map.get(opts, :offset) do
+        nil ->
+          {"", params}
+
+        offset ->
+          if Map.has_key?(opts, :limit) do
+            {" OFFSET ?", params ++ [offset]}
+          else
+            {" LIMIT -1 OFFSET ?", params ++ [offset]}
+          end
+      end
+
+    sql =
+      "SELECT #{@summary_columns} FROM sessions#{where} ORDER BY saved_at DESC#{limit_sql}#{offset_sql}"
+
     case with_db(fn db -> fetch_all(db, sql, params) end) do
       {:ok, rows} -> Enum.map(rows, &to_summary/1)
       _ -> []
     end
+  end
+
+  @doc """
+  Returns the indexed detail for one session: its summary plus binding,
+  sandbox and checkpoint metadata, all read from the v8 index tables without
+  decoding the state BLOB. Returns `{:error, :enoent}` when there is no row.
+  """
+  @spec get_index(String.t()) :: {:ok, Index.Detail.t()} | {:error, term()}
+  def get_index(id) when is_binary(id) do
+    with_db(fn db ->
+      with {:ok, row} <-
+             fetch_one(db, "SELECT #{@summary_columns} FROM sessions WHERE id = ?", [id]) do
+        case row do
+          nil ->
+            {:error, :enoent}
+
+          _ ->
+            with {:ok, binding_rows} <-
+                   fetch_all(
+                     db,
+                     "SELECT binding_id, workspace_name, project, root, manifest_hash, current_flag, open_flag, created_at, closed_at, reason, sandbox_count FROM session_bindings WHERE session_id = ? ORDER BY position",
+                     [id]
+                   ),
+                 {:ok, sandbox_rows} <-
+                   fetch_all(
+                     db,
+                     "SELECT binding_id, sandbox_id, repo, member, name, root, ownership, role, branch, ref, head_sha, checkpoints_count FROM session_sandboxes WHERE session_id = ? ORDER BY binding_id, position",
+                     [id]
+                   ),
+                 {:ok, checkpoint_rows} <-
+                   fetch_all(
+                     db,
+                     "SELECT binding_id, sandbox_id, seq, ref, commit_sha, tree_sha, staged_tree, checkpoint_at FROM session_checkpoints WHERE session_id = ? ORDER BY binding_id, sandbox_id, seq",
+                     [id]
+                   ) do
+              {:ok,
+               build_index_detail(
+                 to_summary(row),
+                 binding_rows,
+                 sandbox_rows,
+                 checkpoint_rows
+               )}
+            end
+        end
+      end
+    end)
+  end
+
+  defp build_index_detail(summary, binding_rows, sandbox_rows, checkpoint_rows) do
+    sandboxes_by_binding = Enum.group_by(sandbox_rows, fn [binding_id | _] -> binding_id end)
+
+    checkpoints_by_sandbox =
+      Enum.group_by(checkpoint_rows, fn [binding_id, sandbox_id | _] ->
+        {binding_id, sandbox_id}
+      end)
+
+    bindings =
+      Enum.map(binding_rows, fn [
+                                  binding_id,
+                                  workspace_name,
+                                  project,
+                                  root,
+                                  manifest_hash,
+                                  current_flag,
+                                  open_flag,
+                                  created_at,
+                                  closed_at,
+                                  reason,
+                                  sandbox_count
+                                ] ->
+        sandboxes =
+          sandboxes_by_binding
+          |> Map.get(binding_id, [])
+          |> Enum.map(fn [
+                           ^binding_id,
+                           sandbox_id,
+                           repo,
+                           member,
+                           name,
+                           sandbox_root,
+                           ownership,
+                           role,
+                           branch,
+                           ref,
+                           head_sha,
+                           checkpoints_count
+                         ] ->
+            checkpoints =
+              checkpoints_by_sandbox
+              |> Map.get({binding_id, sandbox_id}, [])
+              |> Enum.map(&decode_checkpoint_row/1)
+
+            %Index.Sandbox{
+              sandbox_id: sandbox_id,
+              repo: repo,
+              member: member,
+              name: name,
+              root: sandbox_root,
+              ownership: ownership,
+              role: role,
+              branch: branch,
+              ref: ref,
+              head_sha: head_sha,
+              checkpoint_count: checkpoints_count || length(checkpoints),
+              checkpoints: checkpoints
+            }
+          end)
+
+        %Index.Binding{
+          binding_id: binding_id,
+          workspace_name: workspace_name,
+          project: project,
+          root: root,
+          manifest_hash: manifest_hash,
+          current?: current_flag != 0,
+          open?: open_flag != 0,
+          created_at: datetime_or_nil(created_at),
+          closed_at: datetime_or_nil(closed_at),
+          reason: reason,
+          sandbox_count: sandbox_count || length(sandboxes),
+          sandboxes: sandboxes
+        }
+      end)
+
+    %Index.Detail{summary: summary, bindings: bindings}
+  end
+
+  defp decode_checkpoint_row([_binding_id, _sandbox_id, seq, ref, commit, tree, staged_tree, at]) do
+    %Index.Checkpoint{
+      seq: seq,
+      ref: ref,
+      commit: commit,
+      tree: tree,
+      staged_tree: staged_tree,
+      at: at
+    }
   end
 
   defp to_summary([
@@ -1758,9 +2260,20 @@ defmodule CodingAgent.Core.Session.Store do
          workspace_name,
          project,
          binding_id,
-         size
+         size,
+         title,
+         agent,
+         parent_session_id,
+         lineage_kind,
+         forked_workspace,
+         handoff_id,
+         handoff_source_workspace,
+         handoff_source_project,
+         binding_count,
+         sandbox_count,
+         checkpoint_count
        ]) do
-    %{
+    %Index.Summary{
       id: id,
       saved_at: DateTime.from_unix!(saved_at_ms, :millisecond),
       model: model,
@@ -1769,9 +2282,29 @@ defmodule CodingAgent.Core.Session.Store do
       workspace_name: workspace_name,
       project: project,
       binding_id: binding_id,
-      size: size || 0
+      size: size || 0,
+      title: title,
+      agent: agent,
+      parent_session_id: parent_session_id,
+      lineage_kind: to_lineage_kind(lineage_kind),
+      forked_workspace: forked_workspace,
+      handoff_id: handoff_id,
+      handoff_source_workspace: handoff_source_workspace,
+      handoff_source_project: handoff_source_project,
+      binding_count: binding_count || 0,
+      sandbox_count: sandbox_count || 0,
+      checkpoint_count: checkpoint_count || 0
     }
   end
+
+  defp to_lineage_kind("root"), do: :root
+  defp to_lineage_kind("fork"), do: :fork
+  defp to_lineage_kind("handoff"), do: :handoff
+  defp to_lineage_kind(_), do: nil
+
+  defp datetime_or_nil(nil), do: nil
+  defp datetime_or_nil(ms) when is_integer(ms), do: DateTime.from_unix!(ms, :millisecond)
+  defp datetime_or_nil(_), do: nil
 
   # status is persisted as text; an unknown value degrades to :idle rather
   # than minting an atom from file content.
@@ -2001,6 +2534,104 @@ defmodule CodingAgent.Core.Session.Store do
 
   # v7 tracks legacy rootless orphan handoff artifacts for the same grace.
   defp migrate_v7(db), do: Sqlite3.execute(db, @missing_handoffs_schema)
+
+  # v8 adds the phase-02 read-side session index (ADR 057): session metadata
+  # columns plus binding/sandbox/checkpoint tables. Existing rows are
+  # backfilled by decoding their base state (context stays in messages);
+  # corrupt rows are left unindexed so listing still works (R9).
+  defp migrate_v8(db) do
+    with {:ok, rows} <- fetch_all(db, "PRAGMA table_info(sessions)", []),
+         existing = rows |> Enum.map(&Enum.at(&1, 1)) |> MapSet.new(),
+         :ok <- add_session_index_columns(db, existing),
+         :ok <- Sqlite3.execute(db, @session_bindings_schema),
+         :ok <- Sqlite3.execute(db, @session_sandboxes_schema),
+         :ok <- Sqlite3.execute(db, @session_checkpoints_schema) do
+      backfill_session_index_v8(db)
+    end
+  end
+
+  defp add_session_index_columns(db, existing) do
+    columns = [
+      {"title", "TEXT"},
+      {"agent", "TEXT"},
+      {"parent_session_id", "TEXT"},
+      {"lineage_kind", "TEXT"},
+      {"forked_workspace", "TEXT"},
+      {"handoff_id", "TEXT"},
+      {"handoff_source_workspace", "TEXT"},
+      {"handoff_source_project", "TEXT"},
+      {"binding_count", "INTEGER NOT NULL DEFAULT 0"},
+      {"sandbox_count", "INTEGER NOT NULL DEFAULT 0"},
+      {"checkpoint_count", "INTEGER NOT NULL DEFAULT 0"}
+    ]
+
+    Enum.reduce_while(columns, :ok, fn {name, type}, _acc ->
+      if MapSet.member?(existing, name) do
+        {:cont, :ok}
+      else
+        case Sqlite3.execute(db, "ALTER TABLE sessions ADD COLUMN #{name} #{type}") do
+          :ok -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end
+    end)
+  end
+
+  defp backfill_session_index_v8(db) do
+    case fetch_all(db, "SELECT id, state FROM sessions", []) do
+      {:ok, rows} ->
+        Enum.reduce_while(rows, :ok, fn [id, blob], _acc ->
+          case decode(blob) do
+            {:ok, %State{} = state} ->
+              state = %{state | id: id}
+              meta = index_metadata(state)
+              {workspace_root, workspace_name, project, binding_id} = context_columns(state)
+
+              sql = """
+              UPDATE sessions
+              SET workspace_root = ?, workspace_name = ?, project = ?, binding_id = ?,
+                  title = ?, agent = ?, parent_session_id = ?, lineage_kind = ?,
+                  forked_workspace = ?, handoff_id = ?,
+                  handoff_source_workspace = ?, handoff_source_project = ?,
+                  binding_count = ?, sandbox_count = ?, checkpoint_count = ?
+              WHERE id = ?
+              """
+
+              params = [
+                workspace_root,
+                workspace_name,
+                project,
+                binding_id,
+                meta.title,
+                meta.agent,
+                meta.parent_session_id,
+                meta.lineage_kind,
+                meta.forked_workspace,
+                meta.handoff_id,
+                meta.handoff_source_workspace,
+                meta.handoff_source_project,
+                meta.binding_count,
+                meta.sandbox_count,
+                meta.checkpoint_count,
+                id
+              ]
+
+              with :ok <- exec(db, sql, params),
+                   :ok <- sync_session_index(db, state) do
+                {:cont, :ok}
+              else
+                {:error, reason} -> {:halt, {:error, reason}}
+              end
+
+            {:error, _reason} ->
+              {:cont, :ok}
+          end
+        end)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
 
   # v5 records the source/target workspace roots on handoffs so workspace
   # deletion can cascade to the stored artifacts.

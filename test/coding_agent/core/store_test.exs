@@ -12,6 +12,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
 
   alias CodingAgent.Core.{Binding, Permissions, Workspace}
   alias CodingAgent.Core.Session
+  alias CodingAgent.Core.Session.Index
   alias CodingAgent.Core.Session.Store
   alias CodingAgent.Core.Session.State
   alias CodingAgent.Core.Workspace.Sandbox
@@ -375,13 +376,25 @@ defmodule CodingAgent.Core.Session.StoreTest do
       # and only the explicitly requested metadata fields are present
       assert Map.keys(entry) |> Enum.sort() ==
                [
+                 :__struct__,
+                 :agent,
+                 :binding_count,
                  :binding_id,
+                 :checkpoint_count,
+                 :forked_workspace,
+                 :handoff_id,
+                 :handoff_source_project,
+                 :handoff_source_workspace,
                  :id,
+                 :lineage_kind,
                  :model,
+                 :parent_session_id,
                  :project,
+                 :sandbox_count,
                  :saved_at,
                  :size,
                  :status,
+                 :title,
                  :workspace_name,
                  :workspace_root
                ]
@@ -974,7 +987,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
       # touch the store (open runs the migrations)
       assert [] = Store.list()
 
-      assert {:ok, 7} = Store.debug_user_version()
+      assert {:ok, 8} = Store.debug_user_version()
     end
 
     test "an unversioned store is migrated up and stamped" do
@@ -986,8 +999,9 @@ defmodule CodingAgent.Core.Session.StoreTest do
 
       # next open sees 0 < target and runs the (idempotent) migrations
       assert [%{id: ^id}] = Store.list()
-      assert {:ok, 7} = Store.debug_user_version()
+      assert {:ok, 8} = Store.debug_user_version()
       assert {:ok, _} = Store.load(id)
+      assert {:ok, %Index.Detail{summary: %Index.Summary{id: ^id}}} = Store.get_index(id)
     end
 
     test "a store written by a newer build fails closed, not guessed" do
@@ -996,7 +1010,7 @@ defmodule CodingAgent.Core.Session.StoreTest do
 
       :ok = Store.debug_set_user_version(999)
 
-      assert {:error, {:store_open_failed, {:store_schema_too_new, 999, 7}}} =
+      assert {:error, {:store_open_failed, {:store_schema_too_new, 999, 8}}} =
                Store.load(id)
     end
 
@@ -1005,6 +1019,364 @@ defmodule CodingAgent.Core.Session.StoreTest do
       :ok = Store.debug_set_user_version(999)
 
       assert [] = Store.list()
+    end
+  end
+
+  describe "session index (ADR 057)" do
+    test "save indexes metadata, bindings, sandboxes and checkpoints; get_index reads the index" do
+      id = "index-detail-#{System.unique_integer([:positive])}"
+
+      root_a =
+        Path.join(System.tmp_dir!(), "store-index-a-#{System.unique_integer([:positive])}")
+
+      root_b =
+        Path.join(System.tmp_dir!(), "store-index-b-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(root_a)
+      File.mkdir_p!(root_b)
+
+      on_exit(fn ->
+        File.rm_rf!(root_a)
+        File.rm_rf!(root_b)
+      end)
+
+      t0 = DateTime.utc_now() |> DateTime.truncate(:millisecond)
+      t1 = DateTime.add(t0, 1, :second)
+
+      cp = fn n ->
+        %{
+          ref: "refs/coding-agent/checkpoints/test/s/#{n}",
+          commit: "commit-#{n}",
+          tree: "tree-#{n}",
+          staged_tree: "staged-#{n}",
+          untracked: [],
+          at: n
+        }
+      end
+
+      ws_a =
+        Workspace.new(
+          name: "demo@source",
+          project: "demo",
+          topic: "source",
+          root: root_a,
+          manifest_hash: "hash-a"
+        )
+
+      sb_a =
+        Sandbox.new(
+          id: "repo-a",
+          repo: "alpha",
+          member: "alpha",
+          name: "alpha",
+          root: root_a,
+          ownership: "owned",
+          role: "implementation",
+          branch: "main",
+          ref: "refs/heads/main",
+          head_sha: "head-a",
+          checkpoints: [cp.(1), cp.(2)]
+        )
+
+      binding_a =
+        Binding.new(ws_a, [sb_a],
+          id: "binding-a",
+          created_at: t0,
+          closed_at: t1,
+          reason: :moved
+        )
+
+      ws_b =
+        Workspace.new(
+          name: "demo@target",
+          project: "demo",
+          topic: "target",
+          root: root_b,
+          manifest_hash: "hash-b"
+        )
+
+      sb_b =
+        Sandbox.new(
+          id: "repo-b",
+          repo: "beta",
+          member: "beta",
+          name: "beta",
+          root: root_b,
+          ownership: "borrowed",
+          role: "review",
+          branch: "feature",
+          ref: "refs/heads/feature",
+          head_sha: "head-b",
+          checkpoints: [cp.(3)]
+        )
+
+      sb_c =
+        Sandbox.new(
+          id: "repo-c",
+          repo: "gamma",
+          member: "gamma",
+          name: "gamma",
+          root: root_b,
+          ownership: "owned"
+        )
+
+      binding_b = Binding.new(ws_b, [sb_b, sb_c], id: "binding-b", created_at: t1)
+
+      agent = %CodingAgent.Core.Agent{name: "build", prompt: "p", source: "test"}
+
+      state =
+        State.new(
+          id: id,
+          context: Context.new([Context.user("index me")]),
+          model: "m-index",
+          status: :idle,
+          title: "Named session",
+          parent_session_id: "parent-session",
+          lineage_kind: :handoff,
+          forked_workspace: "demo@old",
+          handoff_id: "handoff-1",
+          handoff_source_workspace: "source@topic",
+          handoff_source_project: "source",
+          agent: agent,
+          bindings: [binding_a, binding_b],
+          current_binding_id: "binding-b"
+        )
+
+      assert :ok = Store.save(state)
+
+      summary = Store.list() |> Enum.find(&(&1.id == id))
+      assert %Index.Summary{} = summary
+      assert summary.title == "Named session"
+      assert summary.model == "m-index"
+      assert summary.status == :idle
+      assert summary.agent == "build"
+      assert summary.parent_session_id == "parent-session"
+      assert summary.lineage_kind == :handoff
+      assert summary.forked_workspace == "demo@old"
+      assert summary.handoff_id == "handoff-1"
+      assert summary.handoff_source_workspace == "source@topic"
+      assert summary.handoff_source_project == "source"
+      assert summary.workspace_root == Path.expand(root_b)
+      assert summary.workspace_name == "demo@target"
+      assert summary.project == "demo"
+      assert summary.binding_id == "binding-b"
+      assert summary.binding_count == 2
+      assert summary.sandbox_count == 2
+      assert summary.checkpoint_count == 3
+
+      assert {:ok, %Index.Detail{} = detail} = Store.get_index(id)
+      assert detail.summary == summary
+
+      assert [old_binding, current_binding] = detail.bindings
+      assert old_binding.binding_id == "binding-a"
+      refute old_binding.current?
+      refute old_binding.open?
+      assert DateTime.compare(old_binding.created_at, t0) == :eq
+      assert DateTime.compare(old_binding.closed_at, t1) == :eq
+      assert old_binding.reason == ":moved"
+      assert old_binding.manifest_hash == "hash-a"
+      assert old_binding.sandbox_count == 1
+
+      assert [%Index.Sandbox{} = old_sandbox] = old_binding.sandboxes
+      assert old_sandbox.sandbox_id == "repo-a"
+      assert old_sandbox.repo == "alpha"
+      assert old_sandbox.role == "implementation"
+      assert old_sandbox.branch == "main"
+      assert old_sandbox.ref == "refs/heads/main"
+      assert old_sandbox.head_sha == "head-a"
+      assert old_sandbox.checkpoint_count == 2
+      assert Enum.map(old_sandbox.checkpoints, & &1.seq) == [0, 1]
+      assert Enum.map(old_sandbox.checkpoints, & &1.ref) == [cp.(1).ref, cp.(2).ref]
+
+      assert current_binding.binding_id == "binding-b"
+      assert current_binding.current?
+      assert current_binding.open?
+      assert current_binding.sandbox_count == 2
+      assert Enum.map(current_binding.sandboxes, & &1.sandbox_id) == ["repo-b", "repo-c"]
+
+      [sb_b_index, sb_c_index] = current_binding.sandboxes
+      assert sb_b_index.ownership == "borrowed"
+      assert sb_b_index.checkpoint_count == 1
+
+      assert [%Index.Checkpoint{seq: 0, commit: "commit-3", tree: "tree-3"}] =
+               sb_b_index.checkpoints
+
+      assert sb_c_index.checkpoint_count == 0
+      assert sb_c_index.checkpoints == []
+
+      # filters are column queries; unknown filters fail loudly
+      other_id = "index-other-#{System.unique_integer([:positive])}"
+
+      other =
+        State.new(
+          id: other_id,
+          context: Context.new(),
+          model: "m-other",
+          status: :idle,
+          workspace:
+            Workspace.new(
+              name: "other@topic",
+              project: "other",
+              topic: "topic",
+              root: root_a
+            ),
+          sandboxes: [Sandbox.from_root(root_a, id: "local")]
+        )
+
+      assert :ok = Store.save(other)
+
+      assert Enum.map(Store.query(project: "demo"), & &1.id) == [id]
+      assert Enum.map(Store.query(workspace: root_b), & &1.id) == [id]
+      assert Enum.map(Store.query(workspace_root: root_a), & &1.id) == [other_id]
+
+      assert [%Index.Summary{id: ^id}] =
+               Store.query(
+                 model: "m-index",
+                 agent: "build",
+                 status: :idle,
+                 lineage_kind: :handoff,
+                 parent_session_id: "parent-session",
+                 binding_id: "binding-b"
+               )
+
+      assert length(Store.query(limit: 1)) == 1
+      assert length(Store.query(offset: 1)) >= 1
+
+      assert_raise ArgumentError, ~r/unknown session filter/, fn ->
+        Store.query(nope: "x")
+      end
+
+      # The detail comes from the index tables, not the state BLOB.
+      assert :ok = Store.debug_put(id, <<1, 2, 3, "corrupt">>, encode: false)
+
+      assert {:ok, %Index.Detail{summary: %Index.Summary{id: ^id}, bindings: [_old, _new]}} =
+               Store.get_index(id)
+    end
+
+    test "schema v8 migration backfills metadata and index rows for an existing row" do
+      id = "index-backfill-#{System.unique_integer([:positive])}"
+
+      root =
+        Path.join(System.tmp_dir!(), "store-index-backfill-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(root)
+      on_exit(fn -> File.rm_rf!(root) end)
+
+      ws = Workspace.new(name: "backfill@topic", project: "backfill", topic: "topic", root: root)
+
+      sb =
+        Sandbox.from_root(root,
+          id: "local",
+          repo: "backfill",
+          member: "backfill",
+          name: "backfill"
+        )
+
+      binding = Binding.new(ws, [sb], id: "binding-backfill")
+
+      state =
+        State.new(
+          id: id,
+          context: Context.new([Context.user("legacy")]),
+          model: "m-backfill",
+          status: :idle,
+          title: "Backfilled",
+          parent_session_id: "parent-backfill",
+          lineage_kind: :fork,
+          bindings: [binding],
+          current_binding_id: "binding-backfill"
+        )
+
+      base = %{state | context: Context.new()}
+
+      :ok =
+        Store.debug_put(id, {3, base},
+          workspace_root: root,
+          workspace_name: "backfill@topic",
+          project: "backfill",
+          binding_id: "binding-backfill"
+        )
+
+      # raw row created before v8 has no metadata columns/index rows
+      before = Store.list() |> Enum.find(&(&1.id == id))
+      assert before.title == nil
+      assert before.binding_count == 0
+      assert {:ok, %Index.Detail{bindings: []}} = Store.get_index(id)
+
+      :ok = Store.debug_set_user_version(7)
+
+      assert {:ok, detail} = Store.get_index(id)
+      assert detail.summary.title == "Backfilled"
+      assert detail.summary.parent_session_id == "parent-backfill"
+      assert detail.summary.lineage_kind == :fork
+      assert detail.summary.binding_count == 1
+      assert detail.summary.sandbox_count == 1
+      assert [%Index.Binding{binding_id: "binding-backfill", current?: true}] = detail.bindings
+    end
+
+    test "save rebuilds the index, rename re-keys it and delete removes it" do
+      id = "index-life-#{System.unique_integer([:positive])}"
+
+      root =
+        Path.join(System.tmp_dir!(), "store-index-life-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(root)
+      on_exit(fn -> File.rm_rf!(root) end)
+
+      ws1 = Workspace.new(name: "life@one", project: "life", topic: "one", root: root)
+      sb1 = Sandbox.from_root(root, id: "local", repo: "life", member: "life", name: "life")
+      binding1 = Binding.new(ws1, [sb1], id: "binding-one")
+
+      state1 =
+        State.new(
+          id: id,
+          context: Context.new(),
+          model: "m",
+          status: :idle,
+          title: "First",
+          bindings: [binding1],
+          current_binding_id: "binding-one"
+        )
+
+      assert :ok = Store.save(state1)
+
+      assert {:ok, %Index.Detail{summary: %Index.Summary{title: "First", binding_count: 1}}} =
+               Store.get_index(id)
+
+      ws2 = Workspace.new(name: "life@two", project: "life", topic: "two", root: root)
+      sb2 = Sandbox.from_root(root, id: "local", repo: "life", member: "life", name: "life")
+      binding2 = Binding.new(ws2, [sb2], id: "binding-two")
+
+      state2 = %{
+        state1
+        | title: "Second",
+          bindings: [binding1, binding2],
+          current_binding_id: "binding-two"
+      }
+
+      assert :ok = Store.save(state2)
+
+      assert {:ok,
+              %Index.Detail{
+                summary: %Index.Summary{title: "Second", binding_count: 2},
+                bindings: [b1, b2]
+              }} =
+               Store.get_index(id)
+
+      assert b1.binding_id == "binding-one"
+      refute b1.current?
+      assert b2.binding_id == "binding-two"
+      assert b2.current?
+
+      new_id = id <> "-renamed"
+      assert {:ok, ^new_id} = Store.rename(id, new_id)
+      assert {:error, :enoent} = Store.get_index(id)
+
+      assert {:ok, %Index.Detail{summary: %Index.Summary{id: ^new_id}, bindings: [_, _]}} =
+               Store.get_index(new_id)
+
+      :ok = Store.delete(new_id)
+      assert {:error, :enoent} = Store.get_index(new_id)
     end
   end
 
