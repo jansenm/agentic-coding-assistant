@@ -43,9 +43,29 @@ defmodule CodingAgent.UI.BreezeTui do
     mode = Keyword.get(opts, :mode, :panel)
     test_mode? = Keyword.get(opts, :test_mode, false) in [true, "true"]
     keymap = Keyword.get(opts, :keymap) || Keymap.load()
-    {session_id, state} = start_or_attach_session(opts, test_mode?)
 
-    Session.subscribe(session_id)
+    {session_id, state, startup_picker_root} =
+      case picker_start_root(opts, test_mode?) do
+        {:ok, workspace_context, root} ->
+          context = Keyword.get(opts, :sandboxes, []) || []
+
+          state =
+            State.new(
+              id: "picker",
+              context: nil,
+              workspace: workspace_context,
+              sandboxes: context,
+              model: Keyword.get(opts, :model),
+              status: :idle
+            )
+
+          {nil, state, root}
+
+        :none ->
+          {id, attached} = start_or_attach_session(opts, test_mode?)
+          Session.subscribe(id)
+          {id, attached, nil}
+      end
 
     workspace = workspace_name(state)
     questions = question_prompt(state)
@@ -73,9 +93,9 @@ defmodule CodingAgent.UI.BreezeTui do
       usage: Usage.from_map(Map.get(state, :usage)),
       timing: Timing.restore(Map.get(state, :timing)),
       session_effort: Map.get(state, :reasoning_effort),
-      compaction_window: Map.get(state, :context_window, 0),
-      compaction_soft: Map.get(state, :compaction_soft_limit, 0),
-      compaction_hard: Map.get(state, :compaction_hard_limit, 0),
+      compaction_window: Map.get(state, :context_window, 0) || 0,
+      compaction_soft: Map.get(state, :compaction_soft_limit, 0) || 0,
+      compaction_hard: Map.get(state, :compaction_hard_limit, 0) || 0,
       context_window_source: Map.get(state, :context_window_source),
       trailer_bytes: 0,
       provider_down?: false,
@@ -105,6 +125,8 @@ defmodule CodingAgent.UI.BreezeTui do
       quit_confirm?: false,
       quit_armed_at: 0,
       test_mode?: test_mode?,
+      startup_picker?: startup_picker_root != nil,
+      picker_opts: if(startup_picker_root, do: opts, else: nil),
       # Per-view task supervision (OTP review finding 5): every async
       # Session/Store/Export action runs as a monitored task under this
       # supervisor; it is stopped when the view process ends, taking the
@@ -113,14 +135,27 @@ defmodule CodingAgent.UI.BreezeTui do
       ui_tasks: %{}
     }
 
+    term = assign(term, assigns)
+
     term =
-      term
-      |> assign(assigns)
-      |> maybe_seed_history(session_id, mode)
-      |> Breeze.View.focus(initial_focus(assigns))
+      if startup_picker_root do
+        palette = new_session_palette(startup_picker_root)
+        term = assign(term, palette: palette)
+        term = reload_session_palette(term, palette)
+        focus_overlay(term)
+      else
+        term =
+          if is_binary(session_id) and session_id != "",
+            do: maybe_seed_history(term, session_id, mode),
+            else: term
+
+        Breeze.View.focus(term, initial_focus(assigns))
+      end
 
     if prompt = Keyword.get(opts, :initial_prompt) do
-      send(self(), {:__run__, prompt})
+      if not startup_picker_root do
+        send(self(), {:__run__, prompt})
+      end
     end
 
     {:ok, term}
@@ -435,7 +470,10 @@ defmodule CodingAgent.UI.BreezeTui do
         command_popup_input(term, event)
 
       term.assigns.palette != nil ->
-        {:noreply, palette_input(term, event)}
+        case palette_input(term, event) do
+          {:stop, term} -> {:stop, term}
+          term -> {:noreply, term}
+        end
 
       term.assigns.menu_pending? ->
         menu_pending_input(term, event)
@@ -910,29 +948,63 @@ defmodule CodingAgent.UI.BreezeTui do
         {:noreply, switch_to_session(term, state, "· new session #{state.id}")}
 
       {:error, :current_state_unavailable} ->
-        {:noreply,
-         term
-         |> append_entry(%{
-           role: :info,
-           text: "· cannot start a new session: current state unavailable"
-         })
-         |> focus_composer()}
+        if Map.get(term.assigns, :startup_picker?, false) do
+          {:noreply, reopen_session_palette(term)}
+        else
+          {:noreply,
+           term
+           |> append_entry(%{
+             role: :info,
+             text: "· cannot start a new session: current state unavailable"
+           })
+           |> focus_composer()}
+        end
 
       {:error, :state_failed} ->
-        {:noreply,
-         term
-         |> append_entry(%{
-           role: :info,
-           text: "· new session started but state failed"
-         })
-         |> focus_composer()}
+        if Map.get(term.assigns, :startup_picker?, false) do
+          {:noreply, reopen_session_palette(term)}
+        else
+          {:noreply,
+           term
+           |> append_entry(%{
+             role: :info,
+             text: "· new session started but state failed"
+           })
+           |> focus_composer()}
+        end
 
       {:error, reason} ->
-        {:noreply,
-         term
-         |> append_entry(%{role: :info, text: "· new session failed: #{inspect(reason)}"})
-         |> focus_composer()}
+        if Map.get(term.assigns, :startup_picker?, false) do
+          {:noreply, reopen_session_palette(term)}
+        else
+          {:noreply,
+           term
+           |> append_entry(%{role: :info, text: "· new session failed: #{inspect(reason)}"})
+           |> focus_composer()}
+        end
     end
+  end
+
+  def handle_info({:__sessions_deleted__, count}, term) do
+    palette = term.assigns.palette
+
+    term =
+      term
+      |> append_entry(%{role: :info, text: "· deleted #{count} session(s)"})
+      |> then(fn t -> if palette, do: reload_session_palette(t, palette), else: t end)
+
+    {:noreply, term}
+  end
+
+  def handle_info({:__sessions_pruned__, count}, term) do
+    palette = term.assigns.palette
+
+    term =
+      term
+      |> append_entry(%{role: :info, text: "· pruned #{count} session(s)"})
+      |> then(fn t -> if palette, do: reload_session_palette(t, palette), else: t end)
+
+    {:noreply, term}
   end
 
   def handle_info({:__session_switched__, id, result}, term) do
@@ -941,13 +1013,17 @@ defmodule CodingAgent.UI.BreezeTui do
         {:noreply, switch_to_session(term, state, "· switched to session #{state.id}")}
 
       {:error, reason} ->
-        {:noreply,
-         term
-         |> append_entry(%{
-           role: :info,
-           text: "· could not load session #{id}: #{error_text(reason)}"
-         })
-         |> focus_composer()}
+        if Map.get(term.assigns, :startup_picker?, false) do
+          {:noreply, reopen_session_palette(term)}
+        else
+          {:noreply,
+           term
+           |> append_entry(%{
+             role: :info,
+             text: "· could not load session #{id}: #{error_text(reason)}"
+           })
+           |> focus_composer()}
+        end
     end
   end
 
@@ -1124,10 +1200,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp open_agent_palette(term) do
     agents = primary_agents(term)
+    current = term.assigns.agent
 
     items =
       Enum.map(agents, fn agent ->
-        %{value: agent.name, label: "#{agent.name} — #{agent.description || ""}"}
+        label = if agent.name == current, do: "#{agent.name} (current)", else: agent.name
+        %{value: agent.name, label: label, detail: agent.description || ""}
       end)
 
     open_palette(term, :agents, "Agent", items)
@@ -1156,17 +1234,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp open_session_palette(term) do
     workspace = term.assigns.workspace_root || File.cwd!()
-
-    palette = %{
-      kind: :sessions,
-      title: "Sessions",
-      items: [],
-      index: 0,
-      op: nil,
-      filter: "",
-      all?: false,
-      workspace: workspace
-    }
+    palette = new_session_palette(workspace)
 
     term
     |> assign(palette: palette)
@@ -1174,15 +1242,35 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
-  defp reload_session_palette(term, palette) do
-    sessions =
-      if Map.get(palette, :all?, false) do
-        Store.list()
-      else
-        Store.list_in(Map.get(palette, :workspace))
-      end
+  defp new_session_palette(root) do
+    %{
+      kind: :sessions,
+      title: "Sessions",
+      items: [],
+      index: 0,
+      op: nil,
+      filter: "",
+      search: nil,
+      all?: false,
+      workspace: root,
+      header_lines: []
+    }
+  end
 
+  defp reload_session_palette(term, palette) do
+    search = palette |> Map.get(:search) |> to_string() |> String.trim()
     filter = palette.filter |> to_string() |> String.trim()
+
+    sessions =
+      if search != "" do
+        Store.search(search)
+      else
+        if Map.get(palette, :all?, false) do
+          Store.list()
+        else
+          Store.list_in(Map.get(palette, :workspace))
+        end
+      end
 
     filtered =
       if filter == "" do
@@ -1191,18 +1279,14 @@ defmodule CodingAgent.UI.BreezeTui do
         needle = String.downcase(filter)
 
         Enum.filter(sessions, fn s ->
-          String.downcase(
-            "#{s.id} #{s.model || ""} #{s.status} #{s.workspace_root || ""} " <>
-              "#{s.workspace_name || ""} #{s.project || ""}"
-          )
-          |> String.contains?(needle)
+          String.downcase("#{session_search_text(s)}") |> String.contains?(needle)
         end)
       end
 
     items =
       filtered
       |> Enum.take(100)
-      |> Enum.map(fn s -> %{value: s.id, label: session_palette_label(s)} end)
+      |> Enum.map(&session_palette_item(&1, palette))
 
     index = min(Map.get(palette, :index, 0), max(length(items) - 1, 0))
 
@@ -1211,8 +1295,81 @@ defmodule CodingAgent.UI.BreezeTui do
       |> Map.put(:items, items)
       |> Map.put(:index, max(index, 0))
       |> Map.put(:title, session_palette_title(palette))
+      |> Map.put(:header_lines, session_palette_header(palette, filtered))
 
     assign(term, palette: palette)
+  end
+
+  defp session_search_text(s) do
+    matches =
+      case Map.get(s, :matches) do
+        list when is_list(list) -> Enum.map_join(list, " ", &to_string(Map.get(&1, :text, "")))
+        _ -> ""
+      end
+
+    base =
+      "#{Map.get(s, :id)} #{Map.get(s, :model) || ""} #{Map.get(s, :status)} " <>
+        "#{Map.get(s, :workspace_root) || ""} #{Map.get(s, :workspace_name) || ""} " <>
+        "#{Map.get(s, :project) || ""}"
+
+    base <> " " <> matches
+  end
+
+  defp session_palette_item(s, _palette) do
+    id = s |> Map.get(:id) |> to_string() |> String.slice(0, 22)
+    status = s |> Map.get(:status) |> to_string()
+
+    label =
+      "#{id}  #{status}  #{format_age(Map.get(s, :saved_at))}  " <>
+        "#{format_size(Map.get(s, :size, 0))}"
+
+    detail =
+      case Map.get(s, :matches) do
+        [%{text: text} | _] = matches ->
+          more = if length(matches) > 1, do: " (+#{length(matches) - 1})", else: ""
+
+          snippet =
+            text
+            |> to_string()
+            |> String.replace(~r/\s+/, " ")
+            |> String.slice(0, 80)
+
+          "↳ #{snippet}#{more}"
+
+        _ ->
+          model = Map.get(s, :model) || "-"
+          workspace = Map.get(s, :workspace_name) || Map.get(s, :workspace_root) || ""
+          if workspace == "", do: model, else: "#{model} · #{workspace}"
+      end
+
+    %{value: s.id, label: label, detail: detail}
+  end
+
+  defp session_palette_header(palette, filtered) do
+    total = filtered |> Enum.map(&Map.get(&1, :size, 0)) |> Enum.sum()
+    search = palette |> Map.get(:search) |> to_string() |> String.trim()
+    filter = palette.filter |> to_string() |> String.trim()
+
+    scope =
+      cond do
+        search != "" -> "search"
+        Map.get(palette, :all?, false) -> "all"
+        true -> "this dir"
+      end
+
+    extras =
+      []
+      |> then(fn acc -> if search != "", do: acc ++ ["search: #{search}"], else: acc end)
+      |> then(fn acc -> if filter != "", do: acc ++ ["filter: #{filter}"], else: acc end)
+
+    tail = if extras == [], do: "", else: "  " <> Enum.join(extras, "  ")
+
+    [
+      "store: #{Store.path()}",
+      "#{length(filtered)} session(s), #{format_size(total)}  [#{scope}]#{tail}",
+      "enter=resume  n=new  a=all/dir  /=filter  s=search  q=quit",
+      "d=del  D=del all  r=rename  e/E=export  P=age  S=size"
+    ]
   end
 
   defp session_palette_title(palette) do
@@ -1226,12 +1383,6 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp palette_scope(_), do: "workspace"
-
-  defp session_palette_label(s) do
-    "#{s.id}  #{s.status}  #{format_size(Map.get(s, :size, 0))}  " <>
-      "#{format_age(Map.get(s, :saved_at))}  #{s.model || "-"}  " <>
-      "#{s.workspace_name || s.workspace_root || ""}"
-  end
 
   defp format_size(n) when n < 1024, do: "#{n} B"
   defp format_size(n) when n < 1024 * 1024, do: "#{round(n / 1024)} KB"
@@ -1351,7 +1502,11 @@ defmodule CodingAgent.UI.BreezeTui do
         assign(term, palette: %{palette | index: idx})
 
       key == "Escape" ->
-        close_overlay(term)
+        if Map.get(term.assigns, :startup_picker?, false) do
+          {:stop, term}
+        else
+          close_overlay(term)
+        end
 
       key == "Enter" ->
         case Enum.at(palette.items, Map.get(palette, :index, 0)) do
@@ -1366,6 +1521,10 @@ defmodule CodingAgent.UI.BreezeTui do
       key == "/" ->
         assign(term, palette: %{palette | op: {:filter, ""}, index: 0})
 
+      key == "s" ->
+        palette = %{palette | op: {:search, ""}, search: "", index: 0}
+        reload_session_palette(assign(term, palette: palette), palette)
+
       key == "a" ->
         palette = %{palette | all?: not Map.get(palette, :all?, false), index: 0}
         reload_session_palette(assign(term, palette: palette), palette)
@@ -1373,6 +1532,9 @@ defmodule CodingAgent.UI.BreezeTui do
       key == "n" ->
         term = term |> assign(palette: nil) |> focus_composer()
         start_new_session(term)
+
+      key == "q" ->
+        {:stop, term}
 
       key == "e" and Map.get(event, "shiftKey") in [true, "true"] ->
         session_palette_export(term, palette, "json")
@@ -1389,11 +1551,27 @@ defmodule CodingAgent.UI.BreezeTui do
           s -> assign(term, palette: %{palette | op: {:delete, s.id}})
         end
 
+      key == "D" ->
+        active = term.assigns.session_id
+        ids = palette.items |> Enum.map(& &1.value) |> Enum.reject(&(&1 == active))
+
+        if ids == [] do
+          term
+        else
+          assign(term, palette: %{palette | op: {:delete_many, ids}})
+        end
+
       key == "r" ->
         case selected_session(palette) do
           nil -> term
           s -> assign(term, palette: %{palette | op: {:rename, s.id, ""}})
         end
+
+      key == "P" ->
+        assign(term, palette: %{palette | op: {:prune, ""}})
+
+      key == "S" ->
+        assign(term, palette: %{palette | op: {:prune_size, ""}})
 
       true ->
         term
@@ -1431,6 +1609,32 @@ defmodule CodingAgent.UI.BreezeTui do
             end
         end
 
+      {:search, buf} ->
+        cond do
+          key == "Escape" ->
+            palette = %{palette | op: nil, search: nil, index: 0}
+            reload_session_palette(assign(term, palette: palette), palette)
+
+          key == "Enter" ->
+            assign(term, palette: %{palette | op: nil})
+
+          backspace_key?(key) ->
+            next = String.slice(buf, 0..-2//1)
+            palette = %{palette | op: {:search, next}, search: next, index: 0}
+            reload_session_palette(assign(term, palette: palette), palette)
+
+          true ->
+            case printable_input(event) do
+              nil ->
+                term
+
+              text ->
+                next = buf <> text
+                palette = %{palette | op: {:search, next}, search: next, index: 0}
+                reload_session_palette(assign(term, palette: palette), palette)
+            end
+        end
+
       {:rename, id, buf} ->
         cond do
           key == "Escape" ->
@@ -1452,6 +1656,56 @@ defmodule CodingAgent.UI.BreezeTui do
       {:delete, id} ->
         if key == "y" do
           confirm_session_delete(term, palette, id)
+        else
+          assign(term, palette: %{palette | op: nil})
+        end
+
+      {:delete_many, ids} ->
+        if key == "y" do
+          confirm_session_delete_many(term, palette, ids)
+        else
+          assign(term, palette: %{palette | op: nil})
+        end
+
+      {:prune, buf} ->
+        cond do
+          key == "Escape" ->
+            assign(term, palette: %{palette | op: nil})
+
+          key == "Enter" ->
+            finish_prune(term, palette, buf, :age)
+
+          backspace_key?(key) ->
+            assign(term, palette: %{palette | op: {:prune, String.slice(buf, 0..-2//1)}})
+
+          digit_key?(key) ->
+            assign(term, palette: %{palette | op: {:prune, buf <> key}})
+
+          true ->
+            term
+        end
+
+      {:prune_size, buf} ->
+        cond do
+          key == "Escape" ->
+            assign(term, palette: %{palette | op: nil})
+
+          key == "Enter" ->
+            finish_prune(term, palette, buf, :size)
+
+          backspace_key?(key) ->
+            assign(term, palette: %{palette | op: {:prune_size, String.slice(buf, 0..-2//1)}})
+
+          digit_key?(key) ->
+            assign(term, palette: %{palette | op: {:prune_size, buf <> key}})
+
+          true ->
+            term
+        end
+
+      {:prune_confirm, ids, why} ->
+        if key == "y" do
+          confirm_session_prune(term, palette, ids, why)
         else
           assign(term, palette: %{palette | op: nil})
         end
@@ -1522,6 +1776,123 @@ defmodule CodingAgent.UI.BreezeTui do
         send(parent, {:__session_deleted__, id, result})
       end)
     end
+  end
+
+  defp reopen_session_palette(term) do
+    root = term.assigns.workspace_root || File.cwd!()
+    palette = new_session_palette(root)
+
+    term
+    |> assign(palette: palette)
+    |> reload_session_palette(palette)
+    |> focus_overlay()
+  end
+
+  defp digit_key?(key) when is_binary(key) do
+    String.length(key) == 1 and key in ~w(0 1 2 3 4 5 6 7 8 9)
+  end
+
+  defp digit_key?(_key), do: false
+
+  defp session_palette_source(palette) do
+    if Map.get(palette, :all?, false) do
+      Store.list()
+    else
+      Store.list_in(Map.get(palette, :workspace))
+    end
+  end
+
+  defp prune_candidates(term, palette, days) do
+    cutoff = DateTime.add(DateTime.utc_now(), -days * 86_400)
+
+    palette
+    |> session_palette_source()
+    |> Enum.filter(&(DateTime.compare(Map.get(&1, :saved_at), cutoff) == :lt))
+    |> Enum.map(& &1.id)
+    |> Enum.reject(&(&1 == term.assigns.session_id))
+  end
+
+  defp size_prune_candidates(term, palette, max_bytes) do
+    palette
+    |> session_palette_source()
+    |> Enum.filter(&(Map.get(&1, :size, 0) > max_bytes))
+    |> Enum.sort_by(&Map.get(&1, :size, 0), :desc)
+    |> Enum.map(& &1.id)
+    |> Enum.reject(&(&1 == term.assigns.session_id))
+  end
+
+  defp finish_prune(term, palette, buf, kind) do
+    parsed = Integer.parse(String.trim(buf))
+
+    case {kind, parsed} do
+      {:age, {days, ""}} when days > 0 ->
+        ids = prune_candidates(term, palette, days)
+
+        if ids == [] do
+          term
+          |> assign(palette: %{palette | op: nil})
+          |> append_entry(%{role: :info, text: "· nothing older than #{days}d"})
+        else
+          assign(term,
+            palette: %{palette | op: {:prune_confirm, ids, "older than #{days}d"}}
+          )
+        end
+
+      {:size, {mb, ""}} when mb > 0 ->
+        max_bytes = mb * 1024 * 1024
+        ids = size_prune_candidates(term, palette, max_bytes)
+
+        if ids == [] do
+          term
+          |> assign(palette: %{palette | op: nil})
+          |> append_entry(%{role: :info, text: "· nothing larger than #{mb} MB"})
+        else
+          assign(term,
+            palette: %{palette | op: {:prune_confirm, ids, "larger than #{mb} MB"}}
+          )
+        end
+
+      _ ->
+        assign(term, palette: %{palette | op: nil})
+    end
+  end
+
+  defp confirm_session_delete_many(term, palette, ids) do
+    parent = self()
+    active_id = term.assigns.session_id
+    palette = %{palette | op: nil, index: 0}
+
+    term
+    |> assign(palette: palette)
+    |> run_ui_task(:delete_many, fn ->
+      ids
+      |> Enum.reject(&(&1 == active_id))
+      |> Enum.each(fn id ->
+        Session.stop(id)
+        Store.delete(id)
+      end)
+
+      send(parent, {:__sessions_deleted__, length(Enum.reject(ids, &(&1 == active_id)))})
+    end)
+  end
+
+  defp confirm_session_prune(term, palette, ids, _why) do
+    parent = self()
+    active_id = term.assigns.session_id
+    palette = %{palette | op: nil, index: 0}
+
+    term
+    |> assign(palette: palette)
+    |> run_ui_task(:prune, fn ->
+      ids
+      |> Enum.reject(&(&1 == active_id))
+      |> Enum.each(fn id ->
+        Session.stop(id)
+        Store.delete(id)
+      end)
+
+      send(parent, {:__sessions_pruned__, length(Enum.reject(ids, &(&1 == active_id)))})
+    end)
   end
 
   defp session_palette_export(term, palette, format) do
@@ -1755,6 +2126,19 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
+  defp start_new_session(%{assigns: %{startup_picker?: true}} = term) do
+    parent = self()
+    opts = Map.get(term.assigns, :picker_opts) || []
+    test_mode? = term.assigns.test_mode?
+
+    term
+    |> assign(palette: nil)
+    |> run_ui_task(:new_session, fn ->
+      result = start_session_result(Keyword.delete(opts, :session_id), test_mode?)
+      send(parent, {:__new_session_started__, result})
+    end)
+  end
+
   defp start_new_session(term) do
     parent = self()
 
@@ -1852,8 +2236,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp switch_to_session(term, state, note) do
     old_id = term.assigns.session_id
+    old_startup? = Map.get(term.assigns, :startup_picker?, false)
 
-    if old_id != state.id do
+    picker_prompt =
+      if old_startup?, do: Keyword.get(term.assigns.picker_opts || [], :initial_prompt)
+
+    if is_binary(old_id) and old_id != "" and old_id != state.id do
       Session.unsubscribe(old_id)
       unsubscribe_child_tabs(term.assigns.tabs)
     end
@@ -1900,14 +2288,23 @@ defmodule CodingAgent.UI.BreezeTui do
         menu_timer: nil,
         menu_popup: nil,
         note: nil,
+        startup_picker?: false,
+        picker_opts: nil,
         composer: ""
       })
 
     term = seed_history_after_switch(term, state.id)
 
+    term =
+      term
+      |> append_entry(%{role: :info, text: note})
+      |> focus_composer()
+
+    if old_startup? and is_binary(picker_prompt) and picker_prompt != "" do
+      send(self(), {:__run__, picker_prompt})
+    end
+
     term
-    |> append_entry(%{role: :info, text: note})
-    |> focus_composer()
   end
 
   defp unsubscribe_child_tabs(%Tabs{subagents: subs}) do
@@ -3199,27 +3596,16 @@ defmodule CodingAgent.UI.BreezeTui do
     items = palette.items
     index = Map.get(palette, :index, 0)
     prompt = palette_prompt(palette)
-    visible = overlay_list_rows(assigns, if(prompt == nil, do: 0, else: 2))
 
-    item_lines =
-      if items == [] do
-        ["(no entries)"]
-      else
-        start = list_window_start(index, length(items), visible)
-
-        items
-        |> Enum.with_index()
-        |> Enum.slice(start, visible)
-        |> Enum.map(fn {item, i} ->
-          marker = if i == index, do: "›", else: " "
-          "#{marker} #{item.label}"
-        end)
+    header =
+      case prompt do
+        nil -> Map.get(palette, :header_lines, [])
+        prompt -> [prompt]
       end
 
-    case prompt do
-      nil -> item_lines
-      prompt -> [prompt, ""] ++ item_lines
-    end
+    header = header |> Enum.reject(&(&1 in [nil, ""]))
+    available = overlay_list_rows(assigns, length(header))
+    header ++ palette_item_lines(items, index, available)
   end
 
   defp overlay_lines(%{overlay: :menu, menu_popup: popup} = assigns) do
@@ -3297,6 +3683,30 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_lines(_), do: []
+
+  defp palette_item_lines([], _index, _available), do: ["(no entries)"]
+
+  defp palette_item_lines(items, index, available) do
+    multi? = Enum.any?(items, fn item -> Map.get(item, :detail) not in [nil, ""] end)
+    available = max(available, 1)
+    visible = if multi?, do: max(div(available, 2), 1), else: available
+    start = list_window_start(index, length(items), visible)
+
+    items
+    |> Enum.with_index()
+    |> Enum.slice(start, visible)
+    |> Enum.flat_map(fn {item, i} ->
+      marker = if i == index, do: "›", else: " "
+      label = "#{marker} #{Map.get(item, :label, "")}"
+      detail = Map.get(item, :detail)
+
+      if detail in [nil, ""] do
+        [label]
+      else
+        [label, "  #{detail}"]
+      end
+    end)
+  end
 
   defp list_window_start(index, count, visible) do
     centered = index - div(visible, 2)
@@ -3380,8 +3790,22 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp palette_prompt(%{op: {:filter, buf}}), do: "filter: #{buf}"
+  defp palette_prompt(%{op: {:search, buf}}), do: "search content: #{buf}"
   defp palette_prompt(%{op: {:rename, id, buf}}), do: "rename #{id} → #{buf}"
   defp palette_prompt(%{op: {:delete, id}}), do: "delete #{id}? (y confirms)"
+
+  defp palette_prompt(%{op: {:delete_many, ids}}),
+    do: "delete #{length(ids)} visible session(s)? (y confirms)"
+
+  defp palette_prompt(%{op: {:prune, buf}}),
+    do: "prune older than N days: #{buf}"
+
+  defp palette_prompt(%{op: {:prune_size, buf}}),
+    do: "prune larger than N MB: #{buf}"
+
+  defp palette_prompt(%{op: {:prune_confirm, ids, why}}),
+    do: "delete #{length(ids)} session(s) #{why}? (y confirms)"
+
   defp palette_prompt(_), do: nil
 
   defp overlay_hint(%{overlay: :commands}),
@@ -3393,12 +3817,28 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:rename, _, _}}}),
     do: "type new id · Enter rename · Esc cancel"
 
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:search, _}}}),
+    do: "type to search · Enter apply · Esc clear"
+
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:delete, _}}}),
     do: "y confirm delete · any other key cancels"
 
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions}}),
-    do:
-      "/ filter · a all/workspace · ↑/↓ select · Enter switch · n new · e export · d delete · r rename · Esc close"
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:delete_many, _}}}),
+    do: "y confirm delete · any other key cancels"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:prune, _}}}),
+    do: "digits threshold · Enter confirm · Esc cancel"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:prune_size, _}}}),
+    do: "digits MB threshold · Enter confirm · Esc cancel"
+
+  defp overlay_hint(%{
+         overlay: :palette,
+         palette: %{kind: :sessions, op: {:prune_confirm, _, _}}
+       }),
+       do: "y confirm prune · any other key cancels"
+
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions}}), do: ""
 
   defp overlay_hint(%{overlay: :files}),
     do: "type to filter · ↑/↓ select · Enter insert · Esc close"
@@ -3450,6 +3890,22 @@ defmodule CodingAgent.UI.BreezeTui do
 
   # -- Session start/attach ----------------------------------------------------
 
+  defp picker_start_root(opts, test_mode?) do
+    force? = Keyword.get(opts, :picker, false) in [true, "true"]
+
+    if opts[:resume_id] == nil and opts[:session_id] == nil and (force? or not test_mode?) do
+      workspace = Keyword.get(opts, :workspace) || Workspace.from_root(File.cwd!())
+      root = Workspace.root(workspace) || File.cwd!()
+
+      case Store.list_in(workspace) do
+        [_ | _] -> {:ok, workspace, root}
+        _ -> :none
+      end
+    else
+      :none
+    end
+  end
+
   defp start_or_attach_session(opts, test_mode?) do
     cond do
       is_binary(opts[:session_id]) ->
@@ -3485,6 +3941,13 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp start_fresh(opts, test_mode?) do
+    case start_session_result(opts, test_mode?) do
+      {:ok, state} -> {state.id, state}
+      {:error, reason} -> fail_session_start("could not start session: #{inspect(reason)}")
+    end
+  end
+
+  defp start_session_result(opts, test_mode?) do
     id = opts[:session_id] || Session.new_id()
     workspace = opts[:workspace] || Workspace.from_root(File.cwd!())
     sandboxes = opts[:sandboxes] || []
@@ -3510,11 +3973,13 @@ defmodule CodingAgent.UI.BreezeTui do
 
     case Session.Supervisor.start_session(session_opts) do
       {:ok, _pid} ->
-        {:ok, state} = Session.state(id)
-        {id, state}
+        case Session.state(id) do
+          {:ok, state} -> {:ok, state}
+          {:error, reason} -> {:error, reason}
+        end
 
       {:error, reason} ->
-        fail_session_start("could not start session: #{inspect(reason)}")
+        {:error, reason}
     end
   end
 

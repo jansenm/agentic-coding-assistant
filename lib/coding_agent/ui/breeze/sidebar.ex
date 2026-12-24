@@ -324,8 +324,8 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
       cached_row(usage, width) ++
       row_lines("tokens out", Format.k(Usage.output_tokens(usage)), width) ++
       row_lines("context", "#{Format.k(last_in)} (#{pct}% win)", width) ++
-      row_lines("soft at", "#{Format.k(panel.soft)}#{soft_suffix}", width) ++
-      row_lines("hard at", "#{Format.k(panel.hard)} tok", width) ++
+      row_lines("soft at", "#{Format.k(panel.soft || 0)}#{soft_suffix}", width) ++
+      row_lines("hard at", "#{Format.k(panel.hard || 0)} tok", width) ++
       last_round_row(panel.timing, width)
   end
 

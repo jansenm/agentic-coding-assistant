@@ -697,7 +697,8 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     text = Breeze.Test.render_text!(session)
     assert text =~ "Agent"
-    assert text =~ "› build — The default agent."
+    assert text =~ "› build (current)"
+    assert text =~ "The default agent."
     assert text =~ "…"
 
     assert text
@@ -814,7 +815,12 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert palette.kind == :sessions
     assert Enum.any?(palette.items, &(&1.value == other_id))
     refute Enum.any?(palette.items, &(&1.value == all_id))
-    refute Enum.any?(palette.items, &(&1.label =~ "elsewhere:model"))
+    refute Enum.any?(palette.items, &(&1.detail =~ "elsewhere:model"))
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "store: "
+    assert text =~ "session(s)"
+    assert text =~ "enter=resume"
 
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "a")
     palette = Breeze.Test.metadata(session).assigns.palette
@@ -851,6 +857,231 @@ defmodule CodingAgent.UI.BreezeTuiTest do
            end)
 
     assert Breeze.Test.metadata(session).assigns.palette == nil
+  end
+
+  test "startup picker resumes a selected session" do
+    root = CodingAgent.TestScope.root!("breeze-startup-picker")
+    root = CodingAgent.TestScope.declare_window!(root)
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+
+    id =
+      save_session!(
+        "startup-pick-#{System.unique_integer([:positive])}",
+        workspace,
+        [sandbox],
+        "openai:gpt-4o"
+      )
+
+    opts = [
+      mode: :panel,
+      picker: true,
+      workspace: workspace,
+      sandboxes: [sandbox],
+      model: "openai:gpt-4o",
+      agent: "build",
+      test_mode: true
+    ]
+
+    session = Breeze.Test.start!(BreezeTui, size: {100, 30}, start_opts: opts)
+    on_exit(fn -> Breeze.Test.stop(session) end)
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.startup_picker? == true
+    assert meta.session_id == nil
+    assert meta.palette.kind == :sessions
+    assert Enum.any?(meta.palette.items, &(&1.value == id))
+    assert Breeze.Test.focused(session) == "overlay"
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Sessions"
+    assert text =~ id
+    assert text =~ "store: "
+    assert text =~ "enter=resume"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             m = Breeze.Test.metadata(session).assigns
+             m.session_id == id and m.startup_picker? == false and m.palette == nil
+           end)
+
+    on_exit(fn -> Session.stop(id) end)
+  end
+
+  test "startup picker starts a new session with n and quits with q" do
+    root = CodingAgent.TestScope.root!("breeze-startup-new")
+    root = CodingAgent.TestScope.declare_window!(root)
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+
+    id =
+      save_session!(
+        "startup-existing-#{System.unique_integer([:positive])}",
+        workspace,
+        [sandbox],
+        "openai:gpt-4o"
+      )
+
+    opts = [
+      mode: :panel,
+      picker: true,
+      workspace: workspace,
+      sandboxes: [sandbox],
+      model: "openai:gpt-4o",
+      agent: "build",
+      test_mode: true
+    ]
+
+    session = Breeze.Test.start!(BreezeTui, size: {100, 30}, start_opts: opts)
+    on_exit(fn -> Breeze.Test.stop(session) end)
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "n")
+
+    assert wait_until(fn ->
+             m = Breeze.Test.metadata(session).assigns
+             is_binary(m.session_id) and m.session_id != "" and m.startup_picker? == false
+           end)
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.session_id != id
+    assert meta.palette == nil
+    on_exit(fn -> Session.stop(meta.session_id) end)
+
+    second = Breeze.Test.start!(BreezeTui, size: {100, 30}, start_opts: opts)
+    on_exit(fn -> Breeze.Test.stop(second) end)
+    Breeze.Test.render_text!(second)
+    assert {:stop, _, _} = Breeze.Test.input(second, "q")
+  end
+
+  test "session picker content search shows matches and Esc clears the query" do
+    {session, _sid} = start_breeze()
+    meta = Breeze.Test.metadata(session).assigns
+    root = meta.workspace_root
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+
+    id =
+      save_session!(
+        "picker-search-#{System.unique_integer([:positive])}",
+        workspace,
+        [sandbox],
+        "search:model"
+      )
+
+    :ok = Store.debug_put_display(id, "user", "the needle phrase")
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "/sessions")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "s")
+    assert Breeze.Test.metadata(session).assigns.palette.op == {:search, ""}
+    assert {:noreply, "overlay", true} = type(session, "needle")
+
+    palette = Breeze.Test.metadata(session).assigns.palette
+    assert palette.search == "needle"
+    assert Enum.map(palette.items, & &1.value) == [id]
+    assert hd(palette.items).detail =~ "needle phrase"
+    assert Breeze.Test.render_text!(session) =~ "↳ the needle phrase"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    palette = Breeze.Test.metadata(session).assigns.palette
+    assert palette.op == nil
+    assert palette.search == "needle"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "s")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Escape")
+    palette = Breeze.Test.metadata(session).assigns.palette
+    assert palette.op == nil
+    assert palette.search == nil
+    assert Enum.any?(palette.items, &(&1.value == id))
+  end
+
+  test "session picker bulk delete and prune prompts" do
+    {session, _sid} = start_breeze()
+    meta = Breeze.Test.metadata(session).assigns
+    root = meta.workspace_root
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+    suffix = System.unique_integer([:positive])
+    prefix = "picker-bulk-#{suffix}"
+    id1 = save_session!("#{prefix}-a", workspace, [sandbox], "bulk:model")
+    id2 = save_session!("#{prefix}-b", workspace, [sandbox], "bulk:model")
+    Breeze.Test.render_text!(session)
+
+    open = fn ->
+      assert {:noreply, "composer", true} = type(session, "/sessions")
+
+      assert {:noreply, "overlay", true} =
+               Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+      assert {:noreply, "overlay", true} = Breeze.Test.input(session, "/")
+      assert {:noreply, "overlay", true} = type(session, prefix)
+      assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    end
+
+    open.()
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "D")
+    assert {:delete_many, bulk_ids} = Breeze.Test.metadata(session).assigns.palette.op
+    assert Enum.sort(bulk_ids) == Enum.sort([id1, id2])
+    assert Breeze.Test.render_text!(session) =~ "delete 2 visible session(s)? (y confirms)"
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "y")
+
+    assert wait_until(fn ->
+             Store.resolve_id(id1) == {:error, :enoent} and
+               Store.resolve_id(id2) == {:error, :enoent} and
+               Enum.any?(
+                 Breeze.Test.metadata(session).assigns.entries,
+                 &(&1[:text] =~ "deleted 2 session(s)")
+               )
+           end)
+
+    Breeze.Test.input(session, "Escape")
+    _ = Breeze.Test.render_text!(session)
+
+    # prune prompts: digits + Enter; no matching sessions leaves a note
+    open_prefix = fn ->
+      assert {:noreply, "composer", true} = type(session, "/sessions")
+
+      assert {:noreply, "overlay", true} =
+               Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+    end
+
+    open_prefix.()
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "P")
+    assert Breeze.Test.metadata(session).assigns.palette.op == {:prune, ""}
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "3")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert Breeze.Test.metadata(session).assigns.palette.op == nil
+
+    assert wait_until(fn ->
+             Enum.any?(
+               Breeze.Test.metadata(session).assigns.entries,
+               &(&1[:text] =~ "nothing older than 3d")
+             )
+           end)
+
+    Breeze.Test.input(session, "Escape")
+    _ = Breeze.Test.render_text!(session)
+    open_prefix.()
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "S")
+    assert Breeze.Test.metadata(session).assigns.palette.op == {:prune_size, ""}
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "1")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert Breeze.Test.metadata(session).assigns.palette.op == nil
+
+    assert wait_until(fn ->
+             Enum.any?(
+               Breeze.Test.metadata(session).assigns.entries,
+               &(&1[:text] =~ "nothing larger than 1 MB")
+             )
+           end)
+
+    Breeze.Test.input(session, "Escape")
   end
 
   test "session picker rename, delete, export and new session" do
