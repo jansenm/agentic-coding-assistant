@@ -3364,8 +3364,8 @@ defmodule CodingAgent.UI.BreezeTui do
     entries =
       session_id
       |> Store.display()
-      |> Enum.map(&Transcript.from_display/1)
-      |> Enum.map(&seed_tool_entry(&1, term.assigns.tool_output_expanded?))
+      |> Enum.map(&seed_display_entry(&1, term))
+      |> Enum.reject(&is_nil/1)
       |> Enum.map(&cache_entry_markdown(&1, term))
 
     assign(term, entries: entries)
@@ -3374,12 +3374,10 @@ defmodule CodingAgent.UI.BreezeTui do
   defp seed_history_after_switch(%{assigns: %{mode: :inline}} = term, session_id) do
     if is_pid(Map.get(term, :server)) do
       Enum.reduce(Store.display(session_id), term, fn row, acc ->
-        entry =
-          row
-          |> Transcript.from_display()
-          |> seed_tool_entry(term.assigns.tool_output_expanded?)
-
-        Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
+        case seed_display_entry(row, term) do
+          nil -> acc
+          entry -> Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
+        end
       end)
     else
       term
@@ -4394,14 +4392,13 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp flush_stream(term, final_text \\ nil) do
     term = cancel_stream_render(term)
-    reasoning = String.trim(term.assigns.reasoning)
+    reasoning = term.assigns.reasoning
     stream = String.trim(term.assigns.stream)
 
     term =
-      if reasoning != "" do
-        append_entry(term, %{role: :reasoning, text: reasoning})
-      else
-        term
+      case Display.persist_reasoning(reasoning) do
+        {:reasoning, shown} -> append_entry(term, %{role: :reasoning, text: shown})
+        nil -> term
       end
 
     text =
@@ -4481,8 +4478,8 @@ defmodule CodingAgent.UI.BreezeTui do
     entries =
       session_id
       |> Store.display()
-      |> Enum.map(&Transcript.from_display/1)
-      |> Enum.map(&seed_tool_entry(&1, term.assigns.tool_output_expanded?))
+      |> Enum.map(&seed_display_entry(&1, term))
+      |> Enum.reject(&is_nil/1)
       |> Enum.map(&cache_entry_markdown(&1, term))
 
     assign(term, entries: entries)
@@ -4491,17 +4488,31 @@ defmodule CodingAgent.UI.BreezeTui do
   defp maybe_seed_history(term, session_id, :inline) do
     if is_pid(Map.get(term, :server)) do
       Enum.reduce(Store.display(session_id), term, fn row, acc ->
-        entry =
-          row
-          |> Transcript.from_display()
-          |> seed_tool_entry(term.assigns.tool_output_expanded?)
-
-        Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
+        case seed_display_entry(row, term) do
+          nil -> acc
+          entry -> Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
+        end
       end)
     else
       term
     end
   end
+
+  defp seed_display_entry(row, term) do
+    row
+    |> Transcript.from_display()
+    |> normalize_display_reasoning()
+    |> seed_tool_entry(term.assigns.tool_output_expanded?)
+  end
+
+  defp normalize_display_reasoning(%{role: :reasoning} = entry) do
+    case Display.persist_reasoning(entry.text) do
+      {:reasoning, shown} -> Map.put(entry, :text, shown)
+      nil -> nil
+    end
+  end
+
+  defp normalize_display_reasoning(entry), do: entry
 
   defp seed_tool_entry(%{role: :tool, text: text} = entry, expanded?) do
     entry |> Map.put(:content, text) |> Map.put(:text, tool_text(text, expanded?))
@@ -4925,7 +4936,8 @@ defmodule CodingAgent.UI.BreezeTui do
     global_expanded? = Map.get(assigns, :tool_output_expanded?, false)
     open_id = Tabs.open_tool_id(assigns.tabs)
 
-    Enum.map(entries, fn
+    entries
+    |> Enum.map(fn
       %{role: :tool, content: content} = entry when is_binary(content) ->
         expanded? = global_expanded? or (is_binary(open_id) and Map.get(entry, :id) == open_id)
         Map.put(entry, :text, tool_text(content, expanded?))
@@ -4933,6 +4945,49 @@ defmodule CodingAgent.UI.BreezeTui do
       entry ->
         entry
     end)
+    |> window_panel_entries(assigns)
+  end
+
+  # Breeze renders every child in the scroll subtree on every frame; a
+  # long session's transcript made each keypress re-layout hundreds of
+  # off-screen entries (measured ~60ms per key with 249 entries, enough
+  # to build a typing backlog). Keep a generous tail window sized to the
+  # viewport: the transcript is tail-following, so this shows everything
+  # visible without paying for the whole history each frame.
+  defp window_panel_entries(entries, assigns) do
+    height = Map.get(assigns, :transcript_height, 18) || 18
+    budget = max(height * 3, 48)
+    width = current_markdown_width(assigns)
+
+    {kept, _used} =
+      entries
+      |> Enum.reverse()
+      |> Enum.reduce_while({[], 0}, fn entry, {acc, used} ->
+        lines = estimated_entry_lines(entry, width)
+
+        if used > 0 and used + lines > budget do
+          {:halt, {acc, used}}
+        else
+          {:cont, {[entry | acc], used + lines}}
+        end
+      end)
+
+    kept
+  end
+
+  defp estimated_entry_lines(entry, width) do
+    text = to_string(Map.get(entry, :text, ""))
+
+    text_lines =
+      text
+      |> String.split("\n")
+      |> Enum.reduce(0, fn line, acc ->
+        line_width = BackBreeze.Utils.string_length(line)
+        acc + max(div(line_width + width - 1, width), 1)
+      end)
+
+    # role label + body lines + padding-bottom
+    1 + text_lines + 1
   end
 
   defp active_child_stream_entries(tabs) do
@@ -4940,7 +4995,7 @@ defmodule CodingAgent.UI.BreezeTui do
       {_id, %{stream: stream}} when is_list(stream) ->
         stream
         |> Display.streaming_entries()
-        |> Enum.map(fn {role, text} -> %{role: role, text: text} end)
+        |> Enum.flat_map(&stream_entry/1)
 
       _ ->
         []
@@ -4948,17 +5003,31 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp primary_stream_entries(assigns) do
-    reasoning = assigns.reasoning |> to_string() |> String.trim()
+    reasoning = assigns.reasoning |> to_string()
     stream = assigns.stream |> to_string() |> String.trim()
 
-    []
-    |> maybe_append_stream_entry(:reasoning, reasoning, nil)
+    reasoning_entries =
+      case Display.persist_reasoning(reasoning) do
+        {:reasoning, shown} -> [%{role: :reasoning, text: shown}]
+        nil -> []
+      end
+
+    reasoning_entries
     |> maybe_append_stream_entry(
       :assistant,
       stream,
       Map.get(assigns, :active_agent) || assigns.agent
     )
   end
+
+  defp stream_entry({:reasoning, text}) do
+    case Display.persist_reasoning(text) do
+      {:reasoning, shown} -> [%{role: :reasoning, text: shown}]
+      nil -> []
+    end
+  end
+
+  defp stream_entry({role, text}), do: [%{role: role, text: text}]
 
   defp maybe_append_stream_entry(entries, _role, "", _agent), do: entries
 

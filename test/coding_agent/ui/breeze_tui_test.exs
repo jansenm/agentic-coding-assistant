@@ -730,6 +730,38 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute text =~ "**partial**"
   end
 
+  test "completed reasoning is capped to the display window" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+    long = Enum.map_join(1..30, "\n", &"reasoning line #{&1}")
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:reasoning_deltas, long}})
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:llm_message, "answer"}})
+
+    entry = Enum.find(entries(session), &(&1[:role] == :reasoning))
+    assert length(String.split(entry.text, "\n")) <= 12
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "reasoning line 1"
+    refute text =~ "reasoning line 30"
+  end
+
+  test "a long transcript renders the recent tail" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    for i <- 1..150 do
+      assert {:noreply, _} =
+               Breeze.Test.info(session, {:agent, sid, {:info, "marker #{i}"}})
+    end
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "marker 150"
+    refute text =~ "marker 1\n"
+  end
+
   test "printable input recovers when focus is stale and no modal is open" do
     {session, _sid} = start_breeze()
     Breeze.Test.render_text!(session)
