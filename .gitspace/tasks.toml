@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Michael Jansen <ferroclass@michael-jansen.biz>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+[tasks.build]
+run = "make build"
+description = "Build the OTP release"
+
+[tasks.install]
+run = "make install"
+description = "Install the release and systemd user service in $HOME"
+
+[tasks.clean]
+run = "make clean"
+description = "Remove all build results"
+
+[tasks.uninstall]
+run = "make uninstall"
+description = "Stop/disable and remove everything install created"

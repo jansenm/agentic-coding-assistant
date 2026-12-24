@@ -39,9 +39,11 @@ systemd ``Type=simple``; embedded TUI mode is unchanged.
 configures loopback distribution (``ERL_EPMD_ADDRESS=127.0.0.1`` default and
 ``:inet_dist_use_interface`` pinned to ``{127,0,0,1}`` before the node starts),
 starts the registered node through ``Control.Transport.start/1`` and writes
-the mode-0600 runtime file. The cookie remains the OS user's
-``~/.erlang.cookie`` in ``HOME``; no cookie enters config, unit or runtime
-file.
+the mode-0600 runtime file. The default node host is ``localhost`` so clients
+reach the loopback-only EPMD/node even when the machine hostname resolves to
+a non-loopback address. The cookie remains the OS user's ``~/.erlang.cookie``
+in ``HOME`` (the release ``env.sh`` defaults ``RELEASE_COOKIE`` from it); no
+cookie enters config, unit or runtime file.
 
 **3. Rehydration.** ``CodingAgent.Core.Control.rehydrate_sessions/1`` resumes
 persisted sessions into live processes. By default only ``:interrupted``

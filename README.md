@@ -61,12 +61,29 @@ mix tui --store <name|path>   # pick which session store to use
 mix tui "explain this repo"   # start with a first prompt
 ```
 
-## Release
+## Release and local user service
 
 ```sh
-MIX_ENV=prod mix release
-_build/prod/rel/coding_agent/bin/coding_agent start
+make build      # OTP release from scratch (MIX_ENV=prod, include_erts)
+make install    # release + systemd user unit + ~/.local/bin/coding_agent in $HOME
+make uninstall  # stop/disable and remove everything make install created
+make clean      # remove build results; the installed release stays untouched
 ```
+
+`make install` installs the release under `~/.local/opt/coding-agent/current`,
+the unit under `~/.config/systemd/user/coding-agent.service`, and a thin
+`~/.local/bin/coding_agent` client/TUI wrapper. When a systemd user session is
+reachable it stops an existing service, reloads the unit, enables it and starts
+it again; configuration/secrets/store data are never overwritten or removed.
+`loginctl enable-linger "$USER"` remains a separate operator decision for
+keeping the service alive after logout (the installer prints the hint).
+
+The server is the systemd unit executing
+`~/.local/opt/coding-agent/current/bin/coding_agent start service`; the
+`coding_agent` wrapper is the same release's client/TUI entry point
+(`coding_agent` starts the TUI, `coding_agent service` can run the service in
+the foreground). The release is also usable directly as
+`_build/prod/rel/coding_agent/bin/coding_agent start`.
 
 An OTP release with ERTS included, so neither Erlang nor Elixir has to be
 installed on the target host (ADR 056). The TUI stack is pure BEAM; the only

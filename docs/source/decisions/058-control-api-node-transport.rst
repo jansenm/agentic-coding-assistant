@@ -65,7 +65,7 @@ so concurrent creates cannot both win.
 
 **3. Node transport.** ``CodingAgent.Control.Transport`` starts/stops the
 service-side short-name distribution (default
-``coding_agent_<user>@<short-host>``), writes the actual ``Node.self()`` to a
+``coding_agent_<user>@localhost``), writes the actual ``Node.self()`` to a
 mode-0600 runtime file under the state dir (override ``:runtime_path``), and
 offers ``connect/1`` (starts a short-lived client node if needed),
 ``reconnect/1`` (retries reading the runtime file and connecting until a

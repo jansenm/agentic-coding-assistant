@@ -7,10 +7,13 @@ defmodule CodingAgent.Control.Transport do
   Elixir-node transport helpers for the Control API (phase 02 step 2, ADR 058).
 
   The service side starts a short-name distribution with a stable name
-  (`coding_agent_<user>@<host>`) and publishes the actual `Node.self()` in a
-  private runtime file under the state dir. Clients start a short-lived local
-  node if needed, connect to that node, and can retry with `reconnect/1`
-  across a service restart.
+  (`coding_agent_<user>@localhost` by default) and publishes the actual
+  `Node.self()` in a private runtime file under the state dir. Clients start
+  a short-lived local node if needed, connect to that node, and can retry
+  with `reconnect/1` across a service restart. The default host is
+  `localhost` because the service pins EPMD and distribution to loopback;
+  the machine hostname may resolve to a non-loopback address where the
+  loopback-only EPMD/node cannot be reached.
 
   Distribution safety is deliberately environment-driven (the systemd unit
   in phase 03 sets loopback interface/EPMD and `HOME` for the shared
@@ -21,6 +24,7 @@ defmodule CodingAgent.Control.Transport do
 
   @runtime_filename "control.node"
   @node_regex ~r/^[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+$/
+  @default_host "localhost"
 
   @doc "Path of the node runtime file (override with `:runtime_path`)."
   @spec runtime_path(keyword()) :: String.t()
@@ -28,13 +32,13 @@ defmodule CodingAgent.Control.Transport do
     Keyword.get(opts, :runtime_path) || Path.join(Config.state_dir(), @runtime_filename)
   end
 
-  @doc "Default service node name: `coding_agent_<user>@<short-host>`."
+  @doc "Default service node name: `coding_agent_<user>@localhost`."
   @spec default_node_name(keyword()) :: String.t()
   def default_node_name(opts \\ []) do
     user =
       Keyword.get(opts, :user) || System.get_env("USER") || System.get_env("LOGNAME") || "user"
 
-    host = Keyword.get(opts, :host) || short_hostname()
+    host = Keyword.get(opts, :host) || @default_host
     "coding_agent_#{sanitize_name(to_string(user))}@#{host}"
   end
 
@@ -171,7 +175,7 @@ defmodule CodingAgent.Control.Transport do
         |> Keyword.get(:user)
         |> Kernel.||(System.get_env("USER") || System.get_env("LOGNAME") || "user")
 
-      host = Keyword.get(opts, :host) || short_hostname()
+      host = Keyword.get(opts, :host) || @default_host
 
       name =
         "coding_agent_client_#{sanitize_name(to_string(user))}_#{System.unique_integer([:positive])}@#{host}"
@@ -233,25 +237,12 @@ defmodule CodingAgent.Control.Transport do
 
   defp node_atom(name) when is_atom(name) do
     string = Atom.to_string(name)
-    if String.contains?(string, "@"), do: name, else: node_atom("#{string}@#{short_hostname()}")
+    if String.contains?(string, "@"), do: name, else: node_atom("#{string}@#{@default_host}")
   end
 
   defp node_atom(name) when is_binary(name) do
-    string = if String.contains?(name, "@"), do: name, else: "#{name}@#{short_hostname()}"
+    string = if String.contains?(name, "@"), do: name, else: "#{name}@#{@default_host}"
     String.to_atom(string)
-  end
-
-  defp short_hostname do
-    case :inet.gethostname() do
-      {:ok, host} ->
-        host
-        |> to_string()
-        |> String.split(".", parts: 2)
-        |> hd()
-
-      _ ->
-        "localhost"
-    end
   end
 
   defp sanitize_name(value) do

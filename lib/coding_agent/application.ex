@@ -67,6 +67,20 @@ defmodule CodingAgent.Application do
     end
   end
 
+  # Remove the service runtime file on a graceful VM stop (systemd SIGTERM),
+  # not just when Service.stop/1 is called explicitly. Do not stop the local
+  # distribution here: the VM is shutting down and Node.stop/0 would block
+  # application shutdown.
+  @impl true
+  def prep_stop(state) do
+    case Application.get_env(:coding_agent, :service_runtime_path) do
+      path when is_binary(path) -> _ = File.rm(path)
+      _ -> :ok
+    end
+
+    state
+  end
+
   # A release boots through this callback, not through `mix tui`, so the
   # binary's TUI has to start here. The flag is set in `config/runtime.exs`
   # for `:prod` only, which is what keeps `mix tui` (and `mix test`) from

@@ -14,36 +14,69 @@ embedded TUI (``bin/coding_agent start``) still works without a service.
 Build and install the release
 -----------------------------
 
+The repository Makefile wraps the local lifecycle (the same targets are exposed
+as Gitspace tasks in ``.gitspace/tasks.toml``):
+
 .. code-block:: sh
 
-   MIX_ENV=prod mix release
-   mkdir -p ~/.local/opt/coding-agent
-   rm -rf ~/.local/opt/coding-agent/current
-   cp -a _build/prod/rel/coding_agent ~/.local/opt/coding-agent/current
+   make build      # MIX_ENV=prod mix release --overwrite (ERTS included; no implicit clean)
+   make install    # release, systemd user unit and ~/.local/bin/coding_agent
+   make clean      # remove build results; installed release is untouched
+   make uninstall  # stop/disable service and remove installed release/unit/wrapper
+
+``make install``:
+
+* installs the release under ``~/.local/opt/coding-agent/current``;
+* installs ``packaging/systemd/coding-agent.service`` to
+  ``~/.config/systemd/user/coding-agent.service``;
+* installs a thin client/TUI wrapper at ``~/.local/bin/coding_agent`` (executes
+  the release's ``start`` command with the given arguments);
+* stops an already running ``coding-agent.service`` before replacing the
+  release, then runs ``systemctl --user daemon-reload``, ``enable`` and
+  ``start`` when the user systemd session is reachable (files are still
+  installed otherwise);
+* never overwrites ``~/.config/coding-agent/``, ``service.env``, ``auth.toml``
+  or the session store.
 
 The release bundles ERTS (including ``epmd``), so the host needs neither
 Erlang nor Elixir installed at runtime.
 
-Install the systemd user unit
------------------------------
-
-Copy the shipped unit and adjust the release path if needed:
+From the Gitspace workspace root, trust the repository tasks once and use them
+instead of calling ``make`` manually:
 
 .. code-block:: sh
 
-   mkdir -p ~/.config/systemd/user
-   cp packaging/systemd/coding-agent.service ~/.config/systemd/user/
-   systemctl --user daemon-reload
-   systemctl --user enable --now coding-agent.service
+   gitspace tasks allow agent-workspace@workspace-integration --yes
+   gitspace run build
+   gitspace run install
 
-To keep the service running without an interactive login, enable lingering:
+``gitspace run clean`` and ``gitspace run uninstall`` map to the same Makefile
+targets in both member repositories; pass a member target such as
+``agent-workspace@workspace-integration:agentic-coding-assistant`` to operate
+on one repository only.
+
+Install the systemd user unit
+-----------------------------
+
+``make install`` copies and enables the unit. To keep the service running
+without an interactive login, enable lingering separately (operator decision,
+not done by ``make install``):
 
 .. code-block:: sh
 
    loginctl enable-linger "$USER"
 
-The unit runs ``bin/coding_agent start service`` in the foreground
-(``Type=simple``), restarts on failure and logs to the user journal:
+The server is the unit executing
+``~/.local/opt/coding-agent/current/bin/coding_agent start service`` in the
+foreground (``Type=simple``), restarting on failure and logging to the user
+journal. The ``~/.local/bin/coding_agent`` wrapper is the release's
+client/TUI entry point, not the server process:
+
+.. code-block:: sh
+
+   coding_agent                 # Breeze TUI client
+   coding_agent --resume <id>   # TUI client resuming a session
+   coding_agent service         # foreground service (normally systemd does this)
 
 .. code-block:: sh
 
@@ -55,7 +88,11 @@ Environment and secrets
 The unit sets the environment the service needs:
 
 * ``HOME=%h`` so the normal per-user ``~/.erlang.cookie`` is found; no cookie
-  is stored in the unit, config or runtime file.
+  is stored in the unit, config or runtime file. The release's
+  ``releases/<vsn>/env.sh`` (from ``rel/env.sh.eex``) defaults
+  ``RELEASE_COOKIE`` from that file, so release commands and checkout clients
+  use the same cookie; an explicit ``RELEASE_COOKIE`` (for example in
+  ``service.env``) still takes precedence.
 * ``PATH`` for ``bwrap``, ``rg``, ``fd`` and ``git``.
 * ``SSH_AUTH_SOCK`` for Git over SSH (override in ``service.env`` if the
   agent socket is elsewhere).
@@ -89,12 +126,12 @@ file:
        --store "$tmp/store.db" --runtime-file "$tmp/control.node"
 
 The process should log ``coding agent service listening on
-coding_agent_<user>@<host> ...``. In another terminal check the runtime file
+coding_agent_<user>@localhost ...``. In another terminal check the runtime file
 (mode must be ``600``) and stop it with ``Ctrl-C``:
 
 .. code-block:: sh
 
-   cat "$tmp/control.node"        # coding_agent_<user>@<host>
+   cat "$tmp/control.node"        # coding_agent_<user>@localhost
    stat -c '%a' "$tmp/control.node"   # 600
 
 With the systemd unit installed and started, verify:
@@ -128,7 +165,7 @@ What the service does
 On start the service:
 
 1. selects the configured session store;
-2. starts the ``coding_agent_<user>@<host>`` short-name node and writes the
+2. starts the ``coding_agent_<user>@localhost`` short-name node and writes the
    actual node name to ``<state_dir>/control.node`` with mode ``0600``;
 3. resumes persisted sessions that were parked at a human gate
    (``:interrupted``), so approval/question/budget dialogs are live again.

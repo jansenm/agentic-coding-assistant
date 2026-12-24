@@ -95,9 +95,17 @@ green run take two `mix test` invocations to read.
 
 ## Release builds
 
-`MIX_ENV=prod mix release` builds `_build/prod/rel/coding_agent` with ERTS
-included (`include_erts: true`, ADR 056). Breeze/Termite/BackBreeze are pure
-BEAM and the only NIF is the host-built `exqlite` SQLite driver; there is no
+`make build` (or `MIX_ENV=prod mix release`) builds
+`_build/prod/rel/coding_agent` with ERTS included (`include_erts: true`,
+ADR 056). `make install` installs the release and the systemd user unit under
+`$HOME` (release under `~/.local/opt/coding-agent/current`, wrapper
+`~/.local/bin/coding_agent`); `make clean` removes build results and
+`make uninstall` removes the installed release/unit/wrapper while leaving
+config/store/secrets untouched. The same targets are exposed as Gitspace tasks
+in `.gitspace/tasks.toml` (`gitspace run build|install|clean|uninstall`).
+`rel/env.sh.eex` makes the release use the OS user's `~/.erlang.cookie` (an
+explicit `RELEASE_COOKIE` still wins), so the systemd service and checkout
+clients share the same cookie across clean builds. Breeze/Termite/BackBreeze are pure BEAM and the only NIF is the host-built `exqlite` SQLite driver; there is no
 Burrito wrapper and no Rust/`ex_ratatui` toolchain. Run the release through
 `bin/coding_agent start`; it starts the Breeze TUI from the application
 callback. Arguments arrive through `:init.get_plain_arguments/0`

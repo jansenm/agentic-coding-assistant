@@ -56,13 +56,15 @@ defmodule CodingAgent.Service do
 
     case Transport.start(opts) do
       {:ok, node} ->
+        path = Transport.runtime_path(opts)
+        Application.put_env(:coding_agent, :service_runtime_path, path)
         report = rehydrate(opts)
         log_rehydrate(report)
 
         {:ok,
          %{
            node: node,
-           runtime_path: Transport.runtime_path(opts),
+           runtime_path: path,
            rehydrated: report
          }}
 
@@ -74,6 +76,13 @@ defmodule CodingAgent.Service do
   @doc "Stops the service node distribution and removes its runtime file."
   @spec stop(keyword()) :: :ok
   def stop(opts \\ []) when is_list(opts) do
+    path = Transport.runtime_path(opts)
+
+    case Application.get_env(:coding_agent, :service_runtime_path) do
+      ^path -> Application.delete_env(:coding_agent, :service_runtime_path)
+      _ -> :ok
+    end
+
     Transport.stop(opts)
   end
 

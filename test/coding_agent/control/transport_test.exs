@@ -119,7 +119,10 @@ defmodule CodingAgent.Control.TransportTest do
     assert :ok = Remote.unsubscribe(node, session_id, self())
   end
 
-  test "default node name carries the user prefix and short host" do
+  test "default node name carries the user prefix and loopback host" do
+    assert Transport.default_node_name(user: "Test User") ==
+             "coding_agent_test_user@localhost"
+
     name = Transport.default_node_name(user: "Test User", host: "tuxedo-xps")
     assert name == "coding_agent_test_user@tuxedo-xps"
   end

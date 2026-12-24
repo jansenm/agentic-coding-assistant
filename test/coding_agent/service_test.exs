@@ -118,6 +118,16 @@ defmodule CodingAgent.ServiceTest do
     refute File.exists?(path)
   end
 
+  test "application shutdown removes the published runtime file", %{path: path} do
+    File.write!(path, "coding_agent_test@localhost\n")
+    Application.put_env(:coding_agent, :service_runtime_path, path)
+
+    on_exit(fn -> Application.delete_env(:coding_agent, :service_runtime_path) end)
+
+    assert :state = CodingAgent.Application.prep_stop(:state)
+    refute File.exists?(path)
+  end
+
   test "service startup can skip rehydration explicitly", %{path: path, root: root, host: host} do
     id = unique("service-no-rehydrate")
     start_session!(id, root)

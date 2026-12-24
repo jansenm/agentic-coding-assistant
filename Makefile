@@ -1,156 +1,187 @@
 # SPDX-FileCopyrightText: 2026 Michael Jansen <ferroclass@michael-jansen.biz>
+#
 # SPDX-License-Identifier: MPL-2.0
 
 THIS_MAKEFILE := $(lastword $(MAKEFILE_LIST))
+SHELL = /bin/sh
+.SUFFIXES:
 
+# Local, unversioned overrides.
+-include Makefile.local
+
+# Tooling and installation locations. Override HOME/PREFIX for staged tests.
+MIX             ?= mix
 INSTALL         ?= install
 INSTALL_PROGRAM ?= $(INSTALL) -m 0755
 INSTALL_DATA    ?= $(INSTALL) -m 0644
+SYSTEMCTL       ?= systemctl
+LOGINCTL        ?= loginctl
+
+PREFIX           ?= $(HOME)/.local
+OPTDIR           ?= $(PREFIX)/opt/coding-agent
+CURRENT          ?= $(OPTDIR)/current
+BINDIR           ?= $(PREFIX)/bin
+SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
+UNIT_NAME        ?= coding-agent.service
+UNIT_PATH        := $(SYSTEMD_USER_DIR)/$(UNIT_NAME)
+WRAPPER          := $(BINDIR)/coding_agent
+
+RELEASE_DIR := _build/prod/rel/coding_agent
+UNIT_TEMPLATE := packaging/systemd/coding-agent.service
 
 ifndef DEBUG
 .SILENT:
 endif
 
--include Makefile.local
-
+.PHONY: all compile deps build test check doc commit format format-check reuse
+.PHONY: install uninstall ensure-release clean mostlyclean distclean maintainer-clean help
 
 ##
-## STANDARD TARGETS
-## ----------------
+## BUILD
+## -----
 
-MIX ?= mix
+## all                 » default target: build the installable release
+all: build
 
-## all                 » default target: build the app
-.PHONY: all all-do
-all: all-start all-do build all-end
-all-do:
+## deps                » fetch Hex dependencies
+deps:
+	$(MIX) deps.get
 
-## build               » compile the Elixir app
-.PHONY: build build-do
-build: build-start build-do build-end
-build-do:
-	$(MIX) compile
+## compile             » compile the app in the dev environment with warnings as errors
+compile: deps
+	$(MIX) compile --warnings-as-errors
+
+## build               » build the OTP release (prod, with ERTS; does not clean first)
+build: deps
+	MIX_ENV=prod $(MIX) compile --warnings-as-errors
+	MIX_ENV=prod $(MIX) release --overwrite
 
 ## test                » run the test suite (LLM-free, network-free)
-.PHONY: test test-do
-test: test-start build test-do test-end
-test-do:
+test: compile
 	$(MIX) test
 
 ## check               » run the tests (GNU standard alias)
-.PHONY: check
 check: test
 
 ## doc                 » generate API documentation
-.PHONY: doc doc-do
-doc: doc-start doc-do doc-end
-doc-do:
+doc:
 	$(MAKE) -C docs build
 
 ##
 ## INSTALLATION
 ## ------------
 
-## install             » not packaged: nothing to install (run via `mix`)
-.PHONY: install
-install:
-	$(info coding_agent is not distributable yet — run it with `mix`.)
-	$(info see README for `mix deps.get` / `mix test`.)
+## ensure-release      » build the release when it is missing
+ensure-release:
+	@if [ ! -x "$(RELEASE_DIR)/bin/coding_agent" ]; then \
+		printf 'release not built; running make build\n'; \
+		$(MAKE) build; \
+	fi
 
-## uninstall           » nothing installed, nothing to remove
-.PHONY: uninstall
+## install             » install the release, systemd user unit and client wrapper in $HOME
+install: ensure-release
+	@set -e; \
+	service_available=0; \
+	if command -v "$(SYSTEMCTL)" >/dev/null 2>&1 && \
+	   "$(SYSTEMCTL)" --user show-environment >/dev/null 2>&1; then \
+		service_available=1; \
+		"$(SYSTEMCTL)" --user stop "$(UNIT_NAME)" >/dev/null 2>&1 || true; \
+	fi; \
+	mkdir -p "$(dir $(CURRENT))" "$(BINDIR)" "$(SYSTEMD_USER_DIR)"; \
+	rm -rf "$(CURRENT).new" "$(CURRENT).old"; \
+	cp -a "$(RELEASE_DIR)" "$(CURRENT).new"; \
+	if [ -e "$(CURRENT)" ]; then mv "$(CURRENT)" "$(CURRENT).old"; fi; \
+	if mv "$(CURRENT).new" "$(CURRENT)"; then \
+		rm -rf "$(CURRENT).old"; \
+	else \
+		if [ -e "$(CURRENT).old" ]; then mv "$(CURRENT).old" "$(CURRENT)"; fi; \
+		printf 'could not install release at %s\n' "$(CURRENT)" >&2; \
+		exit 1; \
+	fi; \
+	$(INSTALL_DATA) "$(UNIT_TEMPLATE)" "$(UNIT_PATH)"; \
+	printf '%s\n' '#!/bin/sh' 'exec "$(CURRENT)/bin/coding_agent" start "$$@"' > "$(WRAPPER)"; \
+	chmod 0755 "$(WRAPPER)"; \
+	if [ "$$service_available" = 1 ]; then \
+		"$(SYSTEMCTL)" --user daemon-reload; \
+		"$(SYSTEMCTL)" --user enable "$(UNIT_NAME)"; \
+		"$(SYSTEMCTL)" --user start "$(UNIT_NAME)"; \
+		printf 'service %s enabled and started\n' "$(UNIT_NAME)"; \
+	else \
+		printf 'systemd user session not reachable; installed files only\n' >&2; \
+		printf 'start later: systemctl --user daemon-reload && systemctl --user enable --now %s\n' "$(UNIT_NAME)" >&2; \
+	fi; \
+	printf 'note: enable lingering separately if the service should survive logout: loginctl enable-linger "$$USER"\n'
+
+## uninstall           » stop/disable the service and remove everything install created
 uninstall:
-	$(info nothing was installed by `make install`.)
+	@set -e; \
+	if command -v "$(SYSTEMCTL)" >/dev/null 2>&1 && \
+	   "$(SYSTEMCTL)" --user show-environment >/dev/null 2>&1; then \
+		"$(SYSTEMCTL)" --user disable --now "$(UNIT_NAME)" >/dev/null 2>&1 || true; \
+		rm -f "$(UNIT_PATH)"; \
+		"$(SYSTEMCTL)" --user daemon-reload >/dev/null 2>&1 || true; \
+	else \
+		rm -f "$(UNIT_PATH)"; \
+	fi; \
+	rm -rf "$(OPTDIR)"; \
+	rm -f "$(WRAPPER)"
 
 ##
-## HELPER
-## ------
+## CLEANUP
+## -------
+
+## clean               » remove all build results (installed files are untouched)
+clean: mostlyclean
+	rm -rf cover docs/build doc
+	rm -f erl_crash.dump
+
+## mostlyclean         » remove compiled/release artifacts
+mostlyclean:
+	rm -rf _build
+
+## distclean           » alias for clean
+distclean: clean
+
+## maintainer-clean    » remove build results and fetched dependencies
+maintainer-clean: clean
+	rm -rf deps
 
 ##
 ## CODE QUALITY
 ## ------------
 
 ## commit              » execute the pre-commit checks (format + warnings + tests)
-.PHONY: commit commit-do
-commit: commit-start commit-do commit-end
-commit-do:
+commit:
 	$(MIX) format --check-formatted
 	MIX_ENV=test $(MIX) compile --warnings-as-errors
 	$(MIX) test
 
 ## format              » format the sources
-.PHONY: format format-do
-format: format-start format-do format-end
-format-do:
+format:
 	$(MIX) format
 
-## reuse               » run reuse
-.PHONY: reuse reuse-do
-reuse: reuse-start reuse-do reuse-end
-reuse-do:
+## format-check        » verify formatting without changing files
+format-check:
+	$(MIX) format --check-formatted
+
+## reuse               » run reuse lint
+reuse:
 	reuse lint
-
-##
-## CLEANUP
-## -------
-
-## clean               » remove build and profile artifacts
-.PHONY: clean clean-do
-clean: clean-start mostlyclean clean-do clean-end
-clean-do:
-	$(MAKE) -C docs clean
-
-## mostlyclean         » remove build artifacts (keep deps)
-.PHONY: mostlyclean mostlyclean-do
-mostlyclean: mostlyclean-start mostlyclean-do mostlyclean-end
-mostlyclean-do:
-	rm -rf _build
-
-## distclean           » remove everything not part of the release
-.PHONY: distclean distclean-do
-distclean: distclean-start clean distclean-do distclean-end
-distclean-do:
-
-## maintainer-clean    » remove everything that can be generated
-.PHONY: maintainer-clean maintainer-clean-do
-maintainer-clean: maintainer-clean-start distclean  maintainer-clean-do maintainer-clean-end
-maintainer-clean-do:
-
-#
-# START/DO/END ANNOUNCEMENTS
-# --------------------------
-
-.PHONY: %-start
-%-start:
-	$(info >>>>>> making $*)
-
-.PHONY: %-end
-%-end:
-	$(info <<<<<< finished $*)
 
 ##
 ## MISCELLANEOUS
 ## -------------
 
 ## help                » show this help message
-.PHONY: help
 help:
 	@sed -n -e "s/^## \?\(.*\)/\1/p" "$(THIS_MAKEFILE)"
 	@echo ""
 	@echo "VARIABLE VALUE"
 	@echo "--------------"
-	@echo "INSTALL          = $(INSTALL)"
-	@echo "INSTALL_PROGRAM  = $(INSTALL_PROGRAM)"
-	@echo "INSTALL_DATA     = $(INSTALL_DATA)"
-	@echo "VERSION          = $(VERSION)"
-
-##
-## VARIABLES
-## ---------
-
-## INSTALL             » install command
-## INSTALL_PROGRAM     » install command for executables
-## INSTALL_DATA        » install command for data files
-## VERSION             » package version (from spec file)
-##
-## VERBOSE             » print execute commands
+	@echo "PREFIX           = $(PREFIX)"
+	@echo "OPTDIR           = $(OPTDIR)"
+	@echo "CURRENT          = $(CURRENT)"
+	@echo "BINDIR           = $(BINDIR)"
+	@echo "SYSTEMD_USER_DIR = $(SYSTEMD_USER_DIR)"
+	@echo "UNIT_NAME        = $(UNIT_NAME)"
+	@echo "RELEASE_DIR      = $(RELEASE_DIR)"
