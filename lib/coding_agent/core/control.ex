@@ -17,7 +17,7 @@ defmodule CodingAgent.Core.Control do
   alias CodingAgent.Core.{Config, Handoff, Session, Workspace}
   alias CodingAgent.Core.Workspace.Lifecycle
   alias CodingAgent.Core.Session.{Index, Store}
-  alias CodingAgent.Core.Workspace.{Environment, Sandbox}
+  alias CodingAgent.Core.Workspace.{Creation, Environment, Sandbox}
 
   # -- Query / listing --------------------------------------------------------
 
@@ -48,6 +48,37 @@ defmodule CodingAgent.Core.Control do
   @spec list_workspace_inventory_snapshot(keyword()) :: Workspace.Inventory.snapshot()
   def list_workspace_inventory_snapshot(opts \\ []) when is_list(opts),
     do: Workspace.Inventory.snapshot(opts)
+
+  @doc """
+  Gitspace projects available for workspace creation (CLI/JSON contract).
+  Options are those of `Workspace.Creation.list_projects/1`.
+  """
+  @spec list_gitspace_projects(keyword()) ::
+          {:ok, [Creation.Project.t()]} | {:error, Creation.Error.t()}
+  def list_gitspace_projects(opts \\ []) when is_list(opts),
+    do: Creation.list_projects(opts)
+
+  @doc "The `gitspace workspace new` command line for a creation spec."
+  @spec workspace_creation_command(Creation.spec() | map() | keyword(), keyword()) ::
+          {:ok, [String.t()]} | {:error, Creation.Error.t()}
+  def workspace_creation_command(spec, opts \\ []), do: Creation.command(spec, opts)
+
+  @doc "A shell-rendered `gitspace workspace new` command for confirmation previews."
+  @spec workspace_creation_command_line(Creation.spec() | map() | keyword(), keyword()) ::
+          String.t()
+  def workspace_creation_command_line(spec, opts \\ []), do: Creation.command_line(spec, opts)
+
+  @doc "Dry-run preview of a workspace creation (writes nothing)."
+  @spec preview_workspace_creation(Creation.spec() | map() | keyword(), keyword()) ::
+          {:ok, Creation.Result.t()}
+          | {:error, {:partial, Creation.Result.t(), Creation.Error.t()} | Creation.Error.t()}
+  def preview_workspace_creation(spec, opts \\ []), do: Creation.preview(spec, opts)
+
+  @doc "Create a Gitspace workspace through the CLI/JSON contract."
+  @spec create_workspace(Creation.spec() | map() | keyword(), keyword()) ::
+          {:ok, Creation.Result.t()}
+          | {:error, {:partial, Creation.Result.t(), Creation.Error.t()} | Creation.Error.t()}
+  def create_workspace(spec, opts \\ []), do: Creation.create(spec, opts)
 
   @doc """
   Resolves a navigator workspace entry into a fresh session context.

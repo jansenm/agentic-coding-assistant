@@ -162,6 +162,7 @@ defmodule CodingAgent.UI.BreezeTui do
       task_supervisor: start_view_task_supervisor(),
       ui_tasks: %{},
       inventory_runner: Keyword.get(opts, :inventory_runner),
+      workspace_creation_runner: Keyword.get(opts, :workspace_creation_runner),
       workspace_context_resolver: Keyword.get(opts, :workspace_context_resolver),
       inventory_entries: nil,
       inventory_warning: nil,
@@ -1106,8 +1107,7 @@ defmodule CodingAgent.UI.BreezeTui do
     {kind, _pid} = Map.fetch!(tasks, ref)
     Process.demonitor(ref, [:flush])
     term = untrack_ui_task(term, ref)
-    term = if kind == :inventory, do: apply_inventory_result(term, result), else: term
-    {:noreply, term}
+    {:noreply, ui_task_result(term, kind, result)}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{assigns: %{ui_tasks: tasks}} = term)
@@ -1414,6 +1414,8 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
+  defp run_command(term, %{action: :create_workspace}, _args), do: open_workspace_create(term)
+
   defp run_command(term, %{action: :new_session}, _args), do: start_new_session(term)
 
   defp run_command(term, %{action: :export}, args) do
@@ -1671,6 +1673,999 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
+  # -- Workspace creation dialog ----------------------------------------------
+
+  defp open_workspace_create(term, opts \\ []) do
+    token = make_ref()
+    request = make_ref()
+
+    palette = %{
+      kind: :workspace_create,
+      title: "New workspace",
+      items: [],
+      all_items: [],
+      index: 0,
+      op: nil,
+      filter: "",
+      loading?: true,
+      stage: :projects,
+      projects: [],
+      project: nil,
+      preset_project: Keyword.get(opts, :preset_project),
+      token: token,
+      awaiting: request,
+      fields: %{topic: "", base: "", branch: ""},
+      field: :topic,
+      member_index: 0,
+      selected_members: MapSet.new(),
+      spec: nil,
+      command_line: nil,
+      preview: nil,
+      create_error: nil,
+      error: nil,
+      header_lines: []
+    }
+
+    term
+    |> assign(palette: palette)
+    |> run_workspace_projects(token, request)
+    |> focus_overlay()
+  end
+
+  defp run_workspace_projects(term, token, request) do
+    runner = Map.get(term.assigns, :workspace_creation_runner)
+    opts = workspace_creation_opts(term, runner)
+
+    run_ui_task(term, {:workspace_projects, token, request}, fn ->
+      Control.list_gitspace_projects(opts)
+    end)
+  end
+
+  defp workspace_creation_opts(term, runner) do
+    cwd = term.assigns.workspace_root || File.cwd!()
+
+    opts = [cwd: cwd, env: %{}]
+    if is_function(runner, 3), do: Keyword.put(opts, :runner, runner), else: opts
+  end
+
+  defp workspace_wizard(term, token, request) do
+    case term.assigns.palette do
+      %{kind: :workspace_create, token: ^token, awaiting: ^request} = palette -> palette
+      _ -> nil
+    end
+  end
+
+  defp project_items(projects) do
+    Enum.map(projects, fn %Workspace.Creation.Project{} = project ->
+      parts =
+        [
+          project.path,
+          if(project.repos != [], do: Enum.join(project.repos, ", ")),
+          if(project.missing_repos != [],
+            do: "missing: " <> Enum.join(project.missing_repos, ", ")
+          ),
+          "#{project.workspaces} workspace(s)"
+        ]
+        |> Enum.reject(&(&1 in [nil, ""]))
+
+      %{
+        value: project,
+        label: project.name || project.path || "(unnamed project)",
+        detail: Enum.join(parts, " · ")
+      }
+    end)
+  end
+
+  defp apply_workspace_projects_result(term, token, request, result) do
+    case workspace_wizard(term, token, request) do
+      nil ->
+        term
+
+      palette ->
+        case result do
+          {:ok, projects} when is_list(projects) ->
+            items = project_items(projects)
+            preset = Map.get(palette, :preset_project)
+
+            selected =
+              if is_binary(preset) and preset != "",
+                do: Enum.find(projects, &(&1.name == preset)),
+                else: nil
+
+            cond do
+              selected != nil ->
+                palette =
+                  %{
+                    palette
+                    | projects: projects,
+                      all_items: items,
+                      items: items,
+                      loading?: false,
+                      awaiting: nil
+                  }
+                  |> enter_workspace_details(selected)
+
+                assign(term, palette: palette)
+
+              projects == [] ->
+                error = %Workspace.Creation.Error{
+                  code: "not_found",
+                  message: "no Gitspace projects found",
+                  hint: "create one with `gitspace project new <name> --repo <repo>`"
+                }
+
+                palette = %{
+                  palette
+                  | projects: [],
+                    all_items: [],
+                    items: [],
+                    loading?: false,
+                    awaiting: nil,
+                    error: error
+                }
+
+                assign(term, palette: palette)
+
+              is_binary(preset) and preset != "" ->
+                error = %Workspace.Creation.Error{
+                  code: "not_found",
+                  message: "project #{preset} not found in Gitspace",
+                  hint: "select a project from the list or create it in Gitspace first"
+                }
+
+                palette = %{
+                  palette
+                  | projects: projects,
+                    all_items: items,
+                    items: items,
+                    loading?: false,
+                    awaiting: nil,
+                    index: 0,
+                    error: error
+                }
+
+                assign(term, palette: palette)
+
+              true ->
+                palette = %{
+                  palette
+                  | projects: projects,
+                    all_items: items,
+                    items: items,
+                    loading?: false,
+                    awaiting: nil,
+                    index: 0,
+                    error: nil
+                }
+
+                assign(term, palette: palette)
+            end
+
+          {:error, error} ->
+            palette = %{
+              palette
+              | projects: [],
+                all_items: [],
+                items: [],
+                loading?: false,
+                awaiting: nil,
+                error: error
+            }
+
+            assign(term, palette: palette)
+
+          other ->
+            error = %Workspace.Creation.Error{
+              code: "error",
+              message: "gitspace returned an invalid project list: #{error_text(other)}"
+            }
+
+            assign(term, palette: %{palette | loading?: false, awaiting: nil, error: error})
+        end
+    end
+  end
+
+  defp enter_workspace_details(palette, %Workspace.Creation.Project{} = project) do
+    %{
+      palette
+      | stage: :details,
+        project: project,
+        fields: %{topic: "", base: "", branch: ""},
+        field: :topic,
+        member_index: 0,
+        selected_members: MapSet.new(project.repos),
+        loading?: false,
+        awaiting: nil,
+        op: nil,
+        filter: "",
+        spec: nil,
+        command_line: nil,
+        preview: nil,
+        create_error: nil,
+        error: nil
+    }
+  end
+
+  defp back_to_workspace_projects(palette) do
+    items = Map.get(palette, :all_items, [])
+
+    %{
+      palette
+      | stage: :projects,
+        op: nil,
+        filter: "",
+        items: items,
+        index: 0,
+        loading?: false,
+        awaiting: nil,
+        spec: nil,
+        command_line: nil,
+        preview: nil,
+        create_error: nil,
+        error: nil
+    }
+  end
+
+  defp apply_workspace_preview_result(term, token, request, result) do
+    case workspace_wizard(term, token, request) do
+      %{stage: :preview} = palette ->
+        palette = %{palette | loading?: false, awaiting: nil, preview: result}
+        assign(term, palette: palette)
+
+      _ ->
+        term
+    end
+  end
+
+  defp apply_workspace_create_result(term, token, request, result) do
+    case workspace_wizard(term, token, request) do
+      %{stage: :creating} = palette ->
+        case result do
+          {:ok, %Workspace.Creation.Result{} = created} ->
+            entry = %Workspace.Inventory.Entry{
+              name: created.workspace,
+              project: created.project,
+              topic: created.topic,
+              root: created.path,
+              labels: created.labels,
+              member_count: length(created.members),
+              source: :gitspace
+            }
+
+            note =
+              "· created workspace #{created.workspace} at #{created.path || "(unknown path)"}"
+
+            term =
+              term
+              |> append_entry(%{role: :info, text: note})
+              |> assign(palette: nil)
+
+            if is_binary(entry.root) and entry.root != "" do
+              open_workspace_sessions(term, entry)
+            else
+              focus_composer(term)
+            end
+
+          {:error, error} ->
+            palette = %{
+              palette
+              | stage: :preview,
+                loading?: false,
+                awaiting: nil,
+                create_error: error
+            }
+
+            assign(term, palette: palette)
+
+          other ->
+            error = %Workspace.Creation.Error{
+              code: "error",
+              message: "workspace creation failed: #{error_text(other)}"
+            }
+
+            palette = %{
+              palette
+              | stage: :preview,
+                loading?: false,
+                awaiting: nil,
+                create_error: error
+            }
+
+            assign(term, palette: palette)
+        end
+
+      _ ->
+        term
+    end
+  end
+
+  defp workspace_projects_failed(term, token, request, reason) do
+    case workspace_wizard(term, token, request) do
+      nil ->
+        term
+
+      palette ->
+        error = %Workspace.Creation.Error{
+          code: "error",
+          message: "loading Gitspace projects failed: #{error_text(reason)}"
+        }
+
+        assign(term, palette: %{palette | loading?: false, awaiting: nil, error: error})
+    end
+  end
+
+  defp workspace_preview_failed(term, token, request, reason) do
+    case workspace_wizard(term, token, request) do
+      %{stage: :preview} = palette ->
+        error = %Workspace.Creation.Error{
+          code: "error",
+          message: "workspace preview failed: #{error_text(reason)}"
+        }
+
+        palette = %{palette | loading?: false, awaiting: nil, preview: {:error, error}}
+        assign(term, palette: palette)
+
+      _ ->
+        term
+    end
+  end
+
+  defp workspace_create_failed(term, token, request, reason) do
+    case workspace_wizard(term, token, request) do
+      %{stage: :creating} = palette ->
+        error = %Workspace.Creation.Error{
+          code: "error",
+          message: "workspace creation failed: #{error_text(reason)}"
+        }
+
+        palette = %{
+          palette
+          | stage: :preview,
+            loading?: false,
+            awaiting: nil,
+            create_error: error
+        }
+
+        assign(term, palette: palette)
+
+      _ ->
+        term
+    end
+  end
+
+  defp workspace_create_input(term, %{"key" => key} = event) do
+    palette = term.assigns.palette
+
+    case palette.stage do
+      :projects -> workspace_projects_input(term, palette, key, event)
+      :details -> workspace_details_input(term, palette, key, event)
+      :members -> workspace_members_input(term, palette, key)
+      :preview -> workspace_preview_input(term, palette, key)
+      :creating -> term
+    end
+  end
+
+  defp workspace_create_input(term, _event), do: term
+
+  defp workspace_projects_input(term, palette, key, event) do
+    cond do
+      Map.get(palette, :loading?, false) ->
+        if key == "Escape", do: close_overlay(term), else: term
+
+      palette.op != nil ->
+        case palette.op do
+          {:filter, buf} ->
+            cond do
+              key == "Escape" ->
+                items = filter_nav_items(palette.all_items, "")
+                assign(term, palette: %{palette | op: nil, filter: "", items: items, index: 0})
+
+              key == "Enter" ->
+                assign(term, palette: %{palette | op: nil})
+
+              backspace_key?(key) ->
+                apply_workspace_project_filter(term, palette, String.slice(buf, 0..-2//1))
+
+              true ->
+                case printable_input(event) do
+                  nil -> term
+                  text -> apply_workspace_project_filter(term, palette, buf <> text)
+                end
+            end
+
+          _ ->
+            assign(term, palette: %{palette | op: nil})
+        end
+
+      key == "Escape" ->
+        close_overlay(term)
+
+      key in ["ArrowUp", "ArrowDown"] ->
+        last = max(length(palette.items) - 1, 0)
+        idx = palette.index + if(key == "ArrowUp", do: -1, else: 1)
+        assign(term, palette: %{palette | index: idx |> max(0) |> min(last)})
+
+      key == "/" ->
+        assign(term,
+          palette: %{palette | op: {:filter, ""}, filter: "", items: palette.all_items, index: 0}
+        )
+
+      key == "Enter" ->
+        case Enum.at(palette.items, Map.get(palette, :index, 0)) do
+          %{value: %Workspace.Creation.Project{} = project} ->
+            assign(term, palette: enter_workspace_details(palette, project))
+
+          _ ->
+            term
+        end
+
+      key in ["r", "R"] and palette.error != nil ->
+        request = make_ref()
+        palette = %{palette | loading?: true, awaiting: request, error: nil}
+        term |> assign(palette: palette) |> run_workspace_projects(palette.token, request)
+
+      true ->
+        term
+    end
+  end
+
+  defp apply_workspace_project_filter(term, palette, buf) do
+    items = filter_nav_items(palette.all_items, buf)
+    palette = %{palette | op: {:filter, buf}, filter: buf, items: items, index: 0}
+    assign(term, palette: palette)
+  end
+
+  defp workspace_details_input(term, palette, key, event) do
+    field = palette.field
+    value = Map.get(palette.fields, field, "")
+
+    cond do
+      key == "Escape" ->
+        palette =
+          case field do
+            :topic -> back_to_workspace_projects(palette)
+            :base -> %{palette | field: :topic, error: nil}
+            :branch -> %{palette | field: :base, error: nil}
+          end
+
+        assign(term, palette: palette)
+
+      key in ["Enter", "Tab"] ->
+        advance_workspace_details(term, palette)
+
+      backspace_key?(key) ->
+        next = value |> String.graphemes() |> Enum.drop(-1) |> Enum.join()
+        put_workspace_field(term, palette, field, next)
+
+      true ->
+        case printable_input(event) do
+          nil -> term
+          text -> put_workspace_field(term, palette, field, value <> text)
+        end
+    end
+  end
+
+  defp put_workspace_field(term, palette, field, value) do
+    palette = %{palette | fields: Map.put(palette.fields, field, value), error: nil}
+    assign(term, palette: palette)
+  end
+
+  defp advance_workspace_details(term, palette) do
+    case palette.field do
+      :topic ->
+        if String.trim(Map.get(palette.fields, :topic, "")) == "" do
+          error = %Workspace.Creation.Error{code: "usage", message: "topic is required"}
+          assign(term, palette: %{palette | error: error})
+        else
+          assign(term, palette: %{palette | field: :base, error: nil})
+        end
+
+      :base ->
+        assign(term, palette: %{palette | field: :branch, error: nil})
+
+      :branch ->
+        if palette.project.repos == [] do
+          error = %Workspace.Creation.Error{
+            code: "usage",
+            message: "project #{palette.project.name} has no repositories to add"
+          }
+
+          assign(term, palette: %{palette | error: error})
+        else
+          assign(term, palette: %{palette | stage: :members, member_index: 0, error: nil})
+        end
+    end
+  end
+
+  defp workspace_members_input(term, palette, key) do
+    repos = palette.project.repos
+    count = length(repos)
+
+    cond do
+      key == "Escape" ->
+        assign(term, palette: %{palette | stage: :details, field: :branch, error: nil})
+
+      key in ["ArrowUp", "ArrowDown"] ->
+        idx =
+          palette.member_index + if(key == "ArrowUp", do: -1, else: 1)
+
+        assign(term, palette: %{palette | member_index: idx |> max(0) |> min(max(count - 1, 0))})
+
+      key in [" ", "Space"] ->
+        case Enum.at(repos, palette.member_index) do
+          nil ->
+            term
+
+          repo ->
+            selected =
+              if MapSet.member?(palette.selected_members, repo),
+                do: MapSet.delete(palette.selected_members, repo),
+                else: MapSet.put(palette.selected_members, repo)
+
+            assign(term, palette: %{palette | selected_members: selected, error: nil})
+        end
+
+      key in ["a", "A"] ->
+        all? = count > 0 and MapSet.size(palette.selected_members) == count
+        selected = if all?, do: MapSet.new(), else: MapSet.new(repos)
+        assign(term, palette: %{palette | selected_members: selected, error: nil})
+
+      key == "Enter" ->
+        if MapSet.size(palette.selected_members) == 0 do
+          error = %Workspace.Creation.Error{
+            code: "usage",
+            message: "select at least one member repository"
+          }
+
+          assign(term, palette: %{palette | error: error})
+        else
+          start_workspace_preview(term, palette)
+        end
+
+      true ->
+        term
+    end
+  end
+
+  defp workspace_create_spec(palette) do
+    %{
+      project: palette.project.name,
+      topic: String.trim(Map.get(palette.fields, :topic, "")),
+      base: trim_or_nil(Map.get(palette.fields, :base, "")),
+      branch: trim_or_nil(Map.get(palette.fields, :branch, "")),
+      members: Enum.filter(palette.project.repos, &MapSet.member?(palette.selected_members, &1))
+    }
+  end
+
+  defp trim_or_nil(value) do
+    case String.trim(to_string(value)) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp start_workspace_preview(term, palette) do
+    spec = workspace_create_spec(palette)
+
+    case Control.workspace_creation_command(spec) do
+      {:ok, _args} ->
+        request = make_ref()
+        runner = Map.get(term.assigns, :workspace_creation_runner)
+        opts = workspace_creation_opts(term, runner)
+
+        palette = %{
+          palette
+          | stage: :preview,
+            loading?: true,
+            awaiting: request,
+            spec: spec,
+            command_line: Control.workspace_creation_command_line(spec),
+            preview: nil,
+            create_error: nil,
+            error: nil
+        }
+
+        term = assign(term, palette: palette)
+
+        run_ui_task(term, {:workspace_preview, palette.token, request}, fn ->
+          Control.preview_workspace_creation(spec, opts)
+        end)
+
+      {:error, error} ->
+        assign(term, palette: %{palette | error: error})
+    end
+  end
+
+  defp workspace_preview_input(term, palette, key) do
+    cond do
+      Map.get(palette, :loading?, false) ->
+        if key == "Escape" do
+          palette = %{
+            palette
+            | stage: :members,
+              loading?: false,
+              awaiting: nil,
+              preview: nil,
+              create_error: nil,
+              error: nil
+          }
+
+          assign(term, palette: palette)
+        else
+          term
+        end
+
+      key in ["e", "E", "Escape"] ->
+        palette = %{
+          palette
+          | stage: :members,
+            loading?: false,
+            awaiting: nil,
+            preview: nil,
+            create_error: nil,
+            error: nil
+        }
+
+        assign(term, palette: palette)
+
+      key == "Enter" ->
+        case palette.preview do
+          {:ok, _result} when palette.create_error == nil ->
+            start_workspace_create(term, palette)
+
+          _ ->
+            term
+        end
+
+      true ->
+        term
+    end
+  end
+
+  defp start_workspace_create(term, palette) do
+    spec = palette.spec
+    request = make_ref()
+    runner = Map.get(term.assigns, :workspace_creation_runner)
+    opts = workspace_creation_opts(term, runner)
+
+    palette = %{palette | stage: :creating, loading?: true, awaiting: request, create_error: nil}
+    term = assign(term, palette: palette)
+
+    run_ui_task(term, {:workspace_create, palette.token, request}, fn ->
+      Control.create_workspace(spec, opts)
+    end)
+  end
+
+  defp workspace_create_title(palette) do
+    case palette.stage do
+      :projects -> "New workspace · project"
+      :details -> "New workspace · details · #{palette.project && palette.project.name}"
+      :members -> "New workspace · members · #{palette.project && palette.project.name}"
+      :preview -> "New workspace · preview · #{workspace_create_name(palette)}"
+      :creating -> "New workspace · creating · #{workspace_create_name(palette)}"
+    end
+  end
+
+  defp workspace_create_name(palette) do
+    project = palette.project && palette.project.name
+    topic = String.trim(Map.get(palette.fields, :topic, ""))
+
+    case {project, topic} do
+      {p, t} when is_binary(p) and p != "" and t != "" -> "#{p}@#{t}"
+      {p, _} when is_binary(p) and p != "" -> p
+      _ -> "(new workspace)"
+    end
+  end
+
+  defp workspace_create_hint(palette) do
+    case palette.stage do
+      :projects ->
+        cond do
+          Map.get(palette, :loading?, false) -> "loading Gitspace projects… · Esc cancel"
+          palette.op != nil -> "type to filter · Enter apply · Esc clear"
+          palette.error != nil -> "r retry · Esc close"
+          true -> "↑/↓ select project · Enter next · / filter · Esc cancel"
+        end
+
+      :details ->
+        "type value · Enter/Tab next · Esc back"
+
+      :members ->
+        "↑/↓ member · space toggle · a all · Enter preview · Esc back"
+
+      :preview ->
+        cond do
+          Map.get(palette, :loading?, false) ->
+            "planning workspace… · Esc back"
+
+          match?({:ok, _}, palette.preview) and palette.create_error == nil ->
+            "Enter create · e back · Esc back"
+
+          true ->
+            "e edit · Esc back"
+        end
+
+      :creating ->
+        "creating workspace…"
+    end
+  end
+
+  defp workspace_create_lines(palette, assigns) do
+    case palette.stage do
+      :projects -> workspace_project_stage_lines(palette, assigns)
+      :details -> workspace_details_stage_lines(palette)
+      :members -> workspace_members_stage_lines(palette, assigns)
+      :preview -> workspace_preview_stage_lines(palette, assigns)
+      :creating -> workspace_preview_stage_lines(palette, assigns)
+    end
+  end
+
+  defp workspace_project_stage_lines(palette, assigns) do
+    cond do
+      Map.get(palette, :loading?, false) ->
+        ["loading Gitspace projects…"]
+
+      palette.error != nil and palette.projects == [] ->
+        creation_error_lines(palette.error)
+
+      true ->
+        header =
+          case palette.op do
+            {:filter, buf} -> ["filter: #{buf}"]
+            _ -> []
+          end
+
+        header =
+          header ++
+            if(palette.error == nil, do: [], else: ["" | creation_error_lines(palette.error)])
+
+        available = overlay_list_rows(assigns, length(header))
+        compact? = Map.get(assigns, :mode) == :inline
+        header ++ palette_item_lines(palette.items, palette.index, available, compact?)
+    end
+  end
+
+  defp workspace_details_stage_lines(palette) do
+    project = palette.project
+    fields = palette.fields
+    marker = fn field -> if palette.field == field, do: "›", else: " " end
+
+    default_base = project.default_ref || "repo default"
+
+    default_branch =
+      if is_binary(project.branch_template) and project.branch_template != "",
+        do: "template #{project.branch_template}",
+        else: "derived from topic"
+
+    lines = [
+      "project: #{project.name} · #{length(project.repos)} repo(s): #{Enum.join(project.repos, ", ")}",
+      "#{marker.(:topic)} topic: #{Map.get(fields, :topic, "")}",
+      "#{marker.(:base)} base: #{Map.get(fields, :base, "")}  (optional, default #{default_base})",
+      "#{marker.(:branch)} branch: #{Map.get(fields, :branch, "")}  (optional, #{default_branch})"
+    ]
+
+    missing =
+      if project.missing_repos == [],
+        do: [],
+        else: ["missing repos: #{Enum.join(project.missing_repos, ", ")}"]
+
+    lines ++ missing ++ creation_error_block(palette.error)
+  end
+
+  defp workspace_members_stage_lines(palette, assigns) do
+    repos = palette.project.repos
+    selected = palette.selected_members
+
+    header = [
+      "project: #{palette.project.name} · topic: #{String.trim(Map.get(palette.fields, :topic, ""))}",
+      "#{MapSet.size(selected)} of #{length(repos)} member(s) selected"
+    ]
+
+    available = max(overlay_list_rows(assigns, length(header) + 1), 1)
+    start = list_window_start(palette.member_index, length(repos), available)
+
+    item_lines =
+      if repos == [] do
+        ["(no repositories)"]
+      else
+        repos
+        |> Enum.with_index()
+        |> Enum.slice(start, available)
+        |> Enum.map(fn {repo, i} ->
+          marker = if i == palette.member_index, do: "›", else: " "
+          check = if MapSet.member?(selected, repo), do: "[x]", else: "[ ]"
+          "#{marker} #{check} #{repo}"
+        end)
+      end
+
+    header ++ item_lines ++ creation_error_block(palette.error)
+  end
+
+  defp workspace_preview_stage_lines(palette, assigns) do
+    width = max(overlay_text_width(assigns) - 1, 20)
+
+    header =
+      ["workspace: #{workspace_create_name(palette)}"] ++
+        wrapped_command_lines(palette.command_line || "gitspace workspace new", width)
+
+    preview_lines =
+      if palette.stage == :creating or Map.get(palette, :loading?, false) do
+        [
+          if(palette.stage == :creating,
+            do: "creating workspace…",
+            else: "planning workspace (gitspace --dry-run)…"
+          )
+        ]
+      else
+        case palette.preview do
+          {:ok, result} ->
+            workspace_result_lines(result)
+
+          {:error, {:partial, result, error}} ->
+            workspace_result_lines(result) ++ ["" | creation_error_lines(error)]
+
+          {:error, error} ->
+            creation_error_lines(error)
+
+          nil ->
+            ["(no preview)"]
+
+          other ->
+            creation_error_lines(other)
+        end
+      end
+
+    create_error_lines =
+      case palette.create_error do
+        nil ->
+          []
+
+        {:partial, result, error} ->
+          [
+            ""
+            | ["create incomplete:"] ++
+                workspace_result_lines(result) ++ creation_error_lines(error)
+          ]
+
+        error ->
+          ["" | creation_error_lines(error)]
+      end
+
+    header ++ [""] ++ preview_lines ++ create_error_lines
+  end
+
+  defp wrapped_command_lines(command, width) do
+    prefix = "command: "
+    indent = String.duplicate(" ", String.length(prefix))
+
+    command
+    |> String.split(~r/\s+/, trim: true)
+    |> wrap_words(max(width - String.length(prefix), 10))
+    |> case do
+      [] -> [prefix]
+      [first | rest] -> [prefix <> first | Enum.map(rest, &(indent <> &1))]
+    end
+  end
+
+  defp wrap_words(words, width) do
+    words
+    |> Enum.reduce([], fn word, lines ->
+      case lines do
+        [] ->
+          [word]
+
+        [current | rest] ->
+          if String.length(current) + 1 + String.length(word) <= width do
+            [current <> " " <> word | rest]
+          else
+            [word, current | rest]
+          end
+      end
+    end)
+    |> Enum.reverse()
+  end
+
+  defp workspace_result_lines(%Workspace.Creation.Result{} = result) do
+    action =
+      cond do
+        result.dry_run and result.created -> "would create"
+        result.dry_run -> "would update"
+        result.created -> "created"
+        true -> "updated"
+      end
+
+    fields =
+      [
+        "plan: #{action} workspace #{result.workspace || "(unnamed)"}",
+        "path: #{result.path || "-"}",
+        "marker: #{result.marker_path || "-"}"
+      ] ++
+        if(result.base, do: ["base: #{result.base}"], else: []) ++
+        if(result.description, do: ["description: #{result.description}"], else: []) ++
+        if(result.labels != [], do: ["labels: #{Enum.join(result.labels, ", ")}"], else: [])
+
+    members =
+      case result.members do
+        [] ->
+          ["members: (none)"]
+
+        members ->
+          ["members:"] ++
+            Enum.map(members, fn member ->
+              branch =
+                cond do
+                  member.branch not in [nil, ""] -> "branch=#{member.branch}"
+                  member.detached -> "detached"
+                  true -> "branch=-"
+                end
+
+              role = if member.role in [nil, ""], do: "", else: " role=#{member.role}"
+
+              "  · #{member.name || member.repo} (#{member.repo}, #{member.ownership}) " <>
+                "#{branch}#{role} action=#{member.action} → #{member.path || "-"}"
+            end)
+      end
+
+    fields ++ members
+  end
+
+  defp creation_error_block(nil), do: []
+
+  defp creation_error_block(error) do
+    ["" | creation_error_lines(error)]
+  end
+
+  defp creation_error_lines(%Workspace.Creation.Error{} = error) do
+    creation_error_lines(error.message, error.hint, error.details)
+  end
+
+  defp creation_error_lines(message) when is_binary(message), do: ["error: #{message}"]
+
+  defp creation_error_lines(other) do
+    ["error: #{error_text(other)}"]
+  end
+
+  defp creation_error_lines(message, hint, details) do
+    base = ["error: #{message}"]
+    base = if is_binary(hint) and hint != "", do: base ++ ["hint: #{hint}"], else: base
+
+    failures =
+      details
+      |> failure_list()
+      |> Enum.map(fn failure ->
+        repo = map_get(failure, :repo) || "member"
+        reason = map_get(failure, :reason) || map_get(failure, :message) || "failed"
+        failure_hint = map_get(failure, :hint)
+
+        suffix =
+          if is_binary(failure_hint) and failure_hint != "",
+            do: " (hint: #{failure_hint})",
+            else: ""
+
+        "  · #{repo}: #{reason}#{suffix}"
+      end)
+
+    base ++ failures
+  end
+
+  defp failure_list(%{} = details) do
+    (map_get(details, :failures) || [])
+    |> List.wrap()
+    |> Enum.filter(&is_map/1)
+  end
+
+  defp failure_list(_), do: []
+
+  defp map_get(%{} = map, key) do
+    cond do
+      Map.has_key?(map, key) -> Map.get(map, key)
+      Map.has_key?(map, Atom.to_string(key)) -> Map.get(map, Atom.to_string(key))
+      true -> nil
+    end
+  end
+
+  defp map_get(_, _), do: nil
+
   defp workspace_context_resolver(term) do
     Map.get(term.assigns, :workspace_context_resolver) ||
       (&Control.resolve_workspace_context/1)
@@ -1708,6 +2703,19 @@ defmodule CodingAgent.UI.BreezeTui do
         term
     end
   end
+
+  defp ui_task_result(term, :inventory, result), do: apply_inventory_result(term, result)
+
+  defp ui_task_result(term, {:workspace_projects, token, request}, result),
+    do: apply_workspace_projects_result(term, token, request, result)
+
+  defp ui_task_result(term, {:workspace_preview, token, request}, result),
+    do: apply_workspace_preview_result(term, token, request, result)
+
+  defp ui_task_result(term, {:workspace_create, token, request}, result),
+    do: apply_workspace_create_result(term, token, request, result)
+
+  defp ui_task_result(term, _kind, _result), do: term
 
   defp normalize_inventory_result(%{entries: entries, warning: warning}) when is_list(entries),
     do: {entries, warning}
@@ -2042,6 +3050,9 @@ defmodule CodingAgent.UI.BreezeTui do
     case term.assigns.palette do
       %{kind: :sessions} ->
         session_palette_input(term, event)
+
+      %{kind: :workspace_create} ->
+        workspace_create_input(term, event)
 
       %{kind: kind}
       when kind in [:projects, :workspaces, :transfer, :handoffs, :handoff_target] ->
@@ -2435,6 +3446,32 @@ defmodule CodingAgent.UI.BreezeTui do
 
               _ ->
                 term
+            end
+
+          key == "c" and palette.kind == :projects ->
+            case Enum.at(palette.items, Map.get(palette, :index, 0)) do
+              %{value: project} when is_binary(project) ->
+                open_workspace_create(term, preset_project: project)
+
+              _ ->
+                term
+            end
+
+          key == "c" and palette.kind == :workspaces ->
+            project =
+              case Enum.at(palette.items, Map.get(palette, :index, 0)) do
+                %{value: %Workspace.Inventory.Entry{project: project}}
+                when is_binary(project) and project != "" ->
+                  project
+
+                _ ->
+                  palette.project
+              end
+
+            if is_binary(project) and project != "" do
+              open_workspace_create(term, preset_project: project)
+            else
+              term
             end
 
           true ->
@@ -4392,6 +5429,15 @@ defmodule CodingAgent.UI.BreezeTui do
   defp ui_task_failed(term, :question, reason),
     do: fail_async(term, "answer failed", reason)
 
+  defp ui_task_failed(term, {:workspace_projects, token, request}, reason),
+    do: workspace_projects_failed(term, token, request, reason)
+
+  defp ui_task_failed(term, {:workspace_preview, token, request}, reason),
+    do: workspace_preview_failed(term, token, request, reason)
+
+  defp ui_task_failed(term, {:workspace_create, token, request}, reason),
+    do: workspace_create_failed(term, token, request, reason)
+
   defp ui_task_failed(term, :inventory, reason) do
     warning = "workspace inventory failed: #{error_text(reason)}"
     term = assign(term, inventory_entries: [], inventory_warning: warning)
@@ -5294,6 +6340,10 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_title(%{overlay: :files, file_popup: popup}), do: "Files  @#{popup.query}"
   defp overlay_title(%{overlay: :commands, command_popup: popup}), do: "Commands  /#{popup.query}"
+
+  defp overlay_title(%{overlay: :palette, palette: %{kind: :workspace_create} = palette}),
+    do: workspace_create_title(palette)
+
   defp overlay_title(%{overlay: :palette, palette: palette}), do: palette.title
   defp overlay_title(%{overlay: :menu, menu_popup: popup}), do: popup.title
 
@@ -5348,6 +6398,12 @@ defmodule CodingAgent.UI.BreezeTui do
         "#{marker}#{command.usage}  —  #{command.summary}"
       end)
     end
+  end
+
+  defp overlay_lines(
+         %{overlay: :palette, palette: %{kind: :workspace_create} = palette} = assigns
+       ) do
+    workspace_create_lines(palette, assigns)
   end
 
   defp overlay_lines(%{overlay: :palette, palette: palette} = assigns) do
@@ -5681,11 +6737,14 @@ defmodule CodingAgent.UI.BreezeTui do
        when kind in [:projects, :workspaces, :transfer, :handoffs, :handoff_target],
        do: "type to filter · Enter apply · Esc clear"
 
+  defp overlay_hint(%{overlay: :palette, palette: %{kind: :workspace_create} = palette}),
+    do: workspace_create_hint(palette)
+
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :projects}}),
-    do: "↑/↓ select · Enter workspaces · / filter · Esc close"
+    do: "↑/↓ select · Enter workspaces · c create workspace · / filter · Esc close"
 
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :workspaces}}),
-    do: "↑/↓ select · Enter sessions · n new session · / filter · Esc close"
+    do: "↑/↓ select · Enter sessions · n new session · c create · / filter · Esc close"
 
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :transfer, operation: :fork}}),
     do: "↑/↓ select target · Enter fork · / filter · Esc close"

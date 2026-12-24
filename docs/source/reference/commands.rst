@@ -37,6 +37,11 @@ by ``test/coding_agent/ui/commands_test.exs`` and
    * - ``/workspace``
      - Show the current workspace, bindings and sandbox/checkpoint context.
      -
+   * - ``/workspace-new``
+     - Create a Gitspace workspace: pick a project, topic, optional base and
+       branch, choose member repositories, review the dry-run plan and the
+       exact ``gitspace workspace new`` command, then confirm.
+     -
    * - ``/model [name]``
      - Switch the model for the next turn. Without a name, opens the
        model list.

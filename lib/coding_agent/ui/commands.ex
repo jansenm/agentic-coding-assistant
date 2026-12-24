@@ -53,6 +53,12 @@ defmodule CodingAgent.UI.Commands do
       cmd("projects", "browse projects and workspaces", "/projects", :show_projects),
       cmd("workspaces", "switch workspace", "/workspaces", :show_workspaces, key: "w"),
       cmd("workspace", "show workspace and sandbox context", "/workspace", :show_workspace),
+      cmd(
+        "workspace-new",
+        "create a Gitspace workspace",
+        "/workspace-new",
+        :create_workspace
+      ),
       cmd("model", "switch model", "/model [name]", :switch_model, key: "m", arg: :optional),
       cmd("agent", "switch agent", "/agent [name]", :switch_agent, arg: :optional),
       cmd("export", "export this session", "/export [md|json]", :export, arg: :optional),
