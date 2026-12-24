@@ -58,8 +58,9 @@ defmodule CodingAgent.MixProject do
     [
       {:req_llm, "~> 1.30"},
       {:dotenvy, "~> 1.2"},
-      # Breeze TUI stack (ADR 056): pure BEAM, no NIFs.
-      {:breeze, "~> 0.6.0"},
+      # Breeze TUI stack (ADR 056): pure BEAM, no NIFs. Local clone for
+      # upstream fixes (render coalescing / invalidation noise).
+      {:breeze, path: "../breeze"},
       {:termite, "~> 0.4.5"},
       {:back_breeze, "~> 0.4.5"},
       # YAML frontmatter for agent definitions (ADR 017/019). Pure Erlang,
