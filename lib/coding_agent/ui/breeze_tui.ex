@@ -2935,7 +2935,6 @@ defmodule CodingAgent.UI.BreezeTui do
   defp sidebar_lines(assigns, width, screen_height, deck_height) do
     panel =
       Sidebar.new(
-        scope_root: assigns.workspace_root,
         workspace: assigns.workspace,
         sandbox: assigns.sandbox_label,
         session_id: assigns.session_id,
@@ -2960,7 +2959,9 @@ defmodule CodingAgent.UI.BreezeTui do
     if assigns.mode == :inline do
       panel |> Sidebar.lines() |> Enum.take(deck_height)
     else
-      Sidebar.panel_lines(panel, screen_height)
+      height = max(screen_height - 1, 1)
+      lines = Sidebar.panel_lines(panel, height)
+      if screen_height > 1, do: lines ++ [""], else: Enum.take(lines, screen_height)
     end
   end
 
@@ -2984,7 +2985,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp footer_keybindings(assigns) do
     existing = get_in(assigns, [:breeze, :keybindings]) || []
-    [%{key: "ctrl-t", label: "tools"} | existing]
+    [%{key: "CTRL-T", label: "Tools"} | existing]
   end
 
   defp debug_text(assigns) do

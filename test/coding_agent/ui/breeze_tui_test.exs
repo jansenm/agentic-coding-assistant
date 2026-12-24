@@ -394,7 +394,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     text = Breeze.Test.render_text!(session)
     assert text =~ "first log line"
     assert text =~ "second log line"
-    assert text =~ "workspace  breeze-tui"
+    assert text =~ ~r/project\s+breeze-tui/
 
     after_entries = Breeze.Test.element!(session, "transcript")
 
@@ -414,7 +414,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     {session, sid} = start_breeze()
     text = Breeze.Test.render_text!(session)
 
-    assert text =~ "workspace  breeze-tui"
+    assert text =~ ~r/project\s+breeze-tui/
     assert text =~ ~r/session\s+#{Regex.escape(String.slice(sid, 0, 22))}/
     assert text =~ ~r/model\s+gpt-4o/
     assert text =~ ~r/provider\s+openai/
@@ -422,9 +422,14 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert text =~ ~r/context\s+0/
     assert text =~ ~r/soft at\s+250\.0k tok/
     assert text =~ ~r/hard at\s+436\.0k tok/
-    assert text =~ "ctrl-t tools"
+    assert text =~ "CTRL-T Tools"
     assert text =~ "/sidebar hides"
-    refute text =~ "ctrl-t tools · /sidebar hides"
+
+    assert Enum.any?(String.split(text, "\n"), fn line ->
+             line =~ "CTRL-T Tools" and line =~ "/sidebar hides"
+           end)
+
+    refute text =~ "CTRL-T Tools · /sidebar hides"
     refute text =~ "build / openai:gpt-4o"
     assert Breeze.Test.metadata(session).assigns.sidebar_visible? == true
 
@@ -1369,7 +1374,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     output = collect_until("", "Message the agent", 2_000)
     assert output =~ "\e[?25l"
     initial = BackBreeze.Utils.strip_escape_chars(output)
-    assert initial =~ "ctrl-t tools"
+    assert initial =~ "CTRL-T Tools"
     assert initial =~ "F10 Quit"
 
     flush_terminal()

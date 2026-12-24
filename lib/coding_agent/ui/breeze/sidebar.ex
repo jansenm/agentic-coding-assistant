@@ -7,10 +7,11 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   The Breeze left panel: the session at a glance.
 
   A pure formatter over already-resolved values. The upper group carries
-  identity and configuration (where am I, who is working, effort/catalog);
-  the lower group carries measurements that react to input (tokens, context,
-  limits, last-round timing, cost/credits) and is anchored near the composer
-  in panel mode. `panel_lines/2` owns the gap between the two groups.
+  identity and configuration: project/topic, sandbox, session, agents/model,
+  effort/catalog; the lower group carries measurements that react to input
+  (tokens, context, limits, last-round timing, cost/credits) and is anchored
+  near the composer in panel mode. `panel_lines/2` owns the gap between the
+  two groups.
   """
 
   alias CodingAgent.Core.Providers.Catalog
@@ -26,7 +27,6 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   @subagent_cap 8
 
   @type t :: %__MODULE__{
-          scope_root: String.t() | nil,
           workspace: String.t() | nil,
           sandbox: String.t() | nil,
           session_id: String.t(),
@@ -48,8 +48,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
           width: pos_integer()
         }
 
-  defstruct scope_root: nil,
-            workspace: nil,
+  defstruct workspace: nil,
             sandbox: nil,
             session_id: "",
             running_agent: nil,
@@ -131,8 +130,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   def top_lines(%__MODULE__{} = panel, width \\ nil) do
     width = width || content_width(panel)
 
-    heading_lines(panel, width) ++
-      identity(panel, width) ++
+    identity(panel, width) ++
       provider_line(panel, width) ++
       subagent_section(panel, width) ++
       todo_section(panel, width) ++
@@ -148,37 +146,29 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
 
   defp content_width(panel), do: max(panel.width - 2, 8)
 
-  defp heading_lines(panel, width) do
-    scope = panel.workspace || scope_name(panel.scope_root) || "—"
-    fit_line("◆ #{scope}", width)
-  end
-
-  defp scope_name(root) when is_binary(root) and root != "" do
-    case Path.basename(root) do
-      "" -> root
-      name -> name
-    end
-  end
-
-  defp scope_name(_), do: nil
-
   defp identity(panel, width) do
-    workspace =
-      if is_binary(panel.workspace), do: row_lines("workspace", panel.workspace, width), else: []
-
-    root =
-      if is_binary(panel.scope_root), do: row_lines("root", panel.scope_root, width), else: []
+    {project, topic} = split_workspace(panel.workspace)
+    topic_rows = if is_binary(topic), do: row_lines("topic", topic, width), else: []
 
     sandbox =
       if is_binary(panel.sandbox), do: row_lines("sandbox", panel.sandbox, width), else: []
 
-    workspace ++
-      root ++
+    row_lines("project", project, width) ++
+      topic_rows ++
       sandbox ++
       row_lines("session", String.slice(to_string(panel.session_id), 0, 22), width) ++
       agent_rows(panel.running_agent, panel.next_agent, panel.busy?, width) ++
       model_rows(panel.model, width)
   end
+
+  defp split_workspace(workspace) when is_binary(workspace) and workspace != "" do
+    case String.split(workspace, "@", parts: 2) do
+      [project, topic] when topic != "" -> {project, topic}
+      [project] -> {project, nil}
+    end
+  end
+
+  defp split_workspace(_), do: {nil, nil}
 
   defp agent_rows(running, next_agent, busy?, width) do
     cond do

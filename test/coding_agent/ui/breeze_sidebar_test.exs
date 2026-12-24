@@ -11,7 +11,6 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
   test "orders identity, live blocks, figures and hints" do
     panel =
       Sidebar.new(
-        scope_root: "/work/demo@topic",
         workspace: "demo@topic",
         sandbox: "alpha",
         session_id: "session-1234567890",
@@ -43,9 +42,10 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     lines = Sidebar.lines(panel)
     text = Enum.join(lines, "\n")
 
-    assert hd(lines) =~ "◆ demo@topic"
-    assert text =~ ~r/workspace\s+demo@topic/
-    assert text =~ ~r/root\s+\/work\/demo@topic/
+    assert hd(lines) =~ ~r/^project\s+demo$/
+    assert text =~ ~r/topic\s+topic/
+    refute text =~ "◆"
+    refute text =~ ~r/root\s+\/work/
     assert text =~ ~r/sandbox\s+alpha/
     assert text =~ "plan running"
     assert text =~ "build next"
@@ -70,7 +70,7 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert index(lines, "catalog") < index(lines, "tokens in")
     assert index(lines, "tokens in") < index(lines, "last round")
     assert index(lines, "last round") < index(lines, "/sidebar hides")
-    refute text =~ "ctrl-t tools"
+    refute text =~ "CTRL-T Tools"
   end
 
   test "width_for/1 clamps the responsive sidebar width" do
@@ -82,15 +82,13 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert Sidebar.width_for(220) == 56
   end
 
-  test "long identity values wrap instead of being truncated" do
-    workspace = "agent-workspace@workspace-integration"
-    root = "/home/mjansen/work/agent-workspace/workspace-integration"
+  test "project/topic split and long values wrap instead of being truncated" do
+    long_sandbox = "agentic-coding-assistant-with-a-long-sandbox-name"
 
     panel =
       Sidebar.new(
-        workspace: workspace,
-        scope_root: root,
-        sandbox: "agentic-coding-assistant",
+        workspace: "agent-workspace@workspace-integration",
+        sandbox: long_sandbox,
         session_id: "tui-00MY1VA1KS5UW89CCG",
         next_agent: "build",
         model: "ollama_cloud:deepseek-v4.1-flash",
@@ -108,11 +106,14 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert Enum.all?(lines, &(BackBreeze.Utils.string_length(&1) <= 36))
 
     joined = lines |> Enum.map(&String.trim/1) |> Enum.join("")
-    assert joined =~ workspace
-    assert joined =~ root
+    assert joined =~ "agent-workspace"
+    assert joined =~ "workspace-integration"
+    assert joined =~ long_sandbox
     assert joined =~ "deepseek-v4.1-flash"
+    refute joined =~ "/home/mjansen"
 
-    assert index(lines, "workspace") + 1 < index(lines, "root")
+    assert index(lines, "project") < index(lines, "topic")
+    assert index(lines, "topic") < index(lines, "sandbox")
     assert index(lines, "effort") < index(lines, "catalog")
     assert index(lines, "catalog") < index(lines, "tokens in")
   end
@@ -121,7 +122,6 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     panel =
       Sidebar.new(
         workspace: "demo@topic",
-        scope_root: "/work/demo@topic",
         session_id: "session-1",
         next_agent: "build",
         model: "openai:gpt-4o",
@@ -137,7 +137,8 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
 
     lines = Sidebar.panel_lines(panel, 30)
     assert length(lines) == 30
-    assert hd(lines) =~ "◆ demo@topic"
+    assert hd(lines) =~ ~r/^project\s+demo$/
+    assert index(lines, "project") < index(lines, "topic")
     assert List.last(lines) == "/sidebar hides"
     assert index(lines, "effort") < index(lines, "catalog")
     assert index(lines, "catalog") < index(lines, "tokens in")
