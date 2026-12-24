@@ -210,12 +210,71 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert meta.palette == nil
 
     _ = Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/keymaps")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "keymaps"
+    assert text =~ "abort"
+
+    assert Enum.any?(Breeze.Test.metadata(session).assigns.overlay_lines, &(&1 =~ "send_input"))
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+
+    _ = Breeze.Test.render_text!(session)
     assert {:noreply, "composer", true} = type(session, "/model openai:gpt-4o")
 
     assert {:noreply, "composer", true} =
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
 
     assert Breeze.Test.metadata(session).assigns.model == "openai:gpt-4o"
+  end
+
+  test "@ file picker filters files and inserts the selected path" do
+    if CodingAgent.Core.External.available?(:fd) do
+      {session, _sid} = start_breeze()
+      root = Breeze.Test.metadata(session).assigns.workspace_root
+      File.mkdir_p!(Path.join(root, "lib"))
+      File.write!(Path.join(root, "lib/alpha.ex"), "defmodule Alpha do end\n")
+      File.write!(Path.join(root, "README.md"), "# readme\n")
+      Breeze.Test.render_text!(session)
+
+      assert {:noreply, "overlay", true} = type(session, "@")
+
+      assert wait_until(fn ->
+               case Breeze.Test.metadata(session).assigns.file_popup do
+                 %{loading: false} -> true
+                 _ -> false
+               end
+             end)
+
+      assert Enum.any?(Breeze.Test.metadata(session).assigns.file_popup.prepared, fn {path, _, _} ->
+               path == "lib/alpha.ex"
+             end)
+
+      assert {:noreply, "overlay", true} = type(session, "alpha")
+      assert Breeze.Test.metadata(session).assigns.file_popup.matches == ["lib/alpha.ex"]
+      assert Breeze.Test.render_text!(session) =~ "Files  @alpha"
+
+      assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+      meta = Breeze.Test.metadata(session).assigns
+      assert meta.file_popup == nil
+      assert meta.composer == "@lib/alpha.ex "
+    end
+  end
+
+  test "@ file picker escape closes without inserting" do
+    if CodingAgent.Core.External.available?(:fd) do
+      {session, _sid} = start_breeze()
+      Breeze.Test.render_text!(session)
+      assert {:noreply, "overlay", true} = type(session, "@")
+      assert wait_until(fn -> not Breeze.Test.metadata(session).assigns.file_popup.loading end)
+      assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+      meta = Breeze.Test.metadata(session).assigns
+      assert meta.file_popup == nil
+      assert meta.composer == ""
+    end
   end
 
   test "approval overlay renders and y/n decisions close it" do

@@ -24,7 +24,8 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.{Agent, Config, ToolCall}
   alias CodingAgent.Core.Providers.{Catalog, Discovery}
   alias CodingAgent.Core.Session
-  alias CodingAgent.Core.Session.{Export, State, Store}
+  alias CodingAgent.Core.Session.{Export, State, Store, ToolRunner}
+  alias CodingAgent.Core.Tools.ListFiles
   alias CodingAgent.Core.Workspace
   alias CodingAgent.UI.Breeze.Transcript
   alias CodingAgent.UI.{Commands, Display, Keymap, Stats}
@@ -65,6 +66,7 @@ defmodule CodingAgent.UI.BreezeTui do
       question_prompt: question_prompt(state),
       question_state: nil,
       palette: nil,
+      file_popup: nil,
       overlay_lines: nil,
       overlay_title_override: nil,
       note: nil,
@@ -201,7 +203,19 @@ defmodule CodingAgent.UI.BreezeTui do
 
   @impl true
   def handle_event("composer_changed", %{value: value}, term) do
-    {:noreply, assign(term, composer: value)}
+    term = assign(term, composer: value)
+
+    case file_trigger(value) do
+      {:ok, base, query} ->
+        if term.assigns.file_popup == nil do
+          {:noreply, open_file_popup(term, base, query, value)}
+        else
+          {:noreply, term}
+        end
+
+      :none ->
+        {:noreply, term}
+    end
   end
 
   def handle_event("send", %{value: value}, term) do
@@ -215,6 +229,9 @@ defmodule CodingAgent.UI.BreezeTui do
     key = Map.get(event, "key")
 
     cond do
+      term.assigns.file_popup != nil ->
+        {:noreply, file_popup_key(term, key)}
+
       term.assigns.palette != nil ->
         {:noreply, palette_key(term, key)}
 
@@ -425,6 +442,36 @@ defmodule CodingAgent.UI.BreezeTui do
 
   def handle_info({:__decided__, _result}, term), do: {:noreply, term}
 
+  def handle_info({:__file_list__, ref, result}, %{assigns: %{file_popup: %{ref: ref}}} = term) do
+    case result do
+      {:ok, files} ->
+        prepared = ListFiles.prepare(files)
+        matches = ListFiles.filter_prepared(prepared, term.assigns.file_popup.query)
+
+        {:noreply,
+         assign(term,
+           file_popup: %{
+             term.assigns.file_popup
+             | loading: false,
+               prepared: prepared,
+               matches: matches,
+               index: 0
+           }
+         )}
+
+      {:error, reason} ->
+        original = term.assigns.file_popup.original
+
+        {:noreply,
+         term
+         |> assign(file_popup: nil, composer: original)
+         |> append_entry(%{role: :info, text: "· " <> ListFiles.error_message(reason)})
+         |> focus_composer()}
+    end
+  end
+
+  def handle_info({:__file_list__, _ref, _result}, term), do: {:noreply, term}
+
   def handle_info(_msg, term), do: {:noreply, term}
 
   # -- Actions -----------------------------------------------------------------
@@ -542,6 +589,12 @@ defmodule CodingAgent.UI.BreezeTui do
     term
     |> append_entry(%{role: :info, text: "· refreshing the model catalog…"})
     |> focus_composer()
+  end
+
+  defp run_command(term, %{action: :show_keymaps}, _args) do
+    term
+    |> assign(overlay_lines: keymap_lines(term.assigns.keymap), overlay_title_override: "keymaps")
+    |> focus_overlay()
   end
 
   defp run_command(term, %{action: action}, _args) do
@@ -850,6 +903,137 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_composer()
   end
 
+  defp keymap_lines(keymap) do
+    keymap
+    |> Enum.reject(fn {action, _patterns} -> action == :__overridden end)
+    |> Enum.sort_by(fn {action, _} -> Atom.to_string(action) end)
+    |> Enum.map(fn {action, patterns} ->
+      keys = Enum.map_join(patterns, ", ", &keymap_pattern_text/1)
+      "#{keys}  —  #{action}"
+    end)
+  end
+
+  defp keymap_pattern_text(%{key: key, mod: mod}) when mod in [nil, :none],
+    do: Atom.to_string(key)
+
+  defp keymap_pattern_text(%{key: key, mod: mod}),
+    do: "#{mod}-#{Atom.to_string(key)}"
+
+  # -- @ file picker (ADR 032) -------------------------------------------------
+
+  defp file_trigger(value) do
+    case Regex.run(~r/(?:^|\s)@([^\s@]*)$/u, value) do
+      [full, query] ->
+        base = String.slice(value, 0, String.length(value) - String.length(full))
+
+        base =
+          if String.starts_with?(full, [" ", "\n", "\t"]),
+            do: base <> String.first(full),
+            else: base
+
+        {:ok, base, query}
+
+      _ ->
+        :none
+    end
+  end
+
+  defp open_file_popup(term, base, query, original) do
+    ref = make_ref()
+    parent = self()
+    scope = file_scope(term)
+
+    {:ok, pid} =
+      Task.start(fn ->
+        send(parent, {:__file_list__, ref, ListFiles.list(scope)})
+      end)
+
+    popup = %{
+      loading: true,
+      prepared: [],
+      query: query,
+      matches: [],
+      index: 0,
+      ref: ref,
+      pid: pid,
+      base: base,
+      original: original
+    }
+
+    term
+    |> assign(file_popup: popup, composer: base)
+    |> focus_overlay()
+  end
+
+  defp file_scope(term) do
+    case current_state(term) do
+      nil -> %{root: term.assigns.workspace_root || File.cwd!()}
+      state -> ToolRunner.session_scope(state)
+    end
+  rescue
+    _ -> %{root: term.assigns.workspace_root || File.cwd!()}
+  end
+
+  defp file_popup_key(term, "Escape") do
+    cancel_file_fetch(term.assigns.file_popup)
+    term |> assign(file_popup: nil) |> focus_composer()
+  end
+
+  defp file_popup_key(term, _key) when term.assigns.file_popup.loading do
+    term
+  end
+
+  defp file_popup_key(term, "Enter") do
+    popup = term.assigns.file_popup
+
+    case Enum.at(popup.matches, popup.index) do
+      nil ->
+        cancel_file_fetch(popup)
+        term |> assign(file_popup: nil) |> focus_composer()
+
+      path ->
+        cancel_file_fetch(popup)
+
+        term
+        |> assign(file_popup: nil, composer: popup.base <> "@" <> path <> " ")
+        |> focus_composer()
+    end
+  end
+
+  defp file_popup_key(term, "ArrowUp") do
+    popup = term.assigns.file_popup
+    idx = max(popup.index - 1, 0)
+    assign(term, file_popup: %{popup | index: idx})
+  end
+
+  defp file_popup_key(term, "ArrowDown") do
+    popup = term.assigns.file_popup
+    last = max(length(popup.matches) - 1, 0)
+    idx = min(popup.index + 1, last)
+    assign(term, file_popup: %{popup | index: idx})
+  end
+
+  defp file_popup_key(term, "Backspace") do
+    popup = term.assigns.file_popup
+    query = String.slice(popup.query, 0..-2//1)
+    update_file_query(term, popup, query)
+  end
+
+  defp file_popup_key(term, key) when is_binary(key) do
+    popup = term.assigns.file_popup
+    update_file_query(term, popup, popup.query <> key)
+  end
+
+  defp file_popup_key(term, _key), do: term
+
+  defp update_file_query(term, popup, query) do
+    matches = ListFiles.filter_prepared(popup.prepared, query)
+    assign(term, file_popup: %{popup | query: query, matches: matches, index: 0})
+  end
+
+  defp cancel_file_fetch(%{pid: pid}) when is_pid(pid), do: Process.exit(pid, :kill)
+  defp cancel_file_fetch(_popup), do: :ok
+
   defp current_state(term) do
     case Session.state(term.assigns.session_id) do
       {:ok, state} -> state
@@ -1080,7 +1264,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp initial_focus(assigns) do
     if assigns.pending != [] or assigns.budget_prompt != nil or assigns.doom_prompt != nil or
-         assigns.question_prompt != nil do
+         assigns.question_prompt != nil or assigns.palette != nil or assigns.file_popup != nil do
       "overlay"
     else
       "composer"
@@ -1116,6 +1300,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay(assigns) do
     cond do
+      assigns.file_popup != nil -> :files
       assigns.palette != nil -> :palette
       Map.get(assigns, :overlay_lines) != nil -> :text_overlay
       assigns.pending != [] -> :approval
@@ -1126,6 +1311,7 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
+  defp overlay_title(%{overlay: :files, file_popup: popup}), do: "Files  @#{popup.query}"
   defp overlay_title(%{overlay: :palette, palette: palette}), do: palette.title
 
   defp overlay_title(%{overlay: :text_overlay, overlay_title_override: title}),
@@ -1139,6 +1325,26 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay_title(%{overlay: :doom, doom_prompt: tool}), do: "Repeated call detected: #{tool}"
   defp overlay_title(%{overlay: :question}), do: "Question from the agent"
   defp overlay_title(_), do: nil
+
+  defp overlay_lines(%{overlay: :files, file_popup: %{loading: true}}), do: ["loading…"]
+
+  defp overlay_lines(%{overlay: :files, file_popup: popup}) do
+    case popup.matches do
+      [] ->
+        ["(no matches)"]
+
+      matches ->
+        start = max(popup.index - 5, 0)
+
+        matches
+        |> Enum.with_index()
+        |> Enum.slice(start, 11)
+        |> Enum.map(fn {path, i} ->
+          marker = if i == popup.index, do: "›", else: " "
+          "#{marker} #{path}"
+        end)
+    end
+  end
 
   defp overlay_lines(%{overlay: :palette, palette: palette}) do
     items = palette.items
@@ -1190,6 +1396,9 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_lines(_), do: []
+
+  defp overlay_hint(%{overlay: :files}),
+    do: "type to filter · ↑/↓ select · Enter insert · Esc close"
 
   defp overlay_hint(%{overlay: :palette}), do: "↑/↓ select · Enter choose · Esc close"
   defp overlay_hint(%{overlay: :text_overlay}), do: "Esc close"
