@@ -449,6 +449,47 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.element!(session, "transcript").left == 38
   end
 
+  test "panel transcript renders assistant, reasoning and summary as markdown" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:llm_message, "# Plan\n\n- **bold** item\n\n```\ncode line\n```"}}
+             )
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Plan"
+    assert text =~ "• bold item"
+    assert text =~ "code line"
+    refute text =~ "**bold**"
+    refute text =~ "# Plan"
+    refute text =~ "```"
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:reasoning_deltas, "## Think\n\n- reason"}})
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:llm_message, "answer"}})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Think"
+    assert text =~ "• reason"
+    refute text =~ "## Think"
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:context_compacted, 10, :manual, "### Summary\n\n- done"}}
+             )
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Summary"
+    assert text =~ "• done"
+    refute text =~ "### Summary"
+  end
+
   test "sidebar panel is visible by default and /sidebar toggles it" do
     {session, sid} = start_breeze()
     text = Breeze.Test.render_text!(session)

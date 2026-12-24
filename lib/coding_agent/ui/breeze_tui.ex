@@ -278,7 +278,7 @@ defmodule CodingAgent.UI.BreezeTui do
             do:
               assigns
               |> panel_entries()
-              |> Enum.map(&Transcript.panel_view/1),
+              |> Enum.map(&Transcript.panel_view(&1, max(content_width - 2, 10))),
             else: []
           ),
         status_text: status_text(assigns),
@@ -328,7 +328,18 @@ defmodule CodingAgent.UI.BreezeTui do
             >
               <box :for={entry <- @entry_views} class="width-full height-auto padding-bottom-1">
                 <box class={entry.label_class <> " width-full height-auto"}>{entry.label}</box>
-                <box class={entry.body_class <> " width-full height-auto"}>{entry.text}</box>
+                <box
+                  :if={entry.markdown?}
+                  class={entry.body_class <> " width-full height-auto"}
+                >
+                  {Transcript.render_markdown(entry.text, entry.markdown_width)}
+                </box>
+                <box
+                  :if={not entry.markdown?}
+                  class={entry.body_class <> " width-full height-auto"}
+                >
+                  {entry.text}
+                </box>
               </box>
             </.scroll>
           </box>

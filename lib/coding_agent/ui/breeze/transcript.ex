@@ -14,6 +14,8 @@ defmodule CodingAgent.UI.Breeze.Transcript do
   @type role :: :user | :assistant | :reasoning | :tool | :info | :summary | :handoff
   @type entry :: %{role: role(), text: String.t(), label: String.t() | nil}
 
+  @markdown_roles [:assistant, :reasoning, :summary]
+
   @spec format_for_scrollback(entry() | map()) :: String.t()
   def format_for_scrollback(%{text: text} = entry) do
     role = Map.get(entry, :role, :info)
@@ -27,15 +29,40 @@ defmodule CodingAgent.UI.Breeze.Transcript do
     |> IO.iodata_to_binary()
   end
 
-  @spec panel_view(entry() | map()) :: map()
-  def panel_view(%{text: text} = entry) do
+  @doc """
+  Render markdown for a transcript entry as Breeze text spans, stripping the
+  leading `#` marker from headings while preserving Breeze's heading style.
+  """
+  @spec render_markdown(String.t(), pos_integer()) :: [BackBreeze.TextSpan.t()]
+  def render_markdown(text, width) do
+    text
+    |> Breeze.Markdown.render(width)
+    |> Enum.map(fn
+      %BackBreeze.TextSpan{style: %{background_color: 3}, text: span_text} = span ->
+        stripped = Regex.replace(~r/^#+\s*/, span_text, "")
+        padding = String.length(span_text) - String.length(stripped)
+
+        %{span | text: stripped <> String.duplicate(" ", max(padding, 0))}
+
+      span ->
+        span
+    end)
+  end
+
+  @spec panel_view(entry() | map(), pos_integer() | nil) :: map()
+  def panel_view(entry, markdown_width \\ nil)
+
+  def panel_view(%{text: text} = entry, markdown_width) do
     role = Map.get(entry, :role, :info)
+    markdown? = role in @markdown_roles and is_integer(markdown_width) and markdown_width > 0
 
     %{
       label: Map.get(entry, :label) || role_label(role),
       text: text,
       label_class: role_label_class(role),
-      body_class: role_body_class(role)
+      body_class: role_body_class(role),
+      markdown?: markdown?,
+      markdown_width: markdown_width
     }
   end
 
