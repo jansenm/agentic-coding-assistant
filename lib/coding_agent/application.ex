@@ -39,6 +39,8 @@ defmodule CodingAgent.Application do
       # owns the session store's single SQLite connection (see Store):
       # one connection per store path, serialising this VM's access.
       CodingAgent.Core.Session.Store,
+      # Control API event fan-out + client-PID monitoring (phase 02, ADR 058)
+      CodingAgent.Control.Server,
       # startup + periodic reconciliation for deleted workspaces (ADR 055)
       CodingAgent.Core.Workspace.Reaper.Server,
       # Two named Task.Supervisors, used directly: the library already

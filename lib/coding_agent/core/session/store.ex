@@ -2116,6 +2116,29 @@ defmodule CodingAgent.Core.Session.Store do
   end
 
   @doc """
+  Distinct workspaces observed in the binding index, sorted by project,
+  workspace name and root. Used by the Control API workspace list.
+  """
+  @spec list_workspaces() :: [Index.WorkspaceRef.t()]
+  def list_workspaces do
+    with_db(fn db ->
+      case fetch_all(
+             db,
+             "SELECT DISTINCT project, workspace_name, root FROM session_bindings WHERE root IS NOT NULL ORDER BY project, workspace_name, root",
+             []
+           ) do
+        {:ok, rows} ->
+          Enum.map(rows, fn [project, workspace_name, root] ->
+            %Index.WorkspaceRef{project: project, workspace_name: workspace_name, root: root}
+          end)
+
+        _ ->
+          []
+      end
+    end)
+  end
+
+  @doc """
   Returns the indexed detail for one session: its summary plus binding,
   sandbox and checkpoint metadata, all read from the v8 index tables without
   decoding the state BLOB. Returns `{:error, :enoent}` when there is no row.

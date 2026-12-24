@@ -147,6 +147,18 @@ defmodule CodingAgent.Core.Session.Index do
     defstruct [:seq, :ref, :commit, :tree, :staged_tree, :at]
   end
 
+  defmodule WorkspaceRef do
+    @moduledoc "A workspace observed in the session index (bindings history)."
+
+    @type t :: %__MODULE__{
+            project: String.t() | nil,
+            workspace_name: String.t() | nil,
+            root: String.t() | nil
+          }
+
+    defstruct [:project, :workspace_name, :root]
+  end
+
   defmodule Detail do
     @moduledoc "The indexed summary plus binding/sandbox/checkpoint history."
 

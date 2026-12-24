@@ -1,0 +1,283 @@
+# SPDX-FileCopyrightText: 2026 Michael Jansen <ferroclass@michael-jansen.biz>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+defmodule CodingAgent.Core.Control do
+  @moduledoc """
+  Transport-independent Control API facade for sessions and bindings
+  (phase 02 step 2, ADR 058).
+
+  Every function here runs in the process/VM where the Core lives: embedded
+  mode calls it directly, while a Node client can invoke the same functions
+  remotely through `CodingAgent.Control.Transport` (or plain `:rpc`). The
+  facade owns no transport state; event subscriptions and client-PID cleanup
+  live in `CodingAgent.Control.Server`.
+  """
+
+  alias CodingAgent.Core.{Config, Handoff, Session, Workspace}
+  alias CodingAgent.Core.Session.{Index, Store}
+  alias CodingAgent.Core.Workspace.Sandbox
+
+  # -- Query / listing --------------------------------------------------------
+
+  @doc "Distinct project names observed in the session index."
+  @spec list_projects() :: [String.t()]
+  def list_projects do
+    list_workspaces()
+    |> Enum.map(& &1.project)
+    |> Enum.reject(&(&1 in [nil, ""]))
+    |> Enum.uniq()
+  end
+
+  @doc "Distinct workspaces observed in the session binding index."
+  @spec list_workspaces() :: [Index.WorkspaceRef.t()]
+  def list_workspaces, do: Store.list_workspaces()
+
+  @doc "Lists indexed sessions, newest first; filters are those of `Store.query/1`."
+  @spec list_sessions(keyword() | map()) :: [Index.Summary.t()]
+  def list_sessions(filters \\ []), do: Store.query(filters)
+
+  @doc "Indexed session detail (summary + bindings/sandboxes/checkpoints)."
+  @spec session_detail(String.t()) :: {:ok, Index.Detail.t()} | {:error, term()}
+  def session_detail(id) when is_binary(id), do: Store.get_index(id)
+
+  # -- Session lifecycle ------------------------------------------------------
+
+  @doc """
+  Creates a fresh session for a workspace context and starts it under the
+  session supervisor. `workspace` may be a `%Workspace{}` (with `:sandboxes`
+  or the single-directory fallback), a resolved `%{workspace: ..., sandboxes:
+  ...}` map, or a Gitspace manifest map/JSON/path.
+
+  Options are session options (`:model`, `:agent`, `:sandboxes`, `:id`,
+  `:interactive`, `:test_mode`, test seams such as `:turn_runner`) plus
+  `:manifest_path`/`:env`/`:cwd` when the workspace is a manifest.
+
+  The new session is persisted/indexed before returning, so it is
+  immediately visible to `list_sessions/1`.
+  """
+  @spec create_session(term(), keyword()) :: {:ok, Session.State.t()} | {:error, term()}
+  def create_session(workspace, opts \\ []) when is_list(opts) do
+    with {:ok, workspace, sandboxes} <- resolve_context(workspace, opts),
+         :ok <- validate_sandboxes(sandboxes),
+         {:ok, id} <- reserve_session_id(Keyword.get(opts, :id)),
+         snapshot <- Config.snapshot(workspace, List.first(sandboxes)),
+         model when is_binary(model) <-
+           Keyword.get(opts, :model) || Config.model(snapshot) || {:error, :no_model},
+         agent <- Keyword.get(opts, :agent, "build") do
+      session_opts =
+        opts
+        |> Keyword.drop([
+          :workspace,
+          :sandboxes,
+          :model,
+          :agent,
+          :id,
+          :manifest,
+          :manifest_path,
+          :env,
+          :cwd
+        ])
+        |> Keyword.merge(
+          id: id,
+          workspace: workspace,
+          sandboxes: sandboxes,
+          model: model,
+          agent: agent,
+          interactive: Keyword.get(opts, :interactive, true),
+          test_mode: Keyword.get(opts, :test_mode, false)
+        )
+
+      case Session.Supervisor.start_session(session_opts) do
+        {:ok, _pid} ->
+          case Session.state(id) do
+            {:ok, state} ->
+              case Store.save(state) do
+                :ok ->
+                  {:ok, state}
+
+                {:error, reason} ->
+                  Session.stop(id)
+                  {:error, reason}
+              end
+
+            {:error, reason} ->
+              Session.stop(id)
+              {:error, reason}
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  @doc """
+  Attaches to a session: returns the live state, resuming it from the store
+  when it is not currently running. Inactive sessions stay resumable from
+  the durable store; live turns/gates keep running.
+  """
+  @spec attach(String.t(), keyword()) :: {:ok, Session.State.t()} | {:error, term()}
+  def attach(id, opts \\ []) when is_binary(id) and is_list(opts) do
+    case Session.state(id) do
+      {:ok, state} -> {:ok, state}
+      {:error, :not_found} -> attach_from_store(id, opts)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp attach_from_store(id, opts) do
+    with {:ok, stored} <- Store.load(id),
+         {:ok, _pid} <-
+           Session.resume(stored,
+             interactive: Keyword.get(opts, :interactive, true),
+             test_mode: Keyword.get(opts, :test_mode, stored.test_mode)
+           ),
+         {:ok, state} <- Session.state(id) do
+      {:ok, state}
+    else
+      {:error, :enoent} -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
+      other -> {:error, other}
+    end
+  end
+
+  @doc """
+  Detaches a client view from a session: drops local/control event
+  subscriptions for `client_pid` without stopping the session.
+  """
+  @spec detach(String.t(), pid()) :: :ok
+  def detach(id, client_pid \\ self()) when is_binary(id) and is_pid(client_pid) do
+    _ = Session.unsubscribe(id)
+
+    if Process.whereis(CodingAgent.Control.Server) do
+      _ = CodingAgent.Control.Server.unsubscribe(id, client_pid)
+    end
+
+    :ok
+  end
+
+  @doc "Subscribes `client_pid` to session events; forwarded as `{:coding_agent_event, id, event}`."
+  @spec subscribe(String.t(), pid()) :: :ok | {:error, term()}
+  def subscribe(session_id, client_pid \\ self())
+      when is_binary(session_id) and is_pid(client_pid) do
+    CodingAgent.Control.Server.subscribe(session_id, client_pid)
+  end
+
+  @doc "Removes one session event subscription for `client_pid`."
+  @spec unsubscribe(String.t(), pid()) :: :ok
+  def unsubscribe(session_id, client_pid \\ self())
+      when is_binary(session_id) and is_pid(client_pid) do
+    CodingAgent.Control.Server.unsubscribe(session_id, client_pid)
+  end
+
+  @doc "Removes all control event subscriptions for `client_pid`."
+  @spec unsubscribe_all(pid()) :: :ok
+  def unsubscribe_all(client_pid \\ self()) when is_pid(client_pid) do
+    CodingAgent.Control.Server.unsubscribe_all(client_pid)
+  end
+
+  # -- Session operations -----------------------------------------------------
+
+  def run(id, prompt), do: Session.run(id, prompt)
+  def interrupt(id), do: Session.interrupt(id)
+  def decide(id, decisions), do: Session.decide(id, decisions)
+  def budget_decision(id, decision), do: Session.budget_decision(id, decision)
+  def doom_decision(id, decision), do: Session.doom_decision(id, decision)
+  def answer_question(id, answers), do: Session.answer_question(id, answers)
+  def set_agent(id, name), do: Session.set_agent(id, name)
+  def set_model(id, model), do: Session.set_model(id, model)
+  def undo(id, opts \\ []), do: Session.undo(id, opts)
+  def compact(id), do: Session.compact(id)
+  def stop_session(id), do: Session.stop(id)
+
+  @doc "Moves a session to another workspace (same project/shape)."
+  def move_session(id, opts \\ []), do: Session.move(id, opts)
+
+  @doc "Forks a session into a fresh target session (source unchanged)."
+  def fork_session(id, opts \\ []), do: Session.fork(id, opts)
+
+  # -- Handoff wrappers -------------------------------------------------------
+
+  def handoff_create(session_id, opts \\ []), do: Handoff.draft(session_id, opts)
+  def handoff_create_from_state(state, opts \\ []), do: Handoff.draft_from_state(state, opts)
+  def handoff_list(opts \\ []), do: Handoff.list(opts)
+  def handoff_get(id), do: Handoff.get(id)
+  def handoff_update(id, opts), do: Handoff.update(id, opts)
+  def handoff_review(id, opts \\ []), do: Handoff.review(id, opts)
+  def handoff_deliver(id, opts \\ []), do: Handoff.deliver(id, opts)
+  def handoff_delete(id), do: Handoff.delete(id)
+
+  @doc "The event envelope delivered by the control subscription server."
+  @spec event_type(term()) :: :session_status_changed | :binding_changed | :session_updated
+  def event_type({:status_changed, _status}), do: :session_status_changed
+  def event_type({:status_changed, _status, _detail}), do: :session_status_changed
+  def event_type({:binding_changed, _meta}), do: :binding_changed
+  def event_type(_event), do: :session_updated
+
+  # -- Context/validation helpers --------------------------------------------
+
+  defp resolve_context(%Workspace{} = workspace, opts) do
+    cond do
+      Keyword.has_key?(opts, :sandboxes) ->
+        {:ok, workspace, List.wrap(Keyword.get(opts, :sandboxes))}
+
+      workspace.shape not in [nil, []] ->
+        {:error, {:missing_sandboxes, workspace.name}}
+
+      true ->
+        case Workspace.root(workspace) do
+          nil -> {:error, :invalid_workspace}
+          root -> {:ok, workspace, [Sandbox.from_root(root)]}
+        end
+    end
+  end
+
+  defp resolve_context(%{workspace: %Workspace{} = workspace, sandboxes: sandboxes}, _opts) do
+    {:ok, workspace, List.wrap(sandboxes)}
+  end
+
+  defp resolve_context(manifest, opts) when is_map(manifest) or is_binary(manifest) do
+    resolver_opts =
+      opts
+      |> Keyword.take([:manifest_path, :env, :cwd, :gitspace_runner, :auto_detect])
+      |> Keyword.put(:manifest, manifest)
+
+    case Workspace.Resolver.resolve(resolver_opts) do
+      {:ok, %{workspace: workspace, sandboxes: sandboxes}} ->
+        {:ok, workspace, sandboxes}
+
+      {:error, reason} ->
+        {:error, {:invalid_workspace, reason}}
+    end
+  end
+
+  defp resolve_context(nil, _opts), do: {:error, :invalid_workspace}
+
+  defp validate_sandboxes([]), do: {:error, :no_sandboxes}
+
+  defp validate_sandboxes(sandboxes) when is_list(sandboxes) do
+    if Enum.all?(sandboxes, &match?(%Sandbox{}, &1)),
+      do: :ok,
+      else: {:error, :invalid_sandboxes}
+  end
+
+  defp validate_sandboxes(_), do: {:error, :invalid_sandboxes}
+
+  defp reserve_session_id(nil), do: {:ok, Session.new_id()}
+
+  defp reserve_session_id(id) when is_binary(id) and id != "" do
+    cond do
+      match?({:ok, _}, Session.state(id)) ->
+        {:error, :exists}
+
+      match?({:ok, _}, Store.load(id)) ->
+        {:error, :exists}
+
+      true ->
+        {:ok, id}
+    end
+  end
+
+  defp reserve_session_id(_), do: {:error, :invalid_session_id}
+end
