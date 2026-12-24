@@ -735,6 +735,113 @@ defmodule CodingAgent.Core.HandoffTest do
     end
   end
 
+  test "stale update/review snapshots cannot overwrite a reservation or delivered marker" do
+    source = workspace_fixture("handoff-cas-source", "source")
+    source_id = "handoff-cas-source-#{System.unique_integer([:positive])}"
+    start_session(source_id, source.workspace, source.sandboxes)
+
+    reviewed =
+      fixture_reviewed_artifact(source_id,
+        title: "CAS original",
+        target_project: "target",
+        content: "# Handoff\n\n## Goal / Task\nCAS-ORIGINAL\n"
+      )
+
+    stale = reviewed
+
+    assert {:ok, reserved} = Store.reserve_handoff(reviewed.id)
+    assert reserved.status == :delivering
+    assert reserved.title == "CAS original"
+    assert reserved.content =~ "CAS-ORIGINAL"
+
+    # A snapshot read before the reservation cannot clobber it via the
+    # store CAS, nor via Handoff's public editable API.
+    assert {:error, :delivery_in_progress} =
+             Store.update_handoff(%{stale | content: "stale", status: :draft})
+
+    assert {:error, :delivery_in_progress} =
+             Handoff.update(reviewed.id, content: "stale update")
+
+    assert {:error, :delivery_in_progress} =
+             Handoff.review(reviewed.id, title: "stale review")
+
+    assert {:ok, still_delivering} = Handoff.get(reviewed.id)
+    assert still_delivering.status == :delivering
+    assert still_delivering.content == reviewed.content
+    assert still_delivering.title == "CAS original"
+
+    assert :ok = Store.complete_handoff(reviewed.id, "cas-delivered-session", "/tmp/cas-target")
+
+    assert {:error, :already_delivered} =
+             Store.update_handoff(%{stale | content: "stale after delivery"})
+
+    assert {:error, :already_delivered} =
+             Handoff.update(reviewed.id, content: "stale after delivery")
+
+    assert {:error, :already_delivered} = Handoff.review(reviewed.id, title: "stale after")
+
+    assert {:ok, delivered} = Handoff.get(reviewed.id)
+    assert delivered.delivered_session_id == "cas-delivered-session"
+    assert delivered.content == reviewed.content
+  end
+
+  test "reserve_handoff returns the current snapshot and stale deliveries recover" do
+    source = workspace_fixture("handoff-lease-source", "source")
+    target = workspace_fixture("handoff-lease-target", "target")
+    source_id = "handoff-lease-source-#{System.unique_integer([:positive])}"
+    start_session(source_id, source.workspace, source.sandboxes)
+
+    reviewed =
+      fixture_reviewed_artifact(source_id,
+        title: "Lease original",
+        target_project: "target",
+        content: "# Handoff\n\n## Goal / Task\nLEASE-ORIGINAL\n"
+      )
+
+    t0 = DateTime.utc_now()
+    {:ok, reserved} = Store.reserve_handoff(reviewed.id, t0, 60_000)
+    assert reserved.status == :delivering
+    assert reserved.title == "Lease original"
+    assert reserved.content =~ "LEASE-ORIGINAL"
+
+    assert {:error, :delivery_in_progress} =
+             Handoff.deliver(reviewed.id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               model: "openai:gpt-4o",
+               test_mode: true
+             )
+
+    assert {:ok, 0} = Store.recover_stale_handoffs(DateTime.add(t0, 30, :second), 60_000)
+
+    assert {:error, :delivery_in_progress} =
+             Store.reserve_handoff(reviewed.id, DateTime.add(t0, 30, :second), 60_000)
+
+    assert {:ok, 1} = Store.recover_stale_handoffs(DateTime.add(t0, 61, :second), 60_000)
+    assert {:ok, %{status: :reviewed}} = Handoff.get(reviewed.id)
+
+    # An expired reservation left by a crashing process is taken over by
+    # the next delivery instead of wedging the artifact.
+    old = ~U[2020-01-01 00:00:00Z]
+    {:ok, _expired} = Store.reserve_handoff(reviewed.id, old, 60_000)
+    assert {:ok, %{status: :delivering}} = Handoff.get(reviewed.id)
+
+    assert {:ok, delivered} =
+             Handoff.deliver(reviewed.id,
+               workspace: target.workspace,
+               sandboxes: target.sandboxes,
+               model: "openai:gpt-4o",
+               test_mode: true
+             )
+
+    on_exit(fn -> Session.stop(delivered.id) end)
+    assert delivered.id != source_id
+    assert delivered.title == "Lease original"
+    assert {:ok, final} = Handoff.get(reviewed.id)
+    assert final.status == :reviewed
+    assert final.delivered_session_id == delivered.id
+  end
+
   test "handoff rejects a malformed non-empty shape instead of the single-root fallback" do
     source = workspace_fixture("handoff-bad-shape-source", "source")
     source_id = "handoff-bad-shape-source-#{System.unique_integer([:positive])}"

@@ -68,7 +68,8 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
       )
 
     keep_artifact = %{keep_artifact | target_workspace_root: target_dir}
-    :ok = Store.put_handoff(keep_artifact)
+    :ok = Store.delete_handoff(keep_artifact.id)
+    :ok = Store.insert_handoff(keep_artifact)
 
     # Stale target root: deletion of the target workspace removes the artifact.
     {:ok, stale_target} =
@@ -78,7 +79,8 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
       )
 
     stale_target = %{stale_target | target_workspace_root: gone_dir}
-    :ok = Store.put_handoff(stale_target)
+    :ok = Store.delete_handoff(stale_target.id)
+    :ok = Store.insert_handoff(stale_target)
 
     # Orphaned legacy-style artifact: no session rows, missing source root.
     ghost_state = state("ghost-#{System.unique_integer([:positive])}", ghost_dir)
@@ -254,7 +256,7 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
       delivered_session_id: nil
     }
 
-    :ok = Store.put_handoff(artifact)
+    :ok = Store.insert_handoff(artifact)
 
     week = 7 * 24 * 60 * 60 * 1000
     t0 = ~U[2026-01-02 00:00:00Z]
@@ -313,6 +315,33 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
              %{sessions: 1, handoffs: 0, pending: 0}
 
     assert {:error, :enoent} = Store.load(id)
+  end
+
+  test "reaper recovers an expired delivering handoff reservation" do
+    dir = dir!("recover-delivery")
+    id = "reaper-recover-#{System.unique_integer([:positive])}"
+    st = state(id, dir)
+    :ok = Store.save(st)
+
+    {:ok, draft} =
+      Handoff.draft_from_state(st,
+        title: "Recover delivery",
+        content: "# Handoff\n\n## Goal / Task\nRECOVER\n"
+      )
+
+    {:ok, reviewed} = Handoff.review(draft.id)
+
+    old = ~U[2020-01-01 00:00:00Z]
+    assert {:ok, reserved} = Store.reserve_handoff(reviewed.id, old, 60_000)
+    assert reserved.status == :delivering
+    assert {:ok, %{status: :delivering}} = Handoff.get(reviewed.id)
+
+    now = ~U[2026-01-02 00:00:00Z]
+
+    assert Reaper.run(now: now, grace_ms: 7 * 24 * 60 * 60 * 1000) ==
+             %{sessions: 0, handoffs: 0, pending: 0}
+
+    assert {:ok, %{status: :reviewed}} = Handoff.get(reviewed.id)
   end
 
   test "explicit workspace deletion and the reaper agree on the same roots" do

@@ -210,7 +210,7 @@ defmodule CodingAgent.Core.Handoff do
             updated_at: now
         }
 
-        with :ok <- Store.put_handoff(updated) do
+        with :ok <- Store.update_handoff(updated) do
           {:ok, updated}
         end
       end
@@ -240,7 +240,7 @@ defmodule CodingAgent.Core.Handoff do
             updated_at: now
         }
 
-        with :ok <- Store.put_handoff(reviewed) do
+        with :ok <- Store.update_handoff(reviewed) do
           {:ok, reviewed}
         end
       end
@@ -296,13 +296,17 @@ defmodule CodingAgent.Core.Handoff do
     new_id = Keyword.get(opts, :id) || Session.new_id()
     opts = Keyword.put(opts, :id, new_id)
 
-    with {:ok, artifact} <- get(id),
-         :ok <- deliverable(artifact),
-         :ok <- ensure_new_session_id(new_id),
-         :ok <- reserve_artifact(id) do
-      case deliver_reserved(artifact, opts) do
-        {:ok, live} ->
-          {:ok, live}
+    with {:ok, artifact} <- reserve_artifact(id) do
+      case ensure_new_session_id(new_id) do
+        :ok ->
+          case deliver_reserved(artifact, opts) do
+            {:ok, live} ->
+              {:ok, live}
+
+            {:error, reason} ->
+              _ = Store.release_handoff(id)
+              {:error, reason}
+          end
 
         {:error, reason} ->
           _ = Store.release_handoff(id)
@@ -317,12 +321,7 @@ defmodule CodingAgent.Core.Handoff do
     end
   end
 
-  defp reserve_artifact(id) do
-    case Store.reserve_handoff(id) do
-      :ok -> :ok
-      {:error, reason} -> {:error, reason}
-    end
-  end
+  defp reserve_artifact(id), do: Store.reserve_handoff(id)
 
   defp ensure_new_session_id(id) do
     cond do
@@ -336,15 +335,6 @@ defmodule CodingAgent.Core.Handoff do
         end
     end
   end
-
-  defp deliverable(%Artifact{delivered_session_id: session_id})
-       when is_binary(session_id) and session_id != "" do
-    {:error, :already_delivered}
-  end
-
-  defp deliverable(%Artifact{status: :reviewed}), do: :ok
-  defp deliverable(%Artifact{status: :delivering}), do: {:error, :delivery_in_progress}
-  defp deliverable(%Artifact{status: status}), do: {:error, {:not_reviewed, status}}
 
   defp ensure_not_delivered(%Artifact{status: :delivering}), do: {:error, :delivery_in_progress}
   defp ensure_not_delivered(%Artifact{delivered_session_id: nil}), do: :ok

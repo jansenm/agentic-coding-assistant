@@ -72,6 +72,7 @@ defmodule CodingAgent.UI.BreezeTui do
       file_popup: nil,
       command_popup: nil,
       tabs: Tabs.new(),
+      child_emitted: %{},
       overlay_lines: nil,
       overlay_title_override: nil,
       note: nil,
@@ -274,34 +275,43 @@ defmodule CodingAgent.UI.BreezeTui do
       term.assigns.palette != nil ->
         {:noreply, palette_input(term, event)}
 
-      key == "Escape" and term.assigns.overlay_lines != nil ->
-        {:noreply, close_overlay(term)}
-
       # The question wizard owns its own keys: y/n/e are ordinary answer
       # text there, and Enter confirms instead of being parsed as a digit.
       term.assigns.question_prompt != nil ->
         {:noreply, question_input(term, event)}
 
-      true ->
-        if term.assigns.pending != [] or term.assigns.budget_prompt != nil or
-             term.assigns.doom_prompt != nil do
-          decision =
-            case key do
-              "y" -> :yes
-              "n" -> :no
-              "e" -> :edit
-              "Escape" -> :escape
-              _ -> nil
-            end
+      pause_dialog?(term) ->
+        decision_input(term, event)
 
-          if decision, do: {:noreply, overlay_decision(term, decision)}, else: {:noreply, term}
-        else
-          keymap_input(term, event)
-        end
+      key == "Escape" and term.assigns.overlay_lines != nil ->
+        {:noreply, close_overlay(term)}
+
+      true ->
+        keymap_input(term, event)
     end
   end
 
   def handle_event(_, _, term), do: {:noreply, term}
+
+  defp pause_dialog?(term) do
+    term.assigns.pending != [] or term.assigns.budget_prompt != nil or
+      term.assigns.doom_prompt != nil
+  end
+
+  defp decision_input(term, %{"key" => key}) do
+    decision =
+      case key do
+        "y" -> :yes
+        "n" -> :no
+        "e" -> :edit
+        "Escape" -> :escape
+        _ -> nil
+      end
+
+    if decision, do: {:noreply, overlay_decision(term, decision)}, else: {:noreply, term}
+  end
+
+  defp decision_input(term, _event), do: {:noreply, term}
 
   # -- Session events ----------------------------------------------------------
 
@@ -315,11 +325,9 @@ defmodule CodingAgent.UI.BreezeTui do
         %{assigns: %{tabs: %Tabs{subagents: subs}}} = term
       )
       when is_map_key(subs, child_id) do
-    tabs = term.assigns.tabs
-    before = child_display_count(tabs, child_id)
-    tabs = Tabs.fold(tabs, child_id, event)
+    tabs = Tabs.fold(term.assigns.tabs, child_id, event)
     term = assign(term, tabs: tabs)
-    term = append_child_growth_if_active(term, child_id, before)
+    term = append_child_growth_if_active(term, child_id)
     {:noreply, term}
   end
 
@@ -396,6 +404,7 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> clear_transient_overlays()
      |> assign(status: :interrupted, pending: pending, active_tool: nil)
      |> focus_overlay()}
   end
@@ -404,6 +413,7 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> clear_transient_overlays()
      |> assign(status: :interrupted, budget_prompt: budget, pending: [])
      |> focus_overlay()}
   end
@@ -412,6 +422,7 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> clear_transient_overlays()
      |> assign(status: :interrupted, doom_prompt: tool, pending: [])
      |> focus_overlay()}
   end
@@ -420,6 +431,7 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
+     |> clear_transient_overlays()
      |> assign(
        status: :interrupted,
        question_prompt: questions,
@@ -494,10 +506,9 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   def handle_info({:agent, {:subagent_finished, child_id, outcome}}, term) do
-    before = child_display_count(term.assigns.tabs, child_id)
     tabs = Tabs.finish(term.assigns.tabs, child_id, outcome)
     term = assign(term, tabs: tabs)
-    term = append_child_growth_if_active(term, child_id, before)
+    term = append_child_growth_if_active(term, child_id)
 
     {:noreply,
      term
@@ -1253,44 +1264,49 @@ defmodule CodingAgent.UI.BreezeTui do
     append_active_child_transcript(term)
   end
 
-  defp append_child_growth_if_active(term, child_id, before) do
+  defp append_child_growth_if_active(term, child_id) do
     if term.assigns.tabs.active == child_id do
-      append_active_child_transcript(term, before)
+      append_active_child_transcript(term)
     else
       term
     end
   end
 
-  defp append_active_child_transcript(term, from \\ 0) do
-    case term.assigns.mode do
-      :inline ->
-        if is_pid(Map.get(term, :server)) do
-          entries = active_child_entries(term.assigns.tabs)
-
-          entries
-          |> Enum.drop(from)
-          |> Enum.reduce(term, fn entry, acc ->
-            Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
-          end)
-        else
+  defp append_active_child_transcript(%{assigns: %{mode: :inline}} = term) do
+    if is_pid(Map.get(term, :server)) do
+      case Tabs.active_child(term.assigns.tabs) do
+        nil ->
           term
-        end
 
-      :panel ->
-        term
+        {id, child} ->
+          entries = Enum.map(child.transcript, &child_entry/1)
+          emitted = Map.get(term.assigns.child_emitted, id, 0)
+          fresh = Enum.drop(entries, emitted)
+
+          term =
+            Enum.reduce(fresh, term, fn entry, acc ->
+              Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
+            end)
+
+          assign(term,
+            child_emitted: Map.put(term.assigns.child_emitted, id, emitted + length(fresh))
+          )
+      end
+    else
+      term
     end
   end
 
-  defp child_display_count(tabs, child_id) do
-    length(active_child_entries(tabs, child_id))
-  end
+  defp append_active_child_transcript(term), do: term
 
-  defp active_child_entries(tabs, id \\ nil) do
-    tabs = if id, do: Tabs.open(tabs, id), else: tabs
-
+  defp active_child_panel_entries(tabs) do
     case Tabs.active_child(tabs) do
-      {_id, child} -> Enum.map(child.transcript, &child_entry/1)
-      nil -> []
+      {_id, child} ->
+        (child.transcript ++ Display.streaming_entries(child.stream))
+        |> Enum.map(&child_entry/1)
+
+      nil ->
+        []
     end
   end
 
@@ -1501,6 +1517,7 @@ defmodule CodingAgent.UI.BreezeTui do
       assign(term, %{
         session_id: state.id,
         tabs: Tabs.new(),
+        child_emitted: %{},
         title: Map.get(state, :title) || workspace_name(state),
         workspace: workspace_name(state),
         workspace_root: workspace_root(state),
@@ -1560,6 +1577,18 @@ defmodule CodingAgent.UI.BreezeTui do
     else
       term
     end
+  end
+
+  defp clear_transient_overlays(term) do
+    if term.assigns.file_popup != nil, do: cancel_file_fetch(term.assigns.file_popup)
+
+    assign(term,
+      file_popup: nil,
+      command_popup: nil,
+      palette: nil,
+      overlay_lines: nil,
+      overlay_title_override: nil
+    )
   end
 
   defp close_overlay(term) do
@@ -2460,7 +2489,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp panel_entries(assigns) do
     entries =
       if Tabs.active_id(assigns.tabs) != nil do
-        active_child_entries(assigns.tabs)
+        active_child_panel_entries(assigns.tabs)
       else
         assigns.entries
       end
@@ -2497,8 +2526,20 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp stream_preview(assigns) do
-    text = if assigns.stream != "", do: assigns.stream, else: assigns.reasoning
+    case Tabs.active_child(assigns.tabs) do
+      {_id, %{stream: [_ | _] = stream}} ->
+        stream
+        |> Display.streaming_entries()
+        |> Enum.map_join(" ", fn {_role, text} -> text end)
+        |> preview_text()
 
+      _ ->
+        text = if assigns.stream != "", do: assigns.stream, else: assigns.reasoning
+        preview_text(text)
+    end
+  end
+
+  defp preview_text(text) do
     text
     |> to_string()
     |> String.replace("\n", " ")
@@ -2511,11 +2552,11 @@ defmodule CodingAgent.UI.BreezeTui do
       assigns.file_popup != nil -> :files
       Map.get(assigns, :command_popup) != nil -> :commands
       assigns.palette != nil -> :palette
-      Map.get(assigns, :overlay_lines) != nil -> :text_overlay
       assigns.pending != [] -> :approval
       assigns.budget_prompt != nil -> :budget
       assigns.doom_prompt != nil -> :doom
       assigns.question_prompt != nil -> :question
+      Map.get(assigns, :overlay_lines) != nil -> :text_overlay
       true -> nil
     end
   end
@@ -2623,7 +2664,12 @@ defmodule CodingAgent.UI.BreezeTui do
     multiple? = Map.get(question, "multiple") in [true, "true"]
 
     question_text = String.split(to_string(Map.get(question, "question", "")), "\n", trim: true)
-    progress = if length(questions) > 1, do: "Question #{qstate.index + 1}/#{length(questions)}: "
+
+    progress =
+      if length(questions) > 1,
+        do: "Question #{qstate.index + 1}/#{length(questions)}: ",
+        else: ""
+
     mode = if multiple?, do: " (multi-select)", else: ""
 
     question_lines =

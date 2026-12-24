@@ -126,6 +126,12 @@ defmodule CodingAgent.Core.Session.Store do
   # idiomatic SQLite slot, no extra table.
   @schema_version 7
 
+  # A `delivering` handoff reservation is a lease: if the process dies
+  # between reserve and complete/release, a later reserve/reaper can roll
+  # an expired reservation back to `reviewed` instead of wedging the
+  # artifact forever (ADR 054).
+  @handoff_delivery_lease_ms 15 * 60 * 1000
+
   # -- Store location ---------------------------------------------------------
 
   @doc """
@@ -531,40 +537,58 @@ defmodule CodingAgent.Core.Session.Store do
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   """
 
-  @handoff_upsert_sql """
-  INSERT INTO handoffs
-    (id, source_session_id, source_workspace, source_workspace_root,
-     source_project, target_project, target_workspace_root,
-     title, content, status, created_at, updated_at, reviewed_at,
-     delivered_session_id)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET
-    source_session_id = excluded.source_session_id,
-    source_workspace = excluded.source_workspace,
-    source_workspace_root = excluded.source_workspace_root,
-    source_project = excluded.source_project,
-    target_project = excluded.target_project,
-    target_workspace_root = excluded.target_workspace_root,
-    title = excluded.title,
-    content = excluded.content,
-    status = excluded.status,
-    created_at = excluded.created_at,
-    updated_at = excluded.updated_at,
-    reviewed_at = excluded.reviewed_at,
-    delivered_session_id = excluded.delivered_session_id
+  @doc """
+  Updates an existing non-reserved artifact's editable fields. The WHERE
+  clause makes the write a compare-and-set against a concurrent delivery
+  reservation/completion: a stale `review/2` or `update/2` snapshot can
+  never overwrite a `delivering` reservation or a delivered marker.
   """
+  @spec update_handoff(Artifact.t()) :: :ok | {:error, term()}
+  def update_handoff(%Artifact{} = artifact) do
+    with_db(fn db ->
+      sql = """
+      UPDATE handoffs
+      SET title = ?, content = ?, target_project = ?, status = ?,
+          updated_at = ?, reviewed_at = ?
+      WHERE id = ? AND status != 'delivering' AND delivered_session_id IS NULL
+      """
 
-  @doc "Creates or updates a handoff artifact."
-  @spec put_handoff(Artifact.t()) :: :ok | {:error, term()}
-  def put_handoff(%Artifact{} = artifact) do
-    result = with_db(fn db -> exec(db, @handoff_upsert_sql, handoff_params(artifact)) end)
+      params = [
+        artifact.title,
+        artifact.content,
+        artifact.target_project,
+        to_string(artifact.status),
+        to_ms(artifact.updated_at),
+        to_ms(artifact.reviewed_at),
+        artifact.id
+      ]
 
-    case result do
-      :ok ->
-        :ok
+      case exec_with_changes(db, sql, params) do
+        {:ok, 1} -> :ok
+        {:ok, 0} -> handoff_update_conflict(db, artifact.id)
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  defp handoff_update_conflict(db, id) do
+    case fetch_one(db, "SELECT status, delivered_session_id FROM handoffs WHERE id = ?", [id]) do
+      {:ok, nil} ->
+        {:error, :enoent}
+
+      {:ok, ["delivering", _]} ->
+        {:error, :delivery_in_progress}
+
+      {:ok, [_, delivered]} when is_binary(delivered) and delivered != "" ->
+        {:error, :already_delivered}
+
+      {:ok, [status, _]} ->
+        case decode_handoff_status(status) do
+          {:ok, atom} -> {:error, {:not_reviewed, atom}}
+          {:error, _} -> {:error, :corrupt_handoff}
+        end
 
       {:error, reason} ->
-        Logger.warning("handoff store put failed: #{inspect(reason)}")
         {:error, reason}
     end
   end
@@ -618,41 +642,106 @@ defmodule CodingAgent.Core.Session.Store do
 
   @doc """
   Atomically reserves a reviewed artifact for one delivery by moving it to
-  the transient `delivering` state. A concurrent delivery gets
-  `{:error, :delivery_in_progress}` (or `:already_delivered`).
+  the transient `delivering` state and returns the reserved artifact from
+  the same store operation, so the delivery uses the current title/content.
+  A concurrent delivery gets `{:error, :delivery_in_progress}` (or
+  `:already_delivered`). An expired reservation lease is taken over.
   """
-  @spec reserve_handoff(String.t()) :: :ok | {:error, term()}
-  def reserve_handoff(id) when is_binary(id) do
+  @spec reserve_handoff(String.t(), DateTime.t(), non_neg_integer()) ::
+          {:ok, Artifact.t()} | {:error, term()}
+  def reserve_handoff(id, now \\ DateTime.utc_now(), lease_ms \\ @handoff_delivery_lease_ms)
+      when is_binary(id) and is_struct(now, DateTime) and is_integer(lease_ms) and lease_ms >= 0 do
     with_db(fn db ->
-      case fetch_one(db, "SELECT status, delivered_session_id FROM handoffs WHERE id = ?", [id]) do
+      now_ms = to_ms(now)
+      cutoff = now_ms - lease_ms
+
+      case fetch_one(db, "SELECT #{@handoff_columns} FROM handoffs WHERE id = ?", [id]) do
         {:ok, nil} ->
           {:error, :enoent}
 
-        {:ok, [_status, delivered]} when is_binary(delivered) and delivered != "" ->
-          {:error, :already_delivered}
+        {:ok, row} ->
+          with {:ok, %Artifact{} = artifact} <- decode_handoff(row) do
+            cond do
+              is_binary(artifact.delivered_session_id) and artifact.delivered_session_id != "" ->
+                {:error, :already_delivered}
 
-        {:ok, ["delivering", _]} ->
-          {:error, :delivery_in_progress}
+              artifact.status == :reviewed ->
+                take_handoff_reservation(db, id, now_ms, cutoff)
 
-        {:ok, ["reviewed", _]} ->
-          exec(
-            db,
-            """
-            UPDATE handoffs
-            SET status = 'delivering', updated_at = ?
-            WHERE id = ? AND status = 'reviewed' AND delivered_session_id IS NULL
-            """,
-            [now_ms(), id]
-          )
+              artifact.status == :delivering ->
+                if expired_delivery?(artifact.updated_at, cutoff),
+                  do: take_handoff_reservation(db, id, now_ms, cutoff),
+                  else: {:error, :delivery_in_progress}
 
-        {:ok, [status, _]} ->
-          case decode_handoff_status(status) do
-            {:ok, atom} -> {:error, {:not_reviewed, atom}}
-            {:error, _} -> {:error, :corrupt_handoff}
+              true ->
+                {:error, {:not_reviewed, artifact.status}}
+            end
           end
 
         {:error, reason} ->
           {:error, reason}
+      end
+    end)
+  end
+
+  defp expired_delivery?(nil, _cutoff), do: true
+
+  defp expired_delivery?(%DateTime{} = updated_at, cutoff),
+    do: to_ms(updated_at) <= cutoff
+
+  defp take_handoff_reservation(db, id, now_ms, cutoff) do
+    sql = """
+    UPDATE handoffs
+    SET status = 'delivering', updated_at = ?
+    WHERE id = ? AND delivered_session_id IS NULL
+      AND (
+        status = 'reviewed'
+        OR (status = 'delivering' AND (updated_at IS NULL OR updated_at <= ?))
+      )
+    """
+
+    case exec_with_changes(db, sql, [now_ms, id, cutoff]) do
+      {:ok, 1} ->
+        case fetch_one(db, "SELECT #{@handoff_columns} FROM handoffs WHERE id = ?", [id]) do
+          {:ok, row} when row != nil -> decode_handoff(row)
+          {:ok, nil} -> {:error, :enoent}
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:ok, 0} ->
+        handoff_update_conflict(db, id)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Rolls back expired `delivering` reservations to `reviewed`. Called by the
+  reaper and available to hosts/tests for crash recovery; returns the number
+  of recovered reservations.
+  """
+  @spec recover_stale_handoffs(DateTime.t(), non_neg_integer()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def recover_stale_handoffs(
+        now \\ DateTime.utc_now(),
+        lease_ms \\ @handoff_delivery_lease_ms
+      )
+      when is_struct(now, DateTime) and is_integer(lease_ms) and lease_ms >= 0 do
+    now_ms = to_ms(now)
+    cutoff = now_ms - lease_ms
+
+    with_db(fn db ->
+      sql = """
+      UPDATE handoffs
+      SET status = 'reviewed', updated_at = ?
+      WHERE status = 'delivering' AND delivered_session_id IS NULL
+        AND (updated_at IS NULL OR updated_at <= ?)
+      """
+
+      case exec_with_changes(db, sql, [now_ms, cutoff]) do
+        {:ok, changes} -> {:ok, changes}
+        {:error, reason} -> {:error, reason}
       end
     end)
   end
@@ -2002,6 +2091,13 @@ defmodule CodingAgent.Core.Session.Store do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp exec_with_changes(db, sql, params) do
+    with :ok <- exec(db, sql, params),
+         {:ok, [changes]} <- fetch_one(db, "SELECT changes()", []) do
+      {:ok, changes}
     end
   end
 

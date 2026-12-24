@@ -931,11 +931,31 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Tabs.active_id(meta.tabs) == "child-1"
 
     assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, "child-1", {:reasoning_deltas, "child thinking"}})
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, "child-1", {:llm_deltas, "child partial"}})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "child thinking"
+    assert text =~ "child partial"
+
+    assert {:noreply, _} =
              Breeze.Test.info(session, {:agent, "child-1", {:llm_message, "child answer"}})
+
+    meta = Breeze.Test.metadata(session).assigns
+    child = meta.tabs.subagents["child-1"]
+    assert child.stream == []
+
+    assert Enum.any?(child.transcript, fn
+             {:assistant, text} -> text =~ "child partial"
+             _ -> false
+           end)
 
     _ = Breeze.Test.render_text!(session)
     text = Breeze.Test.render_text!(session)
-    assert text =~ "child answer"
+    assert text =~ "child thinking"
+    assert text =~ "child partial"
     assert text =~ "view explore"
 
     assert {:noreply, "composer", true} = type(session, "/subagents")
@@ -946,7 +966,175 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
     meta = Breeze.Test.metadata(session).assigns
     assert Tabs.active_id(meta.tabs) == nil
-    refute Breeze.Test.render_text!(session) =~ "child answer"
+    refute Breeze.Test.render_text!(session) =~ "child partial"
+  end
+
+  test "pause dialogs preempt an open text overlay and route keys to the pause" do
+    {session, sid} = start_breeze()
+
+    open_stats = fn ->
+      Breeze.Test.render_text!(session)
+      assert {:noreply, "composer", true} = type(session, "/stats")
+
+      assert {:noreply, "overlay", true} =
+               Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+      assert Breeze.Test.metadata(session).assigns.overlay_title_override == "stats"
+    end
+
+    # question
+    open_stats.()
+
+    questions = [
+      %{
+        "question" => "Which way?",
+        "multiple" => false,
+        "options" => [%{"label" => "Left", "description" => nil}]
+      }
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :question_asked, %{questions: questions}}}
+             )
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_lines == nil
+    assert meta.question_state.selected == [0]
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Question from the agent"
+    refute text =~ "rounds"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    assert Breeze.Test.metadata(session).assigns.question_prompt == nil
+
+    # approval
+    open_stats.()
+
+    pending = [%{id: "call-1", name: "write_file", arguments: %{"path" => "x"}}]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:status_changed, :interrupted, pending}})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_lines == nil
+    assert Breeze.Test.render_text!(session) =~ "Approval required"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "y")
+    assert Breeze.Test.metadata(session).assigns.pending == []
+
+    # budget
+    open_stats.()
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :budget_reached, %{budget: 3}}}
+             )
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_lines == nil
+    assert Breeze.Test.render_text!(session) =~ "Turn budget reached"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "y")
+    assert Breeze.Test.metadata(session).assigns.budget_prompt == nil
+
+    # doom
+    open_stats.()
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :doom_reached, %{tool: "read_file"}}}
+             )
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_lines == nil
+    assert Breeze.Test.render_text!(session) =~ "Repeated call detected"
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "n")
+    assert Breeze.Test.metadata(session).assigns.doom_prompt == nil
+  end
+
+  test "inline subagent reopen does not duplicate scrollback entries" do
+    root = CodingAgent.TestScope.root!("breeze-inline-child")
+    root = CodingAgent.TestScope.declare_window!(root)
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+    sid = "breeze-inline-child-#{System.unique_integer([:positive])}"
+
+    sink = self()
+    reader = make_ref()
+    size = %{width: 100, height: 24}
+    adapter = %{sink: sink, reader: reader, size: size}
+
+    terminal = %Termite.Terminal{
+      adapter: {CodingAgent.UI.BreezeTui.FakeTerminal, adapter},
+      reader: reader,
+      size: size
+    }
+
+    {:ok, pid} =
+      Breeze.Server.start_link(
+        view: BreezeTui,
+        screen: :inline,
+        inline_height: :auto,
+        start_opts: [
+          mode: :inline,
+          session_id: sid,
+          workspace: workspace,
+          sandboxes: [sandbox],
+          model: "openai:gpt-4o",
+          agent: "build",
+          test_mode: true
+        ],
+        terminal: terminal,
+        hide_cursor: false,
+        enhanced_keyboard: true,
+        mouse: false
+      )
+
+    on_exit(fn ->
+      Breeze.Server.stop(pid)
+      Session.stop(sid)
+    end)
+
+    output = collect_until("", "Message the agent", 2_000)
+
+    send(pid, {reader, {:event, {:agent, sid, {:subagent_started, "child-1", "explore", "m"}}}})
+
+    send(
+      pid,
+      {reader, {:event, {:agent, "child-1", {:llm_message, "CHILD-SCROLLBACK-UNIQUE"}}}}
+    )
+
+    _output = collect_until(output, "subagent started", 2_000)
+
+    open_child = fn ->
+      flush_terminal()
+      send(pid, {reader, {:data, "/subagents"}})
+      Process.sleep(50)
+      send(pid, {reader, {:data, "\e[13;5u"}})
+      _ = collect_until("", "Subagents", 2_000)
+      Process.sleep(80)
+      send(pid, {reader, {:data, "\e[B"}})
+      Process.sleep(80)
+      send(pid, {reader, {:data, "\r"}})
+      collect_until("", "view: explore", 2_000)
+    end
+
+    first = open_child.()
+    assert first =~ "CHILD-SCROLLBACK-UNIQUE"
+
+    flush_terminal()
+    send(pid, {reader, {:data, "/subagents"}})
+    Process.sleep(50)
+    send(pid, {reader, {:data, "\e[13;5u"}})
+    _ = collect_until("", "Subagents", 2_000)
+    Process.sleep(80)
+    send(pid, {reader, {:data, "\r"}})
+    _ = collect_until("", "view: primary", 2_000)
+
+    second = open_child.()
+    assert second =~ "view: explore"
+    refute second =~ "CHILD-SCROLLBACK-UNIQUE"
   end
 
   test "approval overlay renders and y/n decisions close it" do
@@ -1097,6 +1285,14 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     output = collect_until("", "Message the agent", 2_000)
     assert BackBreeze.Utils.strip_escape_chars(output) =~ "○ idle"
+  end
+
+  defp flush_terminal do
+    receive do
+      {:terminal_write, _data} -> flush_terminal()
+    after
+      0 -> :ok
+    end
   end
 
   defp collect_until(acc, needle, timeout) do

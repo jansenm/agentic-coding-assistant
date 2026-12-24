@@ -54,6 +54,9 @@ period:
   dead; missing-root/orphan tracking is still updated.
 - Tracking rows with no remaining store data are pruned. A store that
   cannot be listed fails safe (nothing is deleted).
+- Each pass also recovers expired handoff delivery reservations
+  (``delivering`` with an elapsed lease, ADR 054) back to ``reviewed`` so a
+  crashed delivery never leaves the artifact permanently blocked.
 
 A supervised ``Reaper.Server`` runs the pass shortly after application start
 (``initial_delay_ms``, default 2 s so mounts/store settle) and then every

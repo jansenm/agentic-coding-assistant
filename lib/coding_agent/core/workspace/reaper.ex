@@ -77,6 +77,10 @@ defmodule CodingAgent.Core.Workspace.Reaper do
     now_ms = normalize_now(Keyword.get(opts, :now))
     grace = Keyword.get(opts, :grace_ms, grace_ms())
 
+    # A delivery reservation whose process died expires into `reviewed`
+    # instead of staying `delivering` forever (ADR 054).
+    _ = Store.recover_stale_handoffs(DateTime.from_unix!(now_ms, :millisecond))
+
     session_summaries = Store.list()
     session_roots = Map.new(session_summaries, &{&1.id, &1.workspace_root})
     handoffs = Store.list_handoffs()

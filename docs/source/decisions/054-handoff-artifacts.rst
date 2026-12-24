@@ -43,7 +43,12 @@ timestamps and ``delivered_session_id``.
   repo-relative paths and forbids secrets.
 - ``update/2`` edits title/content/target project and resets to ``:draft``
   (any edit requires a fresh human review). ``review/2`` applies optional
-  edits and marks the artifact ``:reviewed`` with ``reviewed_at``.
+  edits and marks the artifact ``:reviewed`` with ``reviewed_at``. Both
+  write through ``Store.update_handoff/1``, a conditional UPDATE
+  (``WHERE id = ? AND status != 'delivering' AND delivered_session_id IS
+  NULL``), so a stale snapshot read before a concurrent reservation or
+  completion cannot overwrite ``delivering`` or the delivered marker; the
+  conflict is returned as ``:delivery_in_progress``/``:already_delivered``.
 - ``export/2`` optionally writes the Markdown to a host file;
   ``get/1``/``list/1``/``delete/1`` cover the artifact lifecycle.
 - Content is validated (non-empty valid UTF-8, capped at 64 KiB; title at
@@ -60,15 +65,22 @@ its result tells the model that human review/approval is still required.
 status}}``), already delivered artifacts, concurrent delivery reservations
 (``{:error, :delivery_in_progress}``) and colliding session ids. Before
 target validation it atomically reserves the artifact in a transient
-``delivering`` state (``Store.reserve_handoff/1``); any failure rolls the
-reservation back to ``reviewed``. It resolves the target like Move/Fork
-(explicit workspace/sandboxes, target map, manifest or manifest path, no
-resolver auto-detection/fallback), validates the target workspace/sandbox
-shape/members and target project (when ``target_project`` is set), checks
-target config/agent definitions fail-closed, and atomically claims the
-fresh target session id and sandbox roots through ``WriterLock``
-(``claim_new/4``). A malformed non-empty shape is rejected like Move/Fork;
-only an absent/empty shape may use the single-root/member fallback.
+``delivering`` state (``Store.reserve_handoff/1``) and returns the reserved
+artifact snapshot from the same store operation, so the new session always
+uses the title/content that was actually reserved; any failure rolls the
+reservation back to ``reviewed``. The reservation carries a lease
+(``updated_at``, default 15 minutes): an expired ``delivering`` row is
+recovered to ``reviewed`` by ``Store.recover_stale_handoffs/2`` (called by
+the reaper) and taken over by the next ``reserve_handoff/1``, so a process
+crash cannot wedge the artifact forever. It resolves the target like
+Move/Fork (explicit workspace/sandboxes, target map, manifest or manifest
+path, no resolver auto-detection/fallback), validates the target
+workspace/sandbox shape/members and target project (when
+``target_project`` is set), checks target config/agent definitions
+fail-closed, and atomically claims the fresh target session id and sandbox
+roots through ``WriterLock`` (``claim_new/3``). A malformed non-empty shape
+is rejected like Move/Fork; only an absent/empty shape may use the
+single-root/member fallback.
 
 The new session is built by ``Core.Session.Transition.handoff/2`` with only:
 
@@ -110,6 +122,8 @@ Consequences
   root, deletes their store rows (cascading artifacts), and purges the
   workspace's handoff artifacts so reviewed documents do not outlive the
   workspace. Coding Agent remains standalone and never reads the Gitspace
-  index; the host makes this call at the lifecycle boundary.
+  index; the host makes this call at the lifecycle boundary. Neither
+  Gitspace nor Coding Agent invokes the hook internally: it is a host
+  integration contract, with the reaper as the automatic fallback.
 - Move/Fork remain same-project/shape operations; only reviewed handoffs may
   cross project boundaries.
