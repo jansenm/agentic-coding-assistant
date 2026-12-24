@@ -714,7 +714,7 @@ defmodule CodingAgent.UI.BreezeTui do
        active_tool: nil,
        tool_started_at: nil
      )
-     |> focus_overlay()}
+     |> focus_for_dialogs()}
   end
 
   def handle_info({:agent, {:status_changed, :budget_reached, %{budget: budget}}}, term) do
@@ -730,7 +730,7 @@ defmodule CodingAgent.UI.BreezeTui do
        active_tool: nil,
        tool_started_at: nil
      )
-     |> focus_overlay()}
+     |> focus_for_dialogs()}
   end
 
   def handle_info({:agent, {:status_changed, :doom_reached, %{tool: tool}}}, term) do
@@ -746,7 +746,7 @@ defmodule CodingAgent.UI.BreezeTui do
        active_tool: nil,
        tool_started_at: nil
      )
-     |> focus_overlay()}
+     |> focus_for_dialogs()}
   end
 
   def handle_info({:agent, {:status_changed, :question_asked, %{questions: questions}}}, term) do
@@ -763,7 +763,7 @@ defmodule CodingAgent.UI.BreezeTui do
        active_tool: nil,
        tool_started_at: nil
      )
-     |> focus_overlay()}
+     |> focus_for_dialogs()}
   end
 
   def handle_info({:agent, {:status_changed, :error, reason}}, term) do
@@ -775,7 +775,17 @@ defmodule CodingAgent.UI.BreezeTui do
      |> touch()
      |> cancel_spin_timer()
      |> append_entry(%{role: :info, text: msg})
-     |> assign(status: :error, active_tool: nil, tool_started_at: nil)}
+     |> assign(
+       status: :error,
+       pending: [],
+       budget_prompt: nil,
+       doom_prompt: nil,
+       question_prompt: nil,
+       question_state: nil,
+       active_tool: nil,
+       tool_started_at: nil
+     )
+     |> focus_for_dialogs()}
   end
 
   def handle_info({:agent, {:status_changed, status}}, term) do
@@ -3408,8 +3418,60 @@ defmodule CodingAgent.UI.BreezeTui do
        ] do
       run_key_action(term, action)
     else
-      {:noreply, term}
+      {:noreply, composer_fallback_input(term, action, event)}
     end
+  end
+
+  # Defensive fallback: when the composer implicit is not the focused
+  # Breeze implicit (for example a modal was cleared but Breeze still
+  # routed input through the view), printable/editing keys would otherwise
+  # be consumed by `keymap_input` and vanish. Apply the first key to the
+  # composer and restore composer focus so the implicit takes over again
+  # on the next render. Modal overlays keep owning their own keys.
+  defp composer_fallback_input(term, action, event) do
+    cond do
+      term.assigns.overlay_lines != nil or term.assigns.handoff_artifact != nil ->
+        term
+
+      action == :insert_newline ->
+        term
+        |> put_composer_value(term.assigns.composer <> "\n")
+        |> focus_composer()
+
+      action == :backspace ->
+        value =
+          term.assigns.composer
+          |> String.graphemes()
+          |> Enum.drop(-1)
+          |> Enum.join()
+
+        term
+        |> put_composer_value(value)
+        |> focus_composer()
+
+      true ->
+        case printable_input(event) do
+          nil ->
+            term
+
+          text ->
+            term
+            |> put_composer_value(term.assigns.composer <> text)
+            |> restore_composer_focus()
+        end
+    end
+  end
+
+  defp put_composer_value(term, value) do
+    case handle_event("composer_changed", %{value: value}, term) do
+      {:noreply, next} -> next
+    end
+  end
+
+  defp restore_composer_focus(term) do
+    if term.assigns.command_popup != nil or term.assigns.file_popup != nil,
+      do: term,
+      else: focus_composer(term)
   end
 
   defp run_key_action(term, :toggle_tool_output), do: {:noreply, toggle_last_tool(term)}
@@ -4508,9 +4570,22 @@ defmodule CodingAgent.UI.BreezeTui do
         list -> base <> " · " <> Enum.join(list, ", ")
       end
 
-    case Map.get(assigns, :handoff_editing) do
-      id when is_binary(id) -> "editing handoff #{id} — Ctrl+Enter saves · " <> text
-      _ -> text
+    handoff_editing = Map.get(assigns, :handoff_editing)
+
+    cond do
+      is_binary(handoff_editing) ->
+        "editing handoff #{handoff_editing} — Ctrl+Enter saves · " <> text
+
+      Map.get(assigns, :question_prompt) != nil ->
+        "question active above — type/choose an answer · Enter confirms · Esc dismisses · " <>
+          text
+
+      Map.get(assigns, :pending) not in [nil, []] or
+        Map.get(assigns, :budget_prompt) != nil or Map.get(assigns, :doom_prompt) != nil ->
+        "decision pending above — y yes · n/Esc no · " <> text
+
+      true ->
+        text
     end
   end
 
@@ -4743,9 +4818,9 @@ defmodule CodingAgent.UI.BreezeTui do
   defp panel_entries(assigns) do
     entries =
       if Tabs.active_id(assigns.tabs) != nil do
-        active_child_panel_entries(assigns.tabs)
+        active_child_panel_entries(assigns.tabs) ++ active_child_stream_entries(assigns.tabs)
       else
-        assigns.entries
+        assigns.entries ++ primary_stream_entries(assigns)
       end
 
     global_expanded? = Map.get(assigns, :tool_output_expanded?, false)
@@ -4760,6 +4835,39 @@ defmodule CodingAgent.UI.BreezeTui do
         entry
     end)
   end
+
+  defp active_child_stream_entries(tabs) do
+    case Tabs.active_child(tabs) do
+      {_id, %{stream: stream}} when is_list(stream) ->
+        stream
+        |> Display.streaming_entries()
+        |> Enum.map(fn {role, text} -> %{role: role, text: text} end)
+
+      _ ->
+        []
+    end
+  end
+
+  defp primary_stream_entries(assigns) do
+    reasoning = assigns.reasoning |> to_string() |> String.trim()
+    stream = assigns.stream |> to_string() |> String.trim()
+
+    []
+    |> maybe_append_stream_entry(:reasoning, reasoning, nil)
+    |> maybe_append_stream_entry(
+      :assistant,
+      stream,
+      Map.get(assigns, :active_agent) || assigns.agent
+    )
+  end
+
+  defp maybe_append_stream_entry(entries, _role, "", _agent), do: entries
+
+  defp maybe_append_stream_entry(entries, role, text, nil),
+    do: entries ++ [%{role: role, text: text}]
+
+  defp maybe_append_stream_entry(entries, role, text, agent),
+    do: entries ++ [%{role: role, text: text, agent: agent}]
 
   defp tool_text(content, true), do: Display.cap_lines(content)
 
@@ -4789,16 +4897,22 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp stream_preview(assigns) do
-    case Tabs.active_child(assigns.tabs) do
-      {_id, %{stream: [_ | _] = stream}} ->
-        stream
-        |> Display.streaming_entries()
-        |> Enum.map_join(" ", fn {_role, text} -> text end)
-        |> preview_text()
+    if assigns.mode == :inline do
+      case Tabs.active_child(assigns.tabs) do
+        {_id, %{stream: [_ | _] = stream}} ->
+          stream
+          |> Display.streaming_entries()
+          |> Enum.map_join(" ", fn {_role, text} -> text end)
+          |> preview_text()
 
-      _ ->
-        text = if assigns.stream != "", do: assigns.stream, else: assigns.reasoning
-        preview_text(text)
+        _ ->
+          text = if assigns.stream != "", do: assigns.stream, else: assigns.reasoning
+          preview_text(text)
+      end
+    else
+      # Panel mode renders the live reasoning/answer as markdown entries
+      # in the transcript; the one-line deck row is not a reading surface.
+      ""
     end
   end
 

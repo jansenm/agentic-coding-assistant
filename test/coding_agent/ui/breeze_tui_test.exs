@@ -705,6 +705,66 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute text =~ "### Summary"
   end
 
+  test "live reasoning streams as markdown in the panel transcript, not the one-line deck" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid,
+                {:reasoning_deltas, "## Deep think\n\n- first reason\n- second reason"}}
+             )
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Deep think"
+    assert text =~ "• first reason"
+    assert text =~ "• second reason"
+    refute text =~ "## Deep think"
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:llm_deltas, "- **partial** answer"}})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "• partial answer"
+    refute text =~ "**partial**"
+  end
+
+  test "printable input recovers when focus is stale and no modal is open" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    Breeze.Test.focus(session, "overlay")
+    assert {:noreply, "composer", true} = type(session, "hello")
+    assert Breeze.Test.metadata(session).assigns.composer == "hello"
+    assert Breeze.Test.focused(session) == "composer"
+
+    assert Breeze.Test.render_text!(session) =~ "hello"
+  end
+
+  test "a turn error clears a stale pause dialog and returns input to the composer" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    pending = [%{id: "call-1", name: "list_dir", arguments: %{"path" => "x"}}]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:status_changed, :interrupted, pending}})
+
+    assert Breeze.Test.render_text!(session) =~ "decision pending above"
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:status_changed, :error, :boom}})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.pending == []
+    assert meta.status == :error
+    assert Breeze.Test.focused(session) == "composer"
+
+    assert {:noreply, "composer", true} = type(session, "next")
+    assert Breeze.Test.metadata(session).assigns.composer == "next"
+  end
+
   test "sidebar panel is visible by default and /sidebar toggles it" do
     {session, sid} = start_breeze()
     text = Breeze.Test.render_text!(session)
