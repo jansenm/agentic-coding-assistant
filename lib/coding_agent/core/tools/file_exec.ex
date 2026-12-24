@@ -425,14 +425,52 @@ defmodule CodingAgent.Core.Tools.FileExec do
   def absolute(scope, path), do: Path.expand(path, cwd(scope))
 
   # The confined program's stderr (merged into stdout by Exec) is the
-  # error text; trim and cap it so the model reads a sentence, not a dump.
+  # error text. Translate the common failures into the tool's own voice
+  # (the model never invoked `cat`/`ls`/`rm`) and strip program prefixes
+  # from anything else; trim and cap it so the model reads a sentence,
+  # not a dump.
   defp failure(output, path) do
     detail =
       output
       |> to_string()
       |> String.trim()
-      |> String.slice(0, 500)
 
-    if detail == "", do: "operation failed: #{path}", else: detail
+    cond do
+      detail == "" ->
+        "operation failed: #{path}"
+
+      String.contains?(detail, "No such file or directory") ->
+        "#{path}: No such file or directory"
+
+      String.contains?(detail, "Is a directory") ->
+        "#{path}: Is a directory"
+
+      String.contains?(detail, "Not a directory") ->
+        "#{path}: Not a directory"
+
+      String.contains?(detail, "Directory not empty") ->
+        "#{path}: Directory not empty"
+
+      String.contains?(detail, "File exists") ->
+        "#{path}: File exists"
+
+      String.contains?(detail, "Permission denied") ->
+        "#{path}: Permission denied"
+
+      true ->
+        "#{path}: #{clean_detail(detail)}"
+    end
+  end
+
+  defp clean_detail(detail) do
+    detail
+    |> String.split("\n")
+    |> Enum.map(&strip_program_prefix/1)
+    |> Enum.join("\n")
+    |> String.slice(0, 500)
+  end
+
+  defp strip_program_prefix(line) do
+    Regex.replace(~r/^\s*(?:cat|ls|sed|dd|rm|mv|mkdir):\s*/, line, "")
   end
 end

@@ -97,12 +97,13 @@ defmodule CodingAgent.Core.Tools.Grep do
       description:
         "Search file contents inside the session scope with a regular " <>
           "expression. Returns at most #{@max_results} matches " <>
-          "as \"path:line: line text\". Skip binary files; ignores standard " <>
-          "build/vendor directories. Use glob first to narrow files if needed. " <>
-          "A directory search skips files larger than 1 MiB and NAMES them in " <>
-          "the result (\"skipped: ...\"), so a bare \"no matches\" never hides an " <>
-          "unsearched file; if the size listing itself fails, the answer says so " <>
-          "(\"could not check...\"). Name one with `path` to search it in full.",
+          "as \"path:line: line text\", or \"(no matches)\" when nothing matched. " <>
+          "Skip binary files; ignores standard build/vendor directories. Use " <>
+          "glob first to narrow files if needed. A directory search skips files " <>
+          "larger than 1 MiB and NAMES them in the result (\"skipped: ...\"), " <>
+          "so \"(no matches)\" never hides an unsearched file; if the size " <>
+          "listing itself fails, the answer says so (\"could not check...\"). " <>
+          "Name one with `path` to search it in full.",
       parameter_schema:
         Tools.repo_parameter(scope) ++
           [
@@ -117,7 +118,8 @@ defmodule CodingAgent.Core.Tools.Grep do
               default: ".",
               doc:
                 "File or directory to search (default: the sandbox root). " <>
-                  "Files outside the sandbox are rejected."
+                  "Relative paths resolve against the sandbox root; absolute " <>
+                  "paths are allowed where the sandbox profile exposes them."
             ],
             glob: [
               type: :string,
@@ -228,9 +230,10 @@ defmodule CodingAgent.Core.Tools.Grep do
 
     case Exec.run({:exec, rg, args}, root, @exec_timeout, profile, truncate: false) do
       # The target does not exist (or is out of the profile's reach):
-      # rg's own diagnostic is the model-readable answer.
+      # translate the diagnostic into the tool's own voice (the model
+      # never invoked `rg`).
       {:ok, out, 2} when out != "" ->
-        {:error, String.trim(out)}
+        Tools.error(rg_failure(out, path))
 
       # exit 1 is "no match" for rg (unlike fd, where 1 is an error —
       # measured)
@@ -301,7 +304,8 @@ defmodule CodingAgent.Core.Tools.Grep do
 
     case format_results(results, scope) do
       {:ok, body} ->
-        {:ok, body <> skipped_note(root, path, glob)}
+        base = if body == "", do: "(no matches)", else: body
+        {:ok, base <> skipped_note(root, path, glob)}
     end
   end
 
@@ -401,6 +405,37 @@ defmodule CodingAgent.Core.Tools.Grep do
   # The success shapes never reach this function — each call site
   # matches them first, because exit 1 means opposite things there
   # (match vs error).
+  # `rg`'s own exit-2 diagnostic arrives as stderr merged into stdout.
+  # Map the common filesystem failures to a clean sentence and strip the
+  # `rg:` speaker prefix from anything else.
+  defp rg_failure(out, path) do
+    detail =
+      out
+      |> to_string()
+      |> String.trim()
+      |> String.split("\n", parts: 2)
+      |> hd()
+
+    cond do
+      detail == "" ->
+        "cannot search #{path}: search failed"
+
+      String.contains?(detail, "No such file or directory") or
+          String.contains?(detail, "os error 2") ->
+        "cannot search #{path}: No such file or directory"
+
+      String.contains?(detail, "Not a directory") ->
+        "cannot search #{path}: Not a directory"
+
+      String.contains?(detail, "Permission denied") ->
+        "cannot search #{path}: Permission denied"
+
+      true ->
+        detail = Regex.replace(~r/^\s*rg:\s*/u, detail, "")
+        "cannot search #{path}: #{String.slice(detail, 0, 500)}"
+    end
+  end
+
   @spec failure_reason(Exec.outcome(), String.t(), pos_integer()) :: String.t()
   defp failure_reason(outcome, subject, secs) do
     case outcome do

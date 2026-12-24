@@ -88,16 +88,20 @@ defmodule CodingAgent.Core.Tools.Glob do
       description:
         "Find files inside the session scope by glob pattern (e.g. " <>
           "\"lib/**/*.ex\", \"*.{ex,exs}\" or \"Makefile\"). Returns matching " <>
-          "paths sorted. Hidden and build/vendor directories are skipped — " <>
-          "name a hidden path (e.g. \".github/*\") to search it. " <>
-          "Use before grep/read_file to locate files.",
+          "paths sorted, or \"(no matches)\". Patterns are relative to the " <>
+          "sandbox root: absolute paths and `..` segments are rejected. Hidden " <>
+          "and build/vendor directories are skipped — name a hidden path " <>
+          "(e.g. \".github/*\") to search it. Use before grep/read_file to " <>
+          "locate files.",
       parameter_schema:
         Tools.repo_parameter(scope) ++
           [
             pattern: [
               type: :string,
               required: true,
-              doc: "Glob relative to the sandbox root, e.g. \"lib/**/*.ex\" or \"**/*.toml\""
+              doc:
+                "Glob relative to the sandbox root, e.g. \"lib/**/*.ex\" or " <>
+                  "\"**/*.toml\" (no absolute paths or `..`)"
             ]
           ],
       callback: fn args -> execute(scope, args) end
@@ -118,8 +122,28 @@ defmodule CodingAgent.Core.Tools.Glob do
     end
   end
 
-  defp validate(pattern) when is_binary(pattern) and pattern != "", do: :ok
+  defp validate(pattern) when is_binary(pattern) and pattern != "" do
+    cond do
+      Path.type(pattern) == :absolute ->
+        Tools.error(
+          "pattern must be relative to the sandbox root (absolute paths are not supported): " <>
+            inspect(pattern)
+        )
+
+      escape_pattern?(pattern) ->
+        Tools.error(
+          "pattern must stay inside the sandbox root (no `..` segments): " <>
+            inspect(pattern)
+        )
+
+      true ->
+        :ok
+    end
+  end
+
   defp validate(_), do: Tools.error("pattern must be a non-empty string")
+
+  defp escape_pattern?(pattern), do: ".." in String.split(pattern, "/")
 
   # -- fd delegation (ADR 016/030/032) -----------------------------------------
 

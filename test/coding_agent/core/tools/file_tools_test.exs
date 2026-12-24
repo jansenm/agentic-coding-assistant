@@ -52,6 +52,15 @@ defmodule CodingAgent.Core.Tools.FileToolsTest do
       tool = find_tool("list_dir", scope)
       {:error, msg} = ReqLLM.Tool.execute(tool, %{"path" => "does-not-exist"})
       assert msg =~ "cannot list"
+      assert msg =~ "does-not-exist"
+      refute msg =~ "ls:"
+    end
+
+    test "rejects a file path instead of printing an ambiguous bare name", %{scope: scope} do
+      tool = find_tool("list_dir", scope)
+      {:error, msg} = ReqLLM.Tool.execute(tool, %{"path" => "top.txt"})
+      assert msg =~ "top.txt"
+      assert msg =~ "is a file, not a directory"
     end
   end
 
@@ -75,10 +84,70 @@ defmodule CodingAgent.Core.Tools.FileToolsTest do
       assert msg =~ "256 KiB"
     end
 
-    test "reports a missing file with the program's message", %{scope: scope} do
+    test "reports a missing file with the tool's own message", %{scope: scope} do
       tool = find_tool("read_file", scope)
       {:error, msg} = ReqLLM.Tool.execute(tool, %{"path" => "nope.txt"})
       assert msg =~ "nope.txt"
+      assert msg =~ "No such file or directory"
+      refute msg =~ "cat:"
+    end
+
+    test "reports a directory without leaking the cat shell speaker", %{scope: scope} do
+      tool = find_tool("read_file", scope)
+      {:error, msg} = ReqLLM.Tool.execute(tool, %{"path" => "sub"})
+      assert msg =~ "sub"
+      assert msg =~ "Is a directory"
+      refute msg =~ "cat:"
+    end
+
+    test "rejects a binary file and names its type and size", %{scope: scope} do
+      png = <<0x89, "PNG\r\n\x1A\n", 0, 0, 0, 0>>
+      File.write!(Path.join(scope.root, "logo.png"), png)
+      tool = find_tool("read_file", scope)
+
+      {:error, msg} = ReqLLM.Tool.execute(tool, %{"path" => "logo.png"})
+      assert msg =~ "logo.png"
+      assert msg =~ "binary"
+      assert msg =~ "PNG image"
+      assert msg =~ "#{byte_size(png)} bytes"
+    end
+
+    test "rejects binary content reached through a line window too", %{scope: scope} do
+      png = <<0x89, "PNG\r\n\x1A\n", 0, 0, 0, 0>>
+      File.write!(Path.join(scope.root, "logo.png"), png)
+      tool = find_tool("read_file", scope)
+
+      {:error, msg} =
+        ReqLLM.Tool.execute(tool, %{"path" => "logo.png", "offset" => 1, "limit" => 1})
+
+      assert msg =~ "binary"
+      assert msg =~ "read_file only returns text"
+    end
+
+    test "a complete line window needs no navigation note", %{scope: scope} do
+      File.write!(Path.join(scope.root, "lines.txt"), Enum.map_join(1..10, "\n", &"L#{&1}"))
+      tool = find_tool("read_file", scope)
+
+      {:ok, win} =
+        ReqLLM.Tool.execute(tool, %{"path" => "lines.txt", "offset" => 1, "limit" => 50})
+
+      assert win =~ "L1"
+      assert win =~ "L10"
+      refute win =~ "[... lines"
+      refute win =~ "read on with offset"
+    end
+
+    test "an offset past the end is refused instead of inventing a backwards range", %{
+      scope: scope
+    } do
+      File.write!(Path.join(scope.root, "lines.txt"), Enum.map_join(1..10, "\n", &"L#{&1}"))
+      tool = find_tool("read_file", scope)
+
+      {:error, msg} =
+        ReqLLM.Tool.execute(tool, %{"path" => "lines.txt", "offset" => 900})
+
+      assert msg == "file has 10 lines; offset 900 is past the end"
+      refute msg =~ "lines 900-"
     end
 
     test "requires a non-empty path", %{scope: scope} do

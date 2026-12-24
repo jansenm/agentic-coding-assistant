@@ -40,8 +40,7 @@ defmodule CodingAgent.Core.Tools.SearchDelegationTest do
     "!bang.ex",
     "weird.[ex]s",
     "lib/./*.ex",
-    "**/",
-    "/lib/*.ex"
+    "**/"
   ]
 
   setup do
@@ -179,6 +178,21 @@ defmodule CodingAgent.Core.Tools.SearchDelegationTest do
       {:ok, out} = ReqLLM.Tool.execute(grep(s), %{"pattern" => "needle|nothing"})
       assert out =~ "needle"
     end
+
+    test "an empty result is an explicit sentinel, not an empty string", %{scope: s} do
+      {:ok, out} = ReqLLM.Tool.execute(grep(s), %{"pattern" => "definitely-absent-xyz"})
+      assert out == "(no matches)"
+    end
+
+    test "a missing search path names the tool, not ripgrep", %{scope: s} do
+      {:error, msg} =
+        ReqLLM.Tool.execute(grep(s), %{"pattern" => "needle", "path" => "does/not/exist"})
+
+      assert msg =~ "cannot search"
+      assert msg =~ "does/not/exist"
+      assert msg =~ "No such file or directory"
+      refute msg =~ "rg:"
+    end
   end
 
   describe "grep without ripgrep (ADR 030: required)" do
@@ -219,6 +233,15 @@ defmodule CodingAgent.Core.Tools.SearchDelegationTest do
 
       {:ok, out} = ReqLLM.Tool.execute(glob(s), %{"pattern" => "**/*"})
       refute out =~ "leak.txt"
+    end
+
+    test "absolute and parent-escaping patterns are refused, not answered empty", %{scope: s} do
+      for pattern <- ["/etc/*.conf", "../*.md", "lib/../*.ex"] do
+        {:error, msg} = ReqLLM.Tool.execute(glob(s), %{"pattern" => pattern})
+        assert msg =~ "pattern must"
+        assert msg =~ inspect(pattern)
+        refute msg =~ "no matches"
+      end
     end
   end
 

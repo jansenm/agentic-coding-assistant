@@ -24,7 +24,11 @@ fallback to another checkout. The single-sandbox compatibility bridge
 resolves an omitted ``repo`` to the only sandbox. Paths are bounded to that
 sandbox's root (ADR 030/051): the workspace root is visible read-only, the
 sandbox mounts the rest of the filesystem read-only, and only the target
-sandbox's checkout/git dirs can be writable according to policy.
+sandbox's checkout/git dirs can be writable according to policy. Relative
+paths resolve against the sandbox root; absolute paths are accepted by the
+path-taking tools where the sandbox profile exposes them. ``glob`` patterns
+are different: they are always relative to the sandbox root, and an absolute
+pattern or a ``..`` segment is refused rather than answered as "no matches".
 ``grep``/``glob`` are front ends to a **required** engine — ``rg`` for
 content, ``fd`` for filenames — so a missing binary is a named error naming
 the binary to install, not a silent fallback (ADR 030).
@@ -40,18 +44,24 @@ Read-only tools
      - What it does
    * - ``list_dir``
      - List a directory's entries (names, one per line; directories marked
-       with a trailing slash).
+       with a trailing slash). A file path is refused with "is a file, not a
+       directory".
    * - ``read_file``
-     - Read a text file. Files over 256 KiB are rejected; to read a large
-       file (or a spilled tool output named in a truncation note), pass
-       ``offset`` and ``limit``.
+     - Read a text file. Files over 256 KiB and binary files are rejected
+       (the error names the type and size); to read a large file (or a
+       spilled tool output named in a truncation note), pass ``offset`` and
+       ``limit``. A line window that covers the whole file carries no paging
+       note, and an ``offset`` past the end is an error.
    * - ``grep``
      - Search file contents by regular expression; returns
-       ``path:line: text``, skips binaries, bounded result count. Large
-       output spills to a readable file (ADR 038).
+       ``path:line: text``, skips binaries, bounded result count. An empty
+       result is printed as ``(no matches)`` so it cannot be confused with a
+       silent failure. Large output spills to a readable file (ADR 038).
    * - ``glob``
-     - Find files by glob pattern (``lib/**/*.ex``); hidden and
-       build/vendor directories are skipped.
+     - Find files by glob pattern relative to the sandbox root
+       (``lib/**/*.ex``); absolute patterns and ``..`` segments are refused.
+       Hidden and build/vendor directories are skipped; an empty result is
+       printed as ``(no matches)``.
    * - ``question``
      - Ask the human a question and wait for the answer (ADR 027). The
        session intercepts the call; available to every agent.

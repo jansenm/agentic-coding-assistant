@@ -36,17 +36,20 @@ defmodule CodingAgent.Core.Tools.ReadFile do
       name: "read_file",
       description:
         "Read a text file. Returns the file content; files larger than " <>
-          "256 KiB are rejected. To read a large file (or a spilled tool " <>
-          "output named in a truncation note), pass `offset` and `limit` " <>
-          "to read a line window instead — the whole-file cap does not " <>
-          "apply to a window.",
+          "256 KiB and binary files are rejected. To read a large file (or " <>
+          "a spilled tool output named in a truncation note), pass `offset` " <>
+          "and `limit` to read a line window instead — the whole-file cap " <>
+          "does not apply to a window.",
       parameter_schema:
         Tools.repo_parameter(scope) ++
           [
             path: [
               type: :string,
               required: true,
-              doc: "Path to read (relative paths resolve against the session sandbox root)"
+              doc:
+                "Path to read. Relative paths resolve against the session " <>
+                  "sandbox root; absolute paths are allowed where the sandbox " <>
+                  "profile exposes them."
             ],
             offset: [
               type: :integer,
@@ -88,8 +91,13 @@ defmodule CodingAgent.Core.Tools.ReadFile do
 
   defp whole(scope, path) do
     case Tools.FileExec.read(scope, path, @timeout_secs, @max_bytes) do
-      {:ok, content} -> {:ok, content}
-      {:error, message} -> Tools.error(message)
+      {:ok, content} ->
+        if binary_content?(content),
+          do: binary_error(path, content, nil),
+          else: {:ok, content}
+
+      {:error, message} ->
+        Tools.error(message)
     end
   end
 
@@ -102,13 +110,51 @@ defmodule CodingAgent.Core.Tools.ReadFile do
          {:ok, limit} <- positive(limit, "limit") do
       case Tools.FileExec.read_window(scope, path, offset, limit, @timeout_secs) do
         {:ok, content, total} ->
-          {:ok, content <> window_note(offset, limit, total)}
+          cond do
+            binary_content?(content) ->
+              binary_error(path, content, total)
+
+            offset > total ->
+              Tools.error("file has #{total} lines; offset #{offset} is past the end")
+
+            true ->
+              {:ok, content <> window_note(offset, limit, total)}
+          end
 
         {:error, message} ->
           Tools.error(message)
       end
     end
   end
+
+  # Text tools must not dump binary into the transcript: NUL bytes and
+  # invalid UTF-8 are both caught here (PNG bytes happened to be valid
+  # UTF-8? no — but NUL is the cheapest, unambiguous first check).
+  defp binary_content?(content) do
+    :binary.match(content, <<0>>) != :nomatch or not String.valid?(content)
+  end
+
+  defp binary_error(path, content, nil) do
+    Tools.error(
+      "#{path}: binary file (#{binary_type(content)}, #{byte_size(content)} bytes) — " <>
+        "read_file only returns text"
+    )
+  end
+
+  defp binary_error(path, _content, _total) do
+    Tools.error("#{path}: binary file — read_file only returns text")
+  end
+
+  defp binary_type(<<0x89, "PNG\r\n\x1A\n", _::binary>>), do: "PNG image"
+  defp binary_type(<<0xFF, 0xD8, 0xFF, _::binary>>), do: "JPEG image"
+  defp binary_type(<<"GIF87a", _::binary>>), do: "GIF image"
+  defp binary_type(<<"GIF89a", _::binary>>), do: "GIF image"
+  defp binary_type(<<"%PDF-", _::binary>>), do: "PDF document"
+  defp binary_type(<<"PK", 0x03, 0x04, _::binary>>), do: "ZIP archive"
+  defp binary_type(<<0x7F, "ELF", _::binary>>), do: "ELF binary"
+  defp binary_type(<<"SQLite format 3", 0, _::binary>>), do: "SQLite database"
+  defp binary_type(<<0x1F, 0x8B, _::binary>>), do: "gzip archive"
+  defp binary_type(_content), do: "binary data"
 
   defp positive(n, _name) when is_integer(n) and n > 0, do: {:ok, n}
 
@@ -122,15 +168,20 @@ defmodule CodingAgent.Core.Tools.ReadFile do
   defp positive(_n, name), do: Tools.error("#{name} must be a positive integer")
 
   # The paging footer: how much was shown and what remains, so the model
-  # can ask for the next window (ADR 038). A file with no lines at all
-  # gets a plain "empty" note rather than "lines 1-0 of 0".
-  defp window_note(_offset, _limit, 0), do: "\n[... file has no lines ...]"
+  # can ask for the next window (ADR 038). It only appears when the view
+  # is actually partial; a window that covers the whole file needs no
+  # navigation note (and must never invent a backwards range).
+  defp window_note(_offset, _limit, 0), do: ""
 
   defp window_note(offset, limit, total) when is_integer(total) do
     shown_end = min(offset + limit - 1, total)
 
-    more = if shown_end < total, do: "; read on with offset #{shown_end + 1}", else: ""
+    if offset == 1 and shown_end >= total do
+      ""
+    else
+      more = if shown_end < total, do: "; read on with offset #{shown_end + 1}", else: ""
 
-    "\n[... lines #{offset}-#{shown_end} of #{total}#{more} ...]"
+      "\n[... lines #{offset}-#{shown_end} of #{total}#{more} ...]"
+    end
   end
 end
