@@ -6,13 +6,15 @@ defmodule CodingAgent.UI.BreezeTui do
   @moduledoc """
   Breeze-native coding-agent TUI (ADR 056, phase 01 migration).
 
-  This is the product TUI (`mix tui` and the OTP release): inline-first
-  with completed entries written to terminal scrollback, a compact command
-  deck, status/stream preview and composer, and in-flow approval/overlay
-  cards. Plain Enter ALWAYS inserts a newline; Ctrl+Enter / Shift+Enter
-  send (configurable through `ui.toml` `[keys]`). Streaming deltas update
-  the live deck; tool results, info and errors land in scrollback.
-  Session/store/binding logic stays renderer-independent.
+  This is the product TUI (`mix tui` and the OTP release). The default
+  fixed-panel layout keeps the live sidebar on the left and renders the
+  transcript in a bounded right column above the command deck; `--inline`
+  selects the inline-scrollback layout for terminal-owned history. Plain
+  Enter ALWAYS inserts a newline; Ctrl+Enter / Shift+Enter send
+  (configurable through `ui.toml` `[keys]`). Streaming deltas update the
+  live deck; completed entries land in the transcript column (panel) or
+  terminal scrollback (inline). Session/store/binding logic stays
+  renderer-independent.
   """
 
   use Breeze.View
@@ -34,7 +36,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   @impl true
   def mount(opts, term) do
-    mode = Keyword.get(opts, :mode, :inline)
+    mode = Keyword.get(opts, :mode, :panel)
     test_mode? = Keyword.get(opts, :test_mode, false) in [true, "true"]
     keymap = Keyword.get(opts, :keymap) || Keymap.load()
     {session_id, state} = start_or_attach_session(opts, test_mode?)
@@ -191,24 +193,41 @@ defmodule CodingAgent.UI.BreezeTui do
         row_class:
           if(assigns.mode == :panel,
             do: "inline width-full height-full bg",
-            else: "inline width-full"
+            else: "inline width-full height-#{deck_height}"
           ),
-        main_class: if(assigns.mode == :panel, do: "width-full height-full", else: "width-full"),
+        main_class:
+          if(assigns.mode == :panel,
+            do: "width-full height-full",
+            else: "width-full height-#{deck_height}"
+          ),
         sidebar_class:
           if(assigns.mode == :panel,
             do: "width-36 height-full bg-panel padding-left-1 padding-right-1 overflow-hidden",
-            else: "width-36 bg-panel padding-left-1 padding-right-1 overflow-hidden"
+            else:
+              "width-36 height-#{deck_height} bg-panel padding-left-1 padding-right-1 overflow-hidden"
           ),
         root_class:
-          if(assigns.mode == :panel, do: "width-full height-full bg", else: "width-full"),
+          if(assigns.mode == :panel,
+            do: "width-full height-full bg",
+            else: "width-full height-#{deck_height}"
+          ),
         deck_class:
           if(assigns.mode == :panel,
             do: "width-full bg-panel padding-left-1 padding-right-1 height-#{deck_height}",
-            else: "width-full bg-panel padding-left-1 padding-right-1"
+            else: "width-full bg-panel padding-left-1 padding-right-1 height-#{deck_height}"
           ),
         transcript_height: transcript_height,
         sidebar_visible: sidebar_visible?,
-        sidebar_lines: if(sidebar_visible?, do: sidebar_lines(assigns), else: []),
+        sidebar_lines:
+          if(sidebar_visible?,
+            do:
+              assigns
+              |> sidebar_lines()
+              |> then(fn lines ->
+                if assigns.mode == :inline, do: Enum.take(lines, deck_height), else: lines
+              end),
+            else: []
+          ),
         header_text:
           BackBreeze.String.truncate(
             "#{assigns.title}  ·  #{assigns.workspace}  ·  #{assigns.agent} / #{assigns.model}",

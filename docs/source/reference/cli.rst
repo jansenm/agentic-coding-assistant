@@ -58,6 +58,9 @@ Options
    * - ``--workspace-manifest <path>``
      - Use this ``gitspace workspace manifest --json`` file as the session's
        workspace and sandbox list instead of resolving one automatically.
+   * - ``--inline``
+     - Use the inline-scrollback Breeze layout instead of the default fixed
+       panel (fixed sidebar on the left, transcript column on the right).
    * - ``--breeze``
      - Accepted as a no-op for compatibility; the Breeze-native TUI is the
        only UI.

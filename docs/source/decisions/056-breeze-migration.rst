@@ -78,7 +78,12 @@ Consequences
   inline scrollback applies it to output written after the toggle),
   `/sidebar` opens the session card overlay (identity, todos and active
   subagents; Breeze has no permanent sidebar), and `/debug` toggles a
-  diagnostics line in the deck. The composer threads the whole `ui.toml`
+  diagnostics line in the deck. Amendment 2026-12-24: the owner restored the
+  permanent sidebar panel, so the product now defaults to Breeze's fixed
+  panel layout (`screen: :fullscreen`, sidebar left, bounded transcript
+  column right) and hides the terminal cursor to leave only Breeze's composer
+  cursor. `--inline` keeps the inline-scrollback layout available. The
+  composer threads the whole `ui.toml`
   keymap through `ComposerImplicit`: send, editing actions
   (`insert_newline`, `backspace`, `delete`, `cursor_*`, `kill_*`) and view
   actions (`toggle_tool_output`, `switch_agent`,

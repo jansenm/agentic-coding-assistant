@@ -75,6 +75,8 @@ defmodule CodingAgent.CLI do
         workspace_manifest: :string,
         # service-mode runtime file override (tests / custom installs)
         runtime_file: :string,
+        # opt into the inline-scrollback renderer instead of the fixed panel
+        inline: :boolean,
         # accepted no-op from the opt-in migration period
         breeze: :boolean
       ],
@@ -137,7 +139,8 @@ defmodule CodingAgent.CLI do
               sandboxes: context.sandboxes,
               runtime_env: Map.get(context, :env, %{}),
               model: CodingAgent.Core.Config.model(snapshot),
-              agent: parsed[:agent] || "build"
+              agent: parsed[:agent] || "build",
+              mode: if(parsed[:inline], do: :inline, else: :panel)
             ]
             |> maybe_resume(parsed[:resume]),
             halt
@@ -229,19 +232,33 @@ defmodule CodingAgent.CLI do
   defp maybe_resume(opts, nil), do: opts
   defp maybe_resume(opts, id), do: Keyword.put(opts, :resume_id, id)
 
+  @doc false
+  @spec breeze_server_options(keyword(), (map(), term() -> {:stop, term()})) :: keyword()
+  def breeze_server_options(start_opts, quit) do
+    start_opts = Keyword.put_new(start_opts, :mode, :panel)
+    inline? = Keyword.get(start_opts, :mode) == :inline
+
+    screen_opts =
+      if inline?,
+        do: [screen: :inline, inline_height: :auto],
+        else: [screen: :fullscreen]
+
+    [
+      view: CodingAgent.UI.BreezeTui,
+      start_opts: start_opts,
+      global_keybindings: [{"F10", "Quit", quit}],
+      mouse: false,
+      # Breeze draws its own composer cursor; keeping the terminal cursor
+      # visible leaves a second, stale cursor at the inline origin.
+      hide_cursor: true
+    ] ++ screen_opts
+  end
+
   defp run_breeze(opts, halt) do
     quit = fn _event, term -> {:stop, term} end
 
     result =
-      Breeze.Server.run(
-        view: CodingAgent.UI.BreezeTui,
-        screen: :inline,
-        inline_height: :auto,
-        start_opts: opts,
-        global_keybindings: [{"F10", "Quit", quit}],
-        mouse: false,
-        hide_cursor: false
-      )
+      Breeze.Server.run(breeze_server_options(opts, quit))
 
     case result do
       :ok ->

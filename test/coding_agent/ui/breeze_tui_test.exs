@@ -375,6 +375,33 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute Breeze.Test.render_text!(session) =~ "tool line 8"
   end
 
+  test "panel mode confines the transcript to the right column and keeps the sidebar fixed" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+    transcript = Breeze.Test.element!(session, "transcript")
+
+    assert transcript.left == 36
+    assert transcript.width == 64
+    assert transcript.top == 1
+    assert transcript.height == 21
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:llm_message, "first log line"}})
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:llm_message, "second log line"}})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "first log line"
+    assert text =~ "second log line"
+    assert text =~ "workspace  breeze-tui"
+
+    after_entries = Breeze.Test.element!(session, "transcript")
+
+    assert {after_entries.left, after_entries.top, after_entries.width, after_entries.height} ==
+             {transcript.left, transcript.top, transcript.width, transcript.height}
+  end
+
   test "sidebar panel is visible by default and /sidebar toggles it" do
     {session, sid} = start_breeze()
     text = Breeze.Test.render_text!(session)
@@ -1180,6 +1207,58 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.render_text!(session) =~ "Repeated call detected"
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "n")
     assert Breeze.Test.metadata(session).assigns.doom_prompt == nil
+  end
+
+  test "fullscreen panel hides the terminal cursor and places Breeze's cursor in the composer" do
+    root = CodingAgent.TestScope.root!("breeze-panel-cursor")
+    root = CodingAgent.TestScope.declare_window!(root)
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+    sid = "breeze-panel-cursor-#{System.unique_integer([:positive])}"
+
+    sink = self()
+    reader = make_ref()
+    size = %{width: 100, height: 30}
+    adapter = %{sink: sink, reader: reader, size: size}
+
+    terminal = %Termite.Terminal{
+      adapter: {CodingAgent.UI.BreezeTui.FakeTerminal, adapter},
+      reader: reader,
+      size: size
+    }
+
+    opts =
+      CodingAgent.CLI.breeze_server_options(
+        [
+          mode: :panel,
+          session_id: sid,
+          workspace: workspace,
+          sandboxes: [sandbox],
+          model: "openai:gpt-4o",
+          agent: "build",
+          test_mode: true
+        ],
+        fn _event, term -> {:stop, term} end
+      )
+
+    {:ok, pid} = Breeze.Server.start_link(opts ++ [terminal: terminal])
+
+    on_exit(fn ->
+      Breeze.Server.stop(pid)
+      Session.stop(sid)
+    end)
+
+    output = collect_until("", "Message the agent", 2_000)
+    assert output =~ "\e[?25l"
+
+    flush_terminal()
+    send(pid, {reader, {:data, "abc"}})
+    typed = collect_until("", "abc", 2_000)
+
+    # The composer starts at row 26 in a 100x30 panel; the cursor overlay
+    # must stay there instead of drifting to the top of the live region.
+    assert typed =~ ~r/\e\[26;\d+H\e\[48;5;/
+    refute typed =~ ~r/\e\[1;\d+H\e\[48;5;/
   end
 
   test "inline subagent reopen does not duplicate scrollback entries" do
