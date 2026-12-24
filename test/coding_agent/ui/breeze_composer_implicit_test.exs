@@ -20,11 +20,12 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicitTest do
     state
   end
 
-  defp state_with_keymap(keymap) do
+  defp state_with_keymap(keymap, value \\ "", cursor \\ nil) do
     attrs = %{
       :"composer-send" => Keymap.spec(keymap, :send_input),
       :"composer-keymap" => keymap,
-      :"textarea-value" => "",
+      :"textarea-value" => value,
+      :"textarea-cursor" => cursor,
       :"textarea-submit-on-enter" => true,
       :"br-submit" => true
     }
@@ -73,6 +74,90 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicitTest do
     state = state_with_keymap(keymap)
 
     assert {{:change, {:key_action, :toggle_tool_output}}, _state} =
+             ComposerImplicit.handle_event(:input, %{"key" => "y", "ctrlKey" => true}, state)
+  end
+
+  test "editing actions execute through the keymap" do
+    state = state_with_keymap(Keymap.defaults(), "abc")
+
+    assert {{:change, %{value: "ab", cursor: 2}}, _} =
+             ComposerImplicit.handle_event(:input, %{"key" => "Backspace"}, state)
+
+    assert {{:change, %{value: "abc\n", cursor: 4}}, _} =
+             ComposerImplicit.handle_event(:input, %{"key" => "Enter"}, state)
+
+    assert {:noreply, left} =
+             ComposerImplicit.handle_event(:input, %{"key" => "ArrowLeft"}, state)
+
+    assert left.cursor == 2
+
+    assert {:noreply, home} =
+             ComposerImplicit.handle_event(:input, %{"key" => "Home"}, state)
+
+    assert home.cursor == 0
+
+    state = state_with_keymap(Keymap.defaults(), "abc", 1)
+
+    assert {{:change, %{value: "ac", cursor: 1}}, _} =
+             ComposerImplicit.handle_event(:input, %{"key" => "Delete"}, state)
+
+    state = state_with_keymap(Keymap.defaults(), "abc\ndef", 1)
+
+    assert {{:change, %{value: "a\ndef", cursor: 1}}, _} =
+             ComposerImplicit.handle_event(:input, %{"key" => "k", "ctrlKey" => true}, state)
+
+    state = state_with_keymap(Keymap.defaults(), "abc\ndef", 5)
+
+    assert {{:change, %{value: "abc\n", cursor: 4}}, _} =
+             ComposerImplicit.handle_event(:input, %{"key" => "u", "ctrlKey" => true}, state)
+
+    state = state_with_keymap(Keymap.defaults(), "hello world")
+
+    assert {{:change, %{value: "hello", cursor: 5}}, _} =
+             ComposerImplicit.handle_event(:input, %{"key" => "w", "ctrlKey" => true}, state)
+  end
+
+  test "editing and send overrides replace the Breeze defaults" do
+    {keymap, []} =
+      Keymap.merge(Keymap.defaults(), %{
+        "insert_newline" => "ctrl-j",
+        "cursor_left" => "ctrl-g",
+        "kill_word" => "ctrl-y"
+      })
+
+    state = state_with_keymap(keymap, "abc")
+
+    # ArrowLeft was removed from cursor_left: it is consumed as unbound and
+    # cannot fall through to Breeze's hardcoded textarea binding.
+    assert {:noreply, same, consumed: true} =
+             ComposerImplicit.handle_event(:input, %{"key" => "ArrowLeft"}, state)
+
+    assert same.cursor == 3
+
+    # ctrl-g is now cursor_left.
+    assert {:noreply, moved} =
+             ComposerImplicit.handle_event(:input, %{"key" => "g", "ctrlKey" => true}, state)
+
+    assert moved.cursor == 2
+
+    # Enter no longer inserts a newline; ctrl-j does.
+    assert {:noreply, unmoved, consumed: true} =
+             ComposerImplicit.handle_event(:input, %{"key" => "Enter"}, state)
+
+    assert unmoved.value == "abc"
+
+    assert {{:change, %{value: "abc\n"}}, _} =
+             ComposerImplicit.handle_event(:input, %{"key" => "j", "ctrlKey" => true}, state)
+
+    # ctrl-w is unbound after the override and swallowed; ctrl-y kills a word.
+    assert {:noreply, same_word, consumed: true} =
+             ComposerImplicit.handle_event(:input, %{"key" => "w", "ctrlKey" => true}, state)
+
+    assert same_word.value == "abc"
+
+    state = state_with_keymap(keymap, "hello world")
+
+    assert {{:change, %{value: "hello", cursor: 5}}, _} =
              ComposerImplicit.handle_event(:input, %{"key" => "y", "ctrlKey" => true}, state)
   end
 

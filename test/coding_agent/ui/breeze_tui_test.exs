@@ -248,6 +248,40 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.metadata(session).assigns.model == "openai:gpt-4o"
   end
 
+  test "composer honors editing overrides from the keymap" do
+    {keymap, []} =
+      CodingAgent.UI.Keymap.merge(CodingAgent.UI.Keymap.defaults(), %{
+        "insert_newline" => "ctrl-j",
+        "kill_word" => "ctrl-y"
+      })
+
+    {session, _sid} = start_breeze(keymap: keymap)
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "hello world")
+
+    # Plain Enter no longer inserts a newline under the override.
+    assert {:noreply, "composer", _} = Breeze.Test.input(session, "Enter")
+    assert Breeze.Test.metadata(session).assigns.composer == "hello world"
+
+    # ctrl-j is the configured newline binding.
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "j", "ctrlKey" => true})
+
+    assert Breeze.Test.metadata(session).assigns.composer == "hello world\n"
+
+    # Kill-word override ctrl-y works; ctrl-w is swallowed and changes nothing.
+    assert {:noreply, "composer", _} =
+             Breeze.Test.input(session, %{"key" => "w", "ctrlKey" => true})
+
+    assert Breeze.Test.metadata(session).assigns.composer == "hello world\n"
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "y", "ctrlKey" => true})
+
+    assert Breeze.Test.metadata(session).assigns.composer == "hello"
+  end
+
   test "/ opens the command palette, filters and runs a command" do
     {session, _sid} = start_breeze()
     Breeze.Test.render_text!(session)
@@ -281,6 +315,23 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert meta.command_popup == nil
     assert meta.composer == "/xyz"
     assert Breeze.Test.focused(session) == "composer"
+  end
+
+  test "/debug via the slash palette leaves the composer focused" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "overlay", true} = type(session, "/")
+    assert {:noreply, "overlay", true} = type(session, "debug")
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.debug_visible? == true
+    assert Breeze.Test.focused(session) == "composer"
+    assert Breeze.Test.render_text!(session) =~ "debug ·"
+
+    assert {:noreply, "composer", true} = type(session, "x")
+    assert Breeze.Test.metadata(session).assigns.composer == "x"
   end
 
   test "/tools toggles compact and expanded tool output" do

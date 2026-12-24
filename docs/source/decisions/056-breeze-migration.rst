@@ -78,12 +78,19 @@ Consequences
   inline scrollback applies it to output written after the toggle),
   `/sidebar` opens the session card overlay (identity, todos and active
   subagents; Breeze has no permanent sidebar), and `/debug` toggles a
-  diagnostics line in the deck. The composer now threads the whole
-  `ui.toml` keymap through `ComposerImplicit`, so non-editing actions
-  (`toggle_tool_output`, `switch_agent`, `history_prev`/`history_next`,
-  `interrupt`, `abort`) and custom bindings are honored; Esc keeps the
-  ExRatatui double-press semantics for stop/quit, and sent prompts feed a
-  recall history. The `/sessions` picker is a session manager now: live
+  diagnostics line in the deck. The composer threads the whole `ui.toml`
+  keymap through `ComposerImplicit`: send, editing actions
+  (`insert_newline`, `backspace`, `delete`, `cursor_*`, `kill_*`) and view
+  actions (`toggle_tool_output`, `switch_agent`,
+  `history_prev`/`history_next`, `interrupt`, `abort`) are executed from
+  the keymap; editing overrides replace Breeze's hardcoded textarea keys
+  (unbound non-printable keys are consumed so Breeze's implicit is not a
+  second authority), and a coverage test pins every default action to an
+  owner. `scroll_up`/`scroll_down` are documented as terminal-owned
+  scrollback actions in the inline view. Esc keeps the double-press
+  semantics for stop/quit, and sent prompts feed a recall history. The
+  single-question rendering crash (`progress` nil with one question) is
+  fixed. The `/sessions` picker is a session manager now: live
   metadata filtering (`/`), workspace/all-store scope (`a`), switch on
   Enter, new session (`n`), Markdown/JSON export (`e`/`E`), rename (`r`)
   and confirmed delete (`d` then `y`; the active session is protected and
@@ -96,4 +103,9 @@ Consequences
   and config, and `mix release` with `include_erts: true` is the release.
   `mix tui` (and the OTP release) now start the Breeze-native TUI directly;
   `--breeze`/`CODING_AGENT_UI=breeze` remain accepted as no-ops from the
-  opt-in period. ADR 012, 035 and 048 are superseded by this record.
+  opt-in period. The generated release start script is patched at assemble
+  time to forward `bin/coding_agent start <args>` after `--` as plain args;
+  `CLI.run/2` strips the release markers (`--no-halt`, `--`) so
+  `--resume`/`--store`/`--agent`/`--workspace-manifest` and the initial
+  prompt reach the release CLI as documented. ADR 012, 035 and 048 are
+  superseded by this record.

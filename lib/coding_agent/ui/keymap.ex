@@ -105,9 +105,9 @@ defmodule CodingAgent.UI.Keymap do
     %{
       send_input: [key(:enter, :ctrl), key(:enter, :shift), key(:enter, :alt)],
       insert_newline: [key(:enter), key(:ctrl_j)],
-      # editing actions, performed by UI.Editor (ADR 021). Named (not
-      # left unbound) so each has exactly one owner and the coverage
-      # tripwire sees them.
+      # editing actions: executed by the Breeze composer implicit through
+      # TextEditor (ADR 056); overrides replace Breeze's built-in textarea
+      # bindings. Named so the coverage tripwire sees them.
       backspace: [key(:backspace)],
       delete: [key(:delete)],
       cursor_home: [key(:ctrl_a), key(:home)],
@@ -121,6 +121,10 @@ defmodule CodingAgent.UI.Keymap do
       kill_line: [key(:ctrl_u)],
       history_prev: [key(:ctrl_p), key(:arrow_up, :ctrl)],
       history_next: [key(:ctrl_n), key(:arrow_down, :ctrl)],
+      # Reserved for terminal scrollback in the default inline Breeze view:
+      # the transcript lives in terminal scrollback, so use the terminal's
+      # own scrolling keys (e.g. Shift+PageUp). Kept as named defaults for
+      # compatibility and fullscreen components; the app does not consume them.
       scroll_up: [key(:page_up)],
       scroll_down: [key(:page_down)],
       # tool-output toggle: ctrl-t ('t' must stay free for text input;

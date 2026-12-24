@@ -101,9 +101,10 @@ BEAM and the only NIF is the host-built `exqlite` SQLite driver; there is no
 Burrito wrapper and no Rust/`ex_ratatui` toolchain. Run the release through
 `bin/coding_agent start`; it starts the Breeze TUI from the application
 callback. Arguments arrive through `:init.get_plain_arguments/0`
-(`config/runtime.exs` sets `:run_cli` for `:prod` only), so `--resume`,
-`--store`, `--agent`, `--workspace-manifest` and an initial prompt work the
-same as in `mix tui`. For diagnostics use the release's own
+(`config/runtime.exs` sets `:run_cli` for `:prod` only); the generated start
+script is patched at assemble time to forward `start <args>` and `CLI.run/2`
+strips its `--no-halt`/`--` markers, so `--resume`, `--store`, `--agent`,
+`--workspace-manifest` and an initial prompt work the same as in `mix tui`. For diagnostics use the release's own
 `bin/coding_agent eval …` rather than a wrapper.
 
 ## Feedback from the agent (wanted)

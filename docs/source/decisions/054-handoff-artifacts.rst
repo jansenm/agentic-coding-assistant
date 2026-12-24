@@ -72,7 +72,10 @@ reservation back to ``reviewed``. The reservation carries a lease
 (``updated_at``, default 15 minutes): an expired ``delivering`` row is
 recovered to ``reviewed`` by ``Store.recover_stale_handoffs/2`` (called by
 the reaper) and taken over by the next ``reserve_handoff/1``, so a process
-crash cannot wedge the artifact forever. It resolves the target like
+crash cannot wedge the artifact forever. The reservation's ``updated_at``
+is its fencing token: ``complete_handoff/5`` and ``release_handoff/2`` only
+accept the current token and reject a late completion/release from an
+expired or taken-over reservation with ``{:error, :stale_reservation}``. It resolves the target like
 Move/Fork (explicit workspace/sandboxes, target map, manifest or manifest
 path, no resolver auto-detection/fallback), validates the target
 workspace/sandbox shape/members and target project (when

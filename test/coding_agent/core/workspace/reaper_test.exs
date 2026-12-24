@@ -301,11 +301,17 @@ defmodule CodingAgent.Core.Workspace.ReaperTest do
 
     t0 = ~U[2026-01-01 00:00:00Z]
 
-    assert Reaper.run(
-             now: t0,
-             grace_ms: 0,
-             live?: fn _ -> raise "registry unavailable" end
-           ) == %{sessions: 0, handoffs: 0, pending: 0}
+    log =
+      capture_log(fn ->
+        assert Reaper.run(
+                 now: t0,
+                 grace_ms: 0,
+                 live?: fn _ -> raise "registry unavailable" end
+               ) == %{sessions: 0, handoffs: 0, pending: 0}
+      end)
+
+    assert log =~
+             "workspace reaper: session liveness lookup unavailable; skipping destructive pass"
 
     assert {:ok, _} = Store.load(id)
     assert {:ok, _} = Handoff.get(artifact.id)

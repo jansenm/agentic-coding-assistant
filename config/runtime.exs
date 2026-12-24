@@ -4,7 +4,7 @@
 
 import Config
 
-# The two entry points to the TUI (ADR 048).
+# The two entry points to the TUI (ADR 056).
 #
 # A release boots through `CodingAgent.Application.start/2` and has no
 # `mix tui`, so the application starts the CLI itself. `:prod` is the

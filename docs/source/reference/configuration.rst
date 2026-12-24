@@ -257,7 +257,15 @@ built-in default. They are listed here so the surface is complete.
    * - ``[keys]``
      - table
      - Keymap overrides: action name to a key chord. Merged over the
-       built-in keymap (ADR 011).
+       built-in keymap (ADR 011); ``/keymaps`` shows the effective bindings.
+       In the Breeze composer, ``send_input``, all editing actions
+       (``insert_newline``, ``backspace``, ``delete``, ``cursor_*`` and
+       ``kill_*``) and the view actions (``toggle_tool_output``,
+       ``switch_agent``, ``history_prev``/``history_next``, ``interrupt``,
+       ``abort``) are executed from this keymap. ``scroll_up``/``scroll_down``
+       are reserved for terminal scrollback in the default inline Breeze
+       view (use the terminal's own scrollback keys, e.g. Shift+PageUp); the
+       app does not consume them.
 
 ``permissions.toml`` keys
 -------------------------

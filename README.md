@@ -10,9 +10,10 @@ An agentic coding assistant for the terminal — trustworthy, lightweight,
 compilable from source.
 
 > **Status: alpha.** The core is in place and the project is developing
-> itself with it (the dogfood milestone is met), but there is no release,
-> no compatibility promise and no Hex package. The internal app name is
-> `coding_agent`; the display name is still deferred ([ADR 009](docs/source/decisions/009-naming.rst)).
+> itself with it (the dogfood milestone is met), but there is no published
+> distribution or compatibility promise and no Hex package; the OTP release
+> is built locally from source. The internal app name is `coding_agent`;
+> the display name is still deferred ([ADR 009](docs/source/decisions/009-naming.rst)).
 > Phases and open work: [ROADMAP.md](ROADMAP.md) and [TODO.md](TODO.md).
 
 ## What it is

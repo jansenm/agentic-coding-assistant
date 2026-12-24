@@ -746,57 +746,102 @@ defmodule CodingAgent.Core.Session.Store do
     end)
   end
 
-  @doc "Rolls back an unfinished delivery reservation."
-  @spec release_handoff(String.t()) :: :ok | {:error, term()}
-  def release_handoff(id) when is_binary(id) do
+  @doc """
+  Rolls back an unfinished delivery reservation only if it is still the
+  reservation identified by `reservation_at` (the `updated_at` token
+  returned by `reserve_handoff/1`).
+  """
+  @spec release_handoff(String.t(), DateTime.t()) :: :ok | {:error, term()}
+  def release_handoff(id, %DateTime{} = reservation_at) when is_binary(id) do
+    reservation_ms = to_ms(reservation_at)
+
     with_db(fn db ->
-      exec(
-        db,
-        """
-        UPDATE handoffs
-        SET status = 'reviewed'
-        WHERE id = ? AND status = 'delivering' AND delivered_session_id IS NULL
-        """,
-        [id]
-      )
+      sql = """
+      UPDATE handoffs
+      SET status = 'reviewed', updated_at = ?
+      WHERE id = ? AND status = 'delivering' AND delivered_session_id IS NULL
+        AND updated_at = ?
+      """
+
+      case exec_with_changes(db, sql, [now_ms(), id, reservation_ms]) do
+        {:ok, 1} -> :ok
+        {:ok, 0} -> handoff_reservation_conflict(db, id, reservation_ms)
+        {:error, reason} -> {:error, reason}
+      end
     end)
   end
 
   @doc """
-  Completes a reserved delivery: marks it delivered with the target workspace
-  root and returns the status to `reviewed`. Fails if the reservation is gone.
+  Completes the current reserved delivery: marks it delivered with the target
+  workspace root and returns the status to `reviewed`. `reservation_at` is the
+  fencing token returned by `reserve_handoff/1`; a late completion from an
+  expired/taken-over reservation is rejected with `{:error, :stale_reservation}`
+  and cannot overwrite the newer reservation or delivered marker.
   """
-  @spec complete_handoff(String.t(), String.t(), String.t() | nil, DateTime.t()) ::
-          :ok | {:error, term()}
-  def complete_handoff(id, session_id, target_root, now \\ DateTime.utc_now())
+  @spec complete_handoff(
+          String.t(),
+          String.t(),
+          String.t() | nil,
+          DateTime.t(),
+          DateTime.t()
+        ) :: :ok | {:error, term()}
+  def complete_handoff(
+        id,
+        session_id,
+        target_root,
+        %DateTime{} = reservation_at,
+        now \\ DateTime.utc_now()
+      )
       when is_binary(id) and is_binary(session_id) do
+    reservation_ms = to_ms(reservation_at)
+
     with_db(fn db ->
-      case fetch_one(db, "SELECT status, delivered_session_id FROM handoffs WHERE id = ?", [id]) do
-        {:ok, nil} ->
-          {:error, :enoent}
+      sql = """
+      UPDATE handoffs
+      SET status = 'reviewed', delivered_session_id = ?,
+          target_workspace_root = ?, updated_at = ?
+      WHERE id = ? AND status = 'delivering' AND delivered_session_id IS NULL
+        AND updated_at = ?
+      """
 
-        {:ok, ["delivering", nil]} ->
-          exec(
-            db,
-            """
-            UPDATE handoffs
-            SET status = 'reviewed', delivered_session_id = ?,
-                target_workspace_root = ?, updated_at = ?
-            WHERE id = ? AND status = 'delivering' AND delivered_session_id IS NULL
-            """,
-            [session_id, target_root, to_ms(now), id]
-          )
+      params = [session_id, target_root, to_ms(now), id, reservation_ms]
 
-        {:ok, [_status, delivered]} when is_binary(delivered) and delivered != "" ->
-          {:error, :already_delivered}
-
-        {:ok, _} ->
-          {:error, :not_reserved}
-
-        {:error, reason} ->
-          {:error, reason}
+      case exec_with_changes(db, sql, params) do
+        {:ok, 1} -> :ok
+        {:ok, 0} -> handoff_reservation_conflict(db, id, reservation_ms)
+        {:error, reason} -> {:error, reason}
       end
     end)
+  end
+
+  defp handoff_reservation_conflict(db, id, reservation_ms) do
+    case fetch_one(
+           db,
+           "SELECT status, delivered_session_id, updated_at FROM handoffs WHERE id = ?",
+           [id]
+         ) do
+      {:ok, nil} ->
+        {:error, :enoent}
+
+      {:ok, [_status, delivered, _updated]}
+      when is_binary(delivered) and delivered != "" ->
+        {:error, :already_delivered}
+
+      {:ok, ["delivering", _delivered, ^reservation_ms]} ->
+        {:error, :not_reserved}
+
+      {:ok, ["delivering", _delivered, _updated]} ->
+        {:error, :stale_reservation}
+
+      {:ok, [status, _delivered, _updated]} ->
+        case decode_handoff_status(status) do
+          {:ok, _atom} -> {:error, :not_reserved}
+          {:error, _} -> {:error, :corrupt_handoff}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   @doc "Loads one handoff artifact, fail-closed on missing/corrupt rows."

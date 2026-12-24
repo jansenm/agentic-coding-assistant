@@ -8,20 +8,25 @@ defmodule CodingAgent.Core.Session.AgentWiringTest do
   alias CodingAgent.Core.Permissions
   alias CodingAgent.Core.Session
 
-  @tmp_root System.tmp_dir!() |> Path.join("agent-wiring-#{System.unique_integer([:positive])}")
-
   setup do
-    File.rm_rf!(@tmp_root)
-    File.mkdir_p!(@tmp_root)
-    on_exit(fn -> File.rm_rf!(@tmp_root) end)
+    root = CodingAgent.TestScope.root!("agent-wiring")
+    Process.put(:agent_wiring_root, root)
     :ok
+  end
+
+  defp root do
+    Process.get(:agent_wiring_root) ||
+      raise "agent wiring test root missing (setup did not run)"
   end
 
   defp start(id, opts) do
     {:ok, _} =
       CodingAgent.Core.Session.Supervisor.start_session(
-        Keyword.merge([id: id, scope_root: @tmp_root, test_mode: true], opts)
+        Keyword.merge([id: id, scope_root: root(), test_mode: true], opts)
       )
+
+    on_exit(fn -> Session.stop(id) end)
+    :ok
   end
 
   test "no :agent keeps the pre-agent behaviour (nil agent, default policy)" do
@@ -63,7 +68,7 @@ defmodule CodingAgent.Core.Session.AgentWiringTest do
     start("wiring-plan-tools", agent: "plan")
     {:ok, state} = Session.state("wiring-plan-tools")
 
-    tools = CodingAgent.Core.Tools.all(%{root: @tmp_root})
+    tools = CodingAgent.Core.Tools.all(%{root: root()})
     disabled = Permissions.disabled(state.policy)
     visible = Enum.reject(tools, &(&1.name in disabled))
     names = Enum.map(visible, & &1.name)
@@ -95,7 +100,7 @@ defmodule CodingAgent.Core.Session.AgentWiringTest do
     assert {:error, _} =
              CodingAgent.Core.Session.Supervisor.start_session(
                id: "wiring-bogus",
-               scope_root: @tmp_root,
+               scope_root: root(),
                test_mode: true,
                agent: "does-not-exist"
              )
@@ -110,7 +115,7 @@ defmodule CodingAgent.Core.Session.AgentWiringTest do
       assert {:error, {%ArgumentError{message: message}, _stacktrace}} =
                CodingAgent.Core.Session.Supervisor.start_session(
                  id: "wiring-unselectable-#{name}",
-                 scope_root: @tmp_root,
+                 scope_root: root(),
                  test_mode: true,
                  agent: name
                )
@@ -376,14 +381,15 @@ defmodule CodingAgent.Core.Session.AgentWiringTest do
     end
 
     test "a config.toml reasoning_effort reaches both the state and the wire (ADR 029)" do
-      File.mkdir_p!(Path.join(@tmp_root, ".coding-agent"))
+      root = root()
+      File.mkdir_p!(Path.join(root, ".coding-agent"))
 
       File.write!(
-        Path.join(@tmp_root, ".coding-agent/config.toml"),
+        Path.join(root, ".coding-agent/config.toml"),
         ~s(reasoning_effort = "low")
       )
 
-      on_exit(fn -> File.rm_rf!(Path.join(@tmp_root, ".coding-agent")) end)
+      on_exit(fn -> File.rm_rf!(Path.join(root, ".coding-agent")) end)
 
       start("wire-effort-cfg", model: "ollama:qwen3")
       {:ok, s} = Session.state("wire-effort-cfg")
@@ -435,14 +441,15 @@ defmodule CodingAgent.Core.Session.AgentWiringTest do
     end
 
     test "a policy entry that asks reaches the block through the gate's decision path" do
-      File.mkdir_p!(Path.join(@tmp_root, ".coding-agent"))
+      root = root()
+      File.mkdir_p!(Path.join(root, ".coding-agent"))
 
       File.write!(
-        Path.join(@tmp_root, ".coding-agent/permissions.toml"),
+        Path.join(root, ".coding-agent/permissions.toml"),
         "[permissions.git]\n\"*\" = \"ask\"\n"
       )
 
-      on_exit(fn -> File.rm_rf!(Path.join(@tmp_root, ".coding-agent")) end)
+      on_exit(fn -> File.rm_rf!(Path.join(root, ".coding-agent")) end)
 
       start("wire-cap-ask", [])
       {:ok, s} = Session.state("wire-cap-ask")

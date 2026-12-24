@@ -297,27 +297,29 @@ defmodule CodingAgent.Core.Handoff do
     opts = Keyword.put(opts, :id, new_id)
 
     with {:ok, artifact} <- reserve_artifact(id) do
+      reservation = artifact.updated_at
+
       case ensure_new_session_id(new_id) do
         :ok ->
-          case deliver_reserved(artifact, opts) do
+          case deliver_reserved(artifact, reservation, opts) do
             {:ok, live} ->
               {:ok, live}
 
             {:error, reason} ->
-              _ = Store.release_handoff(id)
+              _ = Store.release_handoff(id, reservation)
               {:error, reason}
           end
 
         {:error, reason} ->
-          _ = Store.release_handoff(id)
+          _ = Store.release_handoff(id, reservation)
           {:error, reason}
       end
     end
   end
 
-  defp deliver_reserved(artifact, opts) do
+  defp deliver_reserved(artifact, reservation, opts) do
     with {:ok, state, meta} <- Transition.handoff(artifact, opts) do
-      persist_and_start(state, artifact, meta, opts)
+      persist_and_start(state, artifact, meta, opts, reservation)
     end
   end
 
@@ -432,7 +434,7 @@ defmodule CodingAgent.Core.Handoff do
     end
   end
 
-  defp persist_and_start(state, artifact, meta, opts) do
+  defp persist_and_start(state, artifact, meta, opts, reservation) do
     {result, started_pid} =
       try do
         case Store.save(state) do
@@ -442,7 +444,7 @@ defmodule CodingAgent.Core.Handoff do
                    interactive: Keyword.get(opts, :interactive, false)
                  ) do
               {:ok, pid} ->
-                case finish_handoff(state.id, artifact, meta) do
+                case finish_handoff(state.id, artifact, meta, reservation) do
                   {:ok, live} -> {{:ok, live}, pid}
                   {:error, reason} -> {{:error, reason}, pid}
                 end
@@ -470,7 +472,7 @@ defmodule CodingAgent.Core.Handoff do
     end
   end
 
-  defp finish_handoff(session_id, artifact, meta) do
+  defp finish_handoff(session_id, artifact, meta, reservation) do
     with {:ok, live} <- Session.state(session_id),
          :ok <- Store.save(live),
          :ok <-
@@ -484,7 +486,7 @@ defmodule CodingAgent.Core.Handoff do
                target_project: meta.project
              }
            ),
-         {:ok, _updated} <- mark_delivered(artifact, session_id, meta) do
+         {:ok, _updated} <- mark_delivered(artifact, session_id, meta, reservation) do
       {:ok, live}
     end
   rescue
@@ -493,10 +495,10 @@ defmodule CodingAgent.Core.Handoff do
     kind, reason -> {:error, {:handoff_failed, {kind, reason}}}
   end
 
-  defp mark_delivered(artifact, session_id, meta) do
+  defp mark_delivered(artifact, session_id, meta, reservation) do
     now = DateTime.utc_now()
 
-    case Store.complete_handoff(artifact.id, session_id, meta.workspace_root, now) do
+    case Store.complete_handoff(artifact.id, session_id, meta.workspace_root, reservation, now) do
       :ok ->
         {:ok,
          %{

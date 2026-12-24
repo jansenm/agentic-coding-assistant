@@ -32,7 +32,10 @@ defmodule CodingAgent.MixProject do
   defp releases do
     [
       coding_agent: [
-        include_erts: true
+        include_erts: true,
+        # Mix's generated start script drops args after `start`; forward
+        # them as plain args so the release accepts the CLI flags/prompt.
+        steps: [:assemble, &CodingAgent.Release.patch_release_start/1]
       ]
     ]
   end

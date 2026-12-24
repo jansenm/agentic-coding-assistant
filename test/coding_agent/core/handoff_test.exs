@@ -770,7 +770,13 @@ defmodule CodingAgent.Core.HandoffTest do
     assert still_delivering.content == reviewed.content
     assert still_delivering.title == "CAS original"
 
-    assert :ok = Store.complete_handoff(reviewed.id, "cas-delivered-session", "/tmp/cas-target")
+    assert :ok =
+             Store.complete_handoff(
+               reviewed.id,
+               "cas-delivered-session",
+               "/tmp/cas-target",
+               reserved.updated_at
+             )
 
     assert {:error, :already_delivered} =
              Store.update_handoff(%{stale | content: "stale after delivery"})
@@ -840,6 +846,58 @@ defmodule CodingAgent.Core.HandoffTest do
     assert {:ok, final} = Handoff.get(reviewed.id)
     assert final.status == :reviewed
     assert final.delivered_session_id == delivered.id
+  end
+
+  test "lease fencing rejects late complete/release from an expired delivery" do
+    source = workspace_fixture("handoff-fence-source", "source")
+    source_id = "handoff-fence-source-#{System.unique_integer([:positive])}"
+    start_session(source_id, source.workspace, source.sandboxes)
+
+    reviewed =
+      fixture_reviewed_artifact(source_id,
+        title: "Fenced delivery",
+        target_project: "target",
+        content: "# Handoff\n\n## Goal / Task\nFENCED\n"
+      )
+
+    t0 = DateTime.utc_now()
+    {:ok, reservation_a} = Store.reserve_handoff(reviewed.id, t0, 60_000)
+    assert reservation_a.status == :delivering
+
+    t1 = DateTime.add(t0, 61, :second)
+    {:ok, reservation_b} = Store.reserve_handoff(reviewed.id, t1, 60_000)
+    assert reservation_b.status == :delivering
+    assert DateTime.compare(reservation_b.updated_at, reservation_a.updated_at) == :gt
+
+    # Delivery A wakes up late with its old fencing token: it must neither
+    # complete nor release B's reservation.
+    assert {:error, :stale_reservation} =
+             Store.complete_handoff(
+               reviewed.id,
+               "late-session-a",
+               "/tmp/late-a",
+               reservation_a.updated_at,
+               t1
+             )
+
+    assert {:error, :stale_reservation} =
+             Store.release_handoff(reviewed.id, reservation_a.updated_at)
+
+    assert {:ok, %{status: :delivering, delivered_session_id: nil}} = Handoff.get(reviewed.id)
+
+    # B's current reservation can complete normally.
+    assert :ok =
+             Store.complete_handoff(
+               reviewed.id,
+               "current-session-b",
+               "/tmp/current-b",
+               reservation_b.updated_at,
+               t1
+             )
+
+    assert {:ok, delivered} = Handoff.get(reviewed.id)
+    assert delivered.delivered_session_id == "current-session-b"
+    assert delivered.target_workspace_root == "/tmp/current-b"
   end
 
   test "handoff rejects a malformed non-empty shape instead of the single-root fallback" do

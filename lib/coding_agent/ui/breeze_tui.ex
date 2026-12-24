@@ -36,7 +36,7 @@ defmodule CodingAgent.UI.BreezeTui do
   def mount(opts, term) do
     mode = Keyword.get(opts, :mode, :inline)
     test_mode? = Keyword.get(opts, :test_mode, false) in [true, "true"]
-    keymap = Keymap.load()
+    keymap = Keyword.get(opts, :keymap) || Keymap.load()
     {session_id, state} = start_or_attach_session(opts, test_mode?)
 
     Session.subscribe(session_id)
@@ -769,7 +769,9 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp run_command(term, %{action: :toggle_debug}, _args) do
-    assign(term, debug_visible?: not Map.get(term.assigns, :debug_visible?, false))
+    term
+    |> assign(debug_visible?: not Map.get(term.assigns, :debug_visible?, false))
+    |> focus_composer()
   end
 
   defp run_command(term, %{action: action}, _args) do

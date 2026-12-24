@@ -29,9 +29,12 @@ defmodule CodingAgent.CLI do
   """
   @spec run([String.t()], keyword()) :: any()
   def run(argv, opts \\ []) do
-    # `bin/<app> start` may hand the release its own `--no-halt` as a
-    # plain argument; it must not be read as a prompt.
-    argv = Enum.reject(argv, &(&1 == "--no-halt"))
+    # The release start script hands Elixir `--no-halt -- <our args>`;
+    # plain arguments arrive here including both markers. Strip the release
+    # prefix before OptionParser sees a literal `--` (which would end its
+    # option parsing), while leaving explicit user arguments untouched.
+    argv = strip_release_markers(argv)
+
     halt = Keyword.get(opts, :halt, &System.halt/1)
 
     reset_terminal()
@@ -92,6 +95,10 @@ defmodule CodingAgent.CLI do
         end
     end
   end
+
+  defp strip_release_markers(["--no-halt", "--" | rest]), do: rest
+  defp strip_release_markers(["--no-halt" | rest]), do: rest
+  defp strip_release_markers(argv), do: argv
 
   @doc false
   @spec resolve_workspace(keyword()) ::
