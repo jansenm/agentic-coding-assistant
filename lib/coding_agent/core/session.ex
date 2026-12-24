@@ -1340,26 +1340,23 @@ defmodule CodingAgent.Core.Session do
   # Move/Fork (phase 04 step 4): boundary verbs. The git/config work runs
   # in a supervised boundary task (OTP review finding 2) so state/1 and
   # other calls keep answering; the state/lock application stays in the
-  # session process when the task reports back.
+  # session process when the task reports back. A boundary call that arrives
+  # while another boundary task is in flight is queued and runs after it
+  # (phase 02 step 3 multi-client serialization), replying through
+  # GenServer.reply/2 once its turn arrives.
   def handle_call({:move, _opts}, _from, %{worker_ref: ref} = state)
       when is_reference(ref),
       do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:move, _opts}, _from, %{boundary_ref: ref} = state)
-      when is_reference(ref),
-      do: {:reply, {:error, :busy}, state}
+  def handle_call({:move, opts}, from, %{boundary_ref: ref} = state)
+      when is_reference(ref) do
+    {:noreply, %{state | boundary_queue: state.boundary_queue ++ [{:move, from, opts}]}}
+  end
 
   def handle_call({:move, opts}, from, state) do
-    case Transition.boundary(state) do
-      :ok ->
-        session = self()
-
-        spawn_boundary(state, from, :move, fn snapshot ->
-          Transition.move(snapshot, Keyword.put(opts, :lock_owner, session))
-        end)
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
+    case start_boundary_call(state, :move, from, opts) do
+      {:ok, state} -> {:noreply, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -1367,22 +1364,15 @@ defmodule CodingAgent.Core.Session do
       when is_reference(ref),
       do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:fork, _opts}, _from, %{boundary_ref: ref} = state)
-      when is_reference(ref),
-      do: {:reply, {:error, :busy}, state}
+  def handle_call({:fork, opts}, from, %{boundary_ref: ref} = state)
+      when is_reference(ref) do
+    {:noreply, %{state | boundary_queue: state.boundary_queue ++ [{:fork, from, opts}]}}
+  end
 
   def handle_call({:fork, opts}, from, state) do
-    case Transition.boundary(state) do
-      :ok ->
-        session = self()
-        source_id = state.id
-
-        spawn_boundary(state, from, :fork, fn snapshot ->
-          run_fork(snapshot, opts, session, source_id)
-        end)
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
+    case start_boundary_call(state, :fork, from, opts) do
+      {:ok, state} -> {:noreply, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -1395,14 +1385,16 @@ defmodule CodingAgent.Core.Session do
       when is_reference(ref),
       do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:undo, _opts}, _from, %{boundary_ref: ref} = state)
-      when is_reference(ref),
-      do: {:reply, {:error, :busy}, state}
+  def handle_call({:undo, opts}, from, %{boundary_ref: ref} = state)
+      when is_reference(ref) do
+    {:noreply, %{state | boundary_queue: state.boundary_queue ++ [{:undo, from, opts}]}}
+  end
 
   def handle_call({:undo, opts}, from, state) do
     # Checkpoint restore shells out to confined git: run it as a supervised
     # boundary task so the session stays responsive (OTP review 2).
-    spawn_boundary(state, from, :undo, fn snapshot -> undo_sandboxes(snapshot, opts) end)
+    {:ok, state} = start_boundary_call(state, :undo, from, opts)
+    {:noreply, state}
   end
 
   # Manual `/compact` / ctrl-x c (ADR 037): summarize now regardless of
@@ -2542,6 +2534,7 @@ defmodule CodingAgent.Core.Session do
         boundary_pid: nil,
         boundary_from: nil,
         boundary_kind: nil,
+        boundary_queue: [],
         queued_calls: [],
         pending_agent: :none,
         pending_model: :none,
@@ -2618,7 +2611,42 @@ defmodule CodingAgent.Core.Session do
     end
   end
 
-  defp spawn_boundary(state, from, kind, fun) do
+  defp start_boundary_call(state, :move, from, opts) do
+    case Transition.boundary(state) do
+      :ok ->
+        session = self()
+
+        {:ok,
+         start_boundary(state, from, :move, fn snapshot ->
+           Transition.move(snapshot, Keyword.put(opts, :lock_owner, session))
+         end)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp start_boundary_call(state, :fork, from, opts) do
+    case Transition.boundary(state) do
+      :ok ->
+        session = self()
+        source_id = state.id
+
+        {:ok,
+         start_boundary(state, from, :fork, fn snapshot ->
+           run_fork(snapshot, opts, session, source_id)
+         end)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp start_boundary_call(state, :undo, from, opts) do
+    {:ok, start_boundary(state, from, :undo, fn snapshot -> undo_sandboxes(snapshot, opts) end)}
+  end
+
+  defp start_boundary(state, from, kind, fun) do
     snapshot = worker_snapshot(state)
     session = self()
 
@@ -2628,14 +2656,28 @@ defmodule CodingAgent.Core.Session do
         fun.(snapshot)
       end)
 
-    {:noreply,
-     %{
-       state
-       | boundary_ref: task.ref,
-         boundary_pid: task.pid,
-         boundary_from: from,
-         boundary_kind: kind
-     }}
+    %{
+      state
+      | boundary_ref: task.ref,
+        boundary_pid: task.pid,
+        boundary_from: from,
+        boundary_kind: kind
+    }
+  end
+
+  defp drain_boundary_queue(%{boundary_queue: []} = state), do: state
+
+  defp drain_boundary_queue(%{boundary_queue: [{kind, from, opts} | rest]} = state) do
+    state = %{state | boundary_queue: rest}
+
+    case start_boundary_call(state, kind, from, opts) do
+      {:ok, started} ->
+        started
+
+      {:error, reason} ->
+        if from, do: GenServer.reply(from, {:error, reason})
+        drain_boundary_queue(state)
+    end
   end
 
   defp finish_boundary(state, result) do
@@ -2700,7 +2742,7 @@ defmodule CodingAgent.Core.Session do
       end
 
     if from, do: GenServer.reply(from, reply)
-    state
+    drain_boundary_queue(state)
   end
 
   # The task ran on a snapshot (runtime fields stripped). Merge the live
@@ -2717,6 +2759,7 @@ defmodule CodingAgent.Core.Session do
         boundary_pid: nil,
         boundary_from: nil,
         boundary_kind: nil,
+        boundary_queue: session.boundary_queue,
         queued_calls: session.queued_calls,
         pending_agent: session.pending_agent,
         pending_model: session.pending_model,

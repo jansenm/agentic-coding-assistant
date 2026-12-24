@@ -15,9 +15,25 @@ Usage
 .. code-block:: text
 
    mix tui [OPTIONS] [PROMPT]
+   mix tui service [OPTIONS]
 
 ``PROMPT`` (optional) is sent as the first user message of a fresh
 session. Without it the composer starts empty.
+
+The release uses the same arguments after ``start``::
+
+   bin/coding_agent start [OPTIONS] [PROMPT]
+   bin/coding_agent start service [OPTIONS]
+
+Service mode
+------------
+
+``service`` as the first argument (or ``CODING_AGENT_MODE=service``) starts
+the headless service instead of the TUI (see :doc:`../howtos/service`). It
+selects the store, starts the registered Elixir node through
+``Control.Transport``, writes the node runtime file, rehydrates parked
+sessions and keeps running until the VM stops. No terminal is reset and no
+TUI log handler is installed; logs stay on the VM's normal/journald stream.
 
 Options
 -------
@@ -45,6 +61,9 @@ Options
    * - ``--breeze``
      - Accepted as a no-op for compatibility; the Breeze-native TUI is the
        only UI.
+   * - ``--runtime-file <path>``
+     - Service mode: override the node runtime file path (default
+       ``<state_dir>/control.node``).
 
 The workspace context is resolved before the TUI mounts (ADR 052): an
 explicit ``--workspace-manifest`` or ``CODING_AGENT_WORKSPACE_MANIFEST`` /
@@ -83,7 +102,14 @@ Layer order (weakest to strongest): built-in defaults, global
        ``auth.toml`` lives here.
    * - ``XDG_STATE_HOME``
      - Base for the state directory (default ``~/.local/state``); the
-       session store DB and ``tui.log`` live here.
+       session store DB, ``tui.log`` and the service runtime file
+       ``control.node`` live here.
+   * - ``CODING_AGENT_MODE``
+     - ``service`` starts the headless service (same as the ``service``
+       subcommand); any other value starts the TUI.
+   * - ``ERL_EPMD_ADDRESS`` / ``ELIXIR_ERL_OPTIONS``
+     - Service distribution/EPMD binding; the shipped systemd unit pins both
+       to loopback (``127.0.0.1``).
 
 Files
 -----
@@ -111,4 +137,5 @@ Files
      - Project memory (workspace root only; subdirectory files are read on
        demand).
    * - ``~/.local/state/coding_agent/``
-     - Session store DB and ``tui.log``.
+     - Session store DB, ``tui.log`` and the service node runtime file
+       ``control.node`` (mode ``0600``).

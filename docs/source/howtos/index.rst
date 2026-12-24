@@ -20,3 +20,4 @@ Planned how-tos:
    :maxdepth: 1
 
    build-docs
+   service

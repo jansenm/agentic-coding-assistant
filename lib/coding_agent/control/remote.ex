@@ -31,6 +31,9 @@ defmodule CodingAgent.Control.Remote do
   def create_session(node, workspace, opts \\ []),
     do: call(node, :create_session, [workspace, opts])
 
+  def rehydrate_sessions(node, opts \\ []),
+    do: call(node, :rehydrate_sessions, [opts])
+
   def attach(node, id, opts \\ []), do: call(node, :attach, [id, opts])
   def detach(node, id, client_pid \\ self()), do: call(node, :detach, [id, client_pid])
 

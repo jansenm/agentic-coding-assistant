@@ -207,6 +207,7 @@ defmodule CodingAgent.Core.Session.State do
     boundary_pid: nil,
     boundary_from: nil,
     boundary_kind: nil,
+    boundary_queue: [],
     # calls that arrived while a turn was already in flight, in arrival
     # order: {:run, from, prompt} | {:decide, from, decisions}. They run
     # once the current worker finishes, preserving the old mailbox
@@ -305,6 +306,7 @@ defmodule CodingAgent.Core.Session.State do
           boundary_pid: pid() | nil,
           boundary_from: GenServer.from() | nil,
           boundary_kind: atom() | term() | nil,
+          boundary_queue: [tuple()],
           queued_calls: [tuple()],
           pending_agent: term(),
           pending_model: term(),
@@ -738,6 +740,7 @@ defmodule CodingAgent.Core.Session.State do
       boundary_pid: nil,
       boundary_from: nil,
       boundary_kind: nil,
+      boundary_queue: [],
       queued_calls: [],
       pending_agent: :none,
       pending_model: :none,

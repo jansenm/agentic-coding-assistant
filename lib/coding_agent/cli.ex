@@ -12,20 +12,26 @@ defmodule CodingAgent.CLI do
   arguments (`config/runtime.exs` sets `:run_cli` for `:prod` only). Both
   then do the same work:
 
-    * reset a terminal a predecessor may have left dirty;
-    * move the logger off stdout — it paints over the terminal UI;
-    * select the store, check that a model is configured;
-    * start the Breeze-native TUI and wait for it.
+    * select the mode: TUI (default) or headless service (`service`
+      subcommand or `CODING_AGENT_MODE=service`, phase 02 step 3);
+    * **TUI:** reset a terminal a predecessor may have left dirty, move the
+      logger off stdout — it paints over the terminal UI, select the store,
+      check that a model is configured, start the Breeze-native TUI and wait
+      for it;
+    * **service:** select the store and run `CodingAgent.Service.run/2` (node
+      transport + runtime file + session rehydration, no terminal, logger
+      stays on the VM/journald stream).
 
   `reset_terminal/0` is public because a hard halt must not happen while
   the terminal is still owned by the TUI.
   """
 
   @doc """
-  Run the TUI and take the VM down when it stops.
+  Run the TUI or service and take the VM down when it stops.
 
   `:halt` is injectable for tests (`halt.(code)`); production passes
-  `&System.halt/1`.
+  `&System.halt/1`. `:service_runner` is the test seam for the service mode
+  entry point (default `&CodingAgent.Service.run/2`).
   """
   @spec run([String.t()], keyword()) :: any()
   def run(argv, opts \\ []) do
@@ -34,24 +40,67 @@ defmodule CodingAgent.CLI do
     # prefix before OptionParser sees a literal `--` (which would end its
     # option parsing), while leaving explicit user arguments untouched.
     argv = strip_release_markers(argv)
-
     halt = Keyword.get(opts, :halt, &System.halt/1)
 
+    case mode(argv) do
+      {:service, argv} ->
+        run_service(argv, halt, opts)
+
+      {:tui, argv} ->
+        run_tui(argv, halt)
+    end
+  end
+
+  @doc false
+  @spec mode([String.t()], String.t() | nil) ::
+          {:service | :tui, [String.t()]}
+  def mode(argv, env_mode \\ System.get_env("CODING_AGENT_MODE")) do
+    case argv do
+      ["service" | rest] ->
+        {:service, rest}
+
+      _ ->
+        if String.downcase(to_string(env_mode || "")) == "service",
+          do: {:service, argv},
+          else: {:tui, argv}
+    end
+  end
+
+  defp parse_options(argv) do
+    OptionParser.parse!(argv,
+      strict: [
+        resume: :string,
+        agent: :string,
+        store: :string,
+        workspace_manifest: :string,
+        # service-mode runtime file override (tests / custom installs)
+        runtime_file: :string,
+        # accepted no-op from the opt-in migration period
+        breeze: :boolean
+      ],
+      aliases: [r: :resume]
+    )
+  end
+
+  defp run_service(argv, halt, opts) do
+    {parsed, _args} = parse_options(argv)
+
+    # Pin the store before the service rehydrates sessions.
+    CodingAgent.Core.Config.select_store!(parsed[:store])
+
+    service_opts =
+      [store: parsed[:store], runtime_path: parsed[:runtime_file]]
+      |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+
+    runner = Keyword.get(opts, :service_runner, &CodingAgent.Service.run/2)
+    runner.(service_opts, halt)
+  end
+
+  defp run_tui(argv, halt) do
     reset_terminal()
     install_log_handler()
 
-    {parsed, args} =
-      OptionParser.parse!(argv,
-        strict: [
-          resume: :string,
-          agent: :string,
-          store: :string,
-          workspace_manifest: :string,
-          # accepted no-op from the opt-in migration period
-          breeze: :boolean
-        ],
-        aliases: [r: :resume]
-      )
+    {parsed, args} = parse_options(argv)
 
     # Pin the store before the TUI mounts: the picker, the log path and
     # every session read `Store.path/0` (the flag, else AGENT_STORE/config).

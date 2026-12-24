@@ -143,6 +143,76 @@ defmodule CodingAgent.Core.Control do
   end
 
   @doc """
+  Rehydrates persisted sessions into live processes (service startup / explicit
+  warm-up). By default only `:interrupted` (parked approval/budget/doom/question)
+  sessions are resumed so waiting gates remain processes without eagerly loading
+  every idle transcript; `only: :all` resumes every indexed session. Live
+  sessions are reported as skipped. Resume runs with `interactive: true` so a
+  client attaching later sees the same parked dialogs.
+
+  Options: `:only` (`:parked` default | `:all` | list of status atoms),
+  `:filter` (Store.query filter list/map, e.g. `[workspace_root: root]`).
+  """
+  @spec rehydrate_sessions(keyword()) ::
+          {:ok,
+           %{
+             resumed: [String.t()],
+             skipped: [String.t()],
+             failed: [{String.t(), term()}]
+           }}
+  def rehydrate_sessions(opts \\ []) when is_list(opts) do
+    only = Keyword.get(opts, :only, :parked)
+    filters = Keyword.get(opts, :filter, [])
+
+    summaries =
+      Store.query(filters)
+      |> Enum.filter(&rehydrate_candidate?(&1, only))
+
+    report =
+      Enum.reduce(summaries, %{resumed: [], skipped: [], failed: []}, fn summary, acc ->
+        case Session.state(summary.id) do
+          {:ok, _live} ->
+            %{acc | skipped: [summary.id | acc.skipped]}
+
+          {:error, :not_found} ->
+            case resume_persisted(summary.id) do
+              {:ok, _pid} -> %{acc | resumed: [summary.id | acc.resumed]}
+              {:error, reason} -> %{acc | failed: [{summary.id, reason} | acc.failed]}
+            end
+
+          {:error, reason} ->
+            %{acc | failed: [{summary.id, reason} | acc.failed]}
+        end
+      end)
+
+    {:ok,
+     %{
+       resumed: Enum.reverse(report.resumed),
+       skipped: Enum.reverse(report.skipped),
+       failed: Enum.reverse(report.failed)
+     }}
+  end
+
+  defp rehydrate_candidate?(_summary, :all), do: true
+  defp rehydrate_candidate?(%{status: status}, :parked), do: status == :interrupted
+
+  defp rehydrate_candidate?(%{status: status}, statuses) when is_list(statuses),
+    do: status in statuses
+
+  defp rehydrate_candidate?(_summary, _only), do: false
+
+  defp resume_persisted(id) do
+    with {:ok, stored} <- Store.load(id),
+         {:ok, pid} <- Session.resume(stored, interactive: true) do
+      {:ok, pid}
+    else
+      {:error, :enoent} -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
+      other -> {:error, other}
+    end
+  end
+
+  @doc """
   Detaches a client view from a session: drops local/control event
   subscriptions for `client_pid` without stopping the session.
   """

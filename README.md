@@ -78,7 +78,10 @@ model — the same requirements as a checkout.
 
 The release starts the Breeze-native TUI from the application callback and
 takes the same arguments as `mix tui`: `--resume <id>`, `--store <name|path>`,
-`--agent <name>` and an initial prompt.
+`--agent <name>` and an initial prompt. `bin/coding_agent start service` (or
+`CODING_AGENT_MODE=service`) runs the headless service instead; see
+[docs/source/howtos/service.rst](docs/source/howtos/service.rst) for the
+systemd user unit and loopback/cookie setup.
 
 ## Configuration
 

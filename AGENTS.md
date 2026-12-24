@@ -104,7 +104,12 @@ callback. Arguments arrive through `:init.get_plain_arguments/0`
 (`config/runtime.exs` sets `:run_cli` for `:prod` only); the generated start
 script is patched at assemble time to forward `start <args>` and `CLI.run/2`
 strips its `--no-halt`/`--` markers, so `--resume`, `--store`, `--agent`,
-`--workspace-manifest` and an initial prompt work the same as in `mix tui`. For diagnostics use the release's own
+`--workspace-manifest` and an initial prompt work the same as in `mix tui`.
+`bin/coding_agent start service` (or `CODING_AGENT_MODE=service`) starts the
+headless service that publishes its node runtime file and rehydrates parked
+sessions; the systemd user unit template lives in
+`packaging/systemd/coding-agent.service` and the setup is documented in
+`docs/source/howtos/service.rst`. For diagnostics use the release's own
 `bin/coding_agent eval …` rather than a wrapper.
 
 ## Feedback from the agent (wanted)
