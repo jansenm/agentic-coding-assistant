@@ -39,6 +39,10 @@ defmodule CodingAgent.UI.KeymapTest do
     assert Keymap.resolve(@defaults, %{key: :ctrl_p, mod: :none}) == :history_prev
   end
 
+  test "ctrl-x starts the command menu" do
+    assert Keymap.resolve(@defaults, %{key: :ctrl_x, mod: :none}) == :menu
+  end
+
   test "merge overrides defaults; missing :mod means none" do
     {km, warnings} =
       Keymap.merge(@defaults, %{

@@ -87,6 +87,7 @@ defmodule CodingAgent.UI.Keymap do
           | :edit
           | :reject
           | :abort
+          | :menu
 
   @typedoc "action => [patterns]. Overridden actions are ALSO listed in
   :__overridden (insertion order); resolution consults overridden
@@ -131,6 +132,9 @@ defmodule CodingAgent.UI.Keymap do
       # found live — the owner types t in messages). The bridge emits
       # synthesized ctrl_ names for ctrl chords: :ctrl_t, mod :none.
       toggle_tool_output: [key(:ctrl_t)],
+      # prefix menu (ctrl-x): the next letter runs a menu command directly,
+      # or waiting opens the navigable command popup.
+      menu: [key(:ctrl_x)],
       # switch the primary agent for the NEXT turn (ADR 018): Tab. A turn
       # in flight keeps its agent; Tab only changes what the next input
       # starts with.

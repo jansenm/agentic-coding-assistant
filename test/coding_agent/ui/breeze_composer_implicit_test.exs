@@ -61,6 +61,8 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicitTest do
           {%{"key" => "\x03"}, :abort},
           {%{"key" => "t", "ctrlKey" => true}, :toggle_tool_output},
           {%{"key" => "\x14"}, :toggle_tool_output},
+          {%{"key" => "x", "ctrlKey" => true}, :menu},
+          {%{"key" => "\x18"}, :menu},
           {%{"key" => "\x10"}, :history_prev},
           {%{"key" => "\x0e"}, :history_next}
         ] do

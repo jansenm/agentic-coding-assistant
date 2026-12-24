@@ -570,6 +570,79 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert entries(session) == []
   end
 
+  test "Ctrl-X runs menu commands on the fast path and ignores a stale timer" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, %{"key" => "x", "ctrlKey" => true})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.menu_pending? == true
+    assert meta.note =~ "menu:"
+    assert Breeze.Test.focused(session) == "menu_capture"
+    {ref, _timer} = meta.menu_timer
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, %{"key" => "p"})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.sidebar_visible? == false
+    assert meta.menu_pending? == false
+    assert meta.note == nil
+    assert meta.menu_popup == nil
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:__menu_timeout__, ref})
+    assert Breeze.Test.metadata(session).assigns.menu_popup == nil
+  end
+
+  test "Ctrl-X timeout opens a navigable popup and Escape or an unbound letter cancels" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, %{"key" => "x", "ctrlKey" => true})
+    {ref, _timer} = Breeze.Test.metadata(session).assigns.menu_timer
+    assert {:noreply, _} = Breeze.Test.info(session, {:__menu_timeout__, ref})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.menu_pending? == false
+    assert meta.menu_popup != nil
+    assert Breeze.Test.focused(session) == "overlay"
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "commands"
+    assert text =~ "show all commands"
+    assert text =~ "switch session"
+    refute text =~ "toggle sidebar"
+
+    for _ <- 1..6 do
+      assert {:noreply, _, _} = Breeze.Test.input(session, "ArrowDown")
+    end
+
+    assert Breeze.Test.metadata(session).assigns.menu_popup.index == 6
+    assert Breeze.Test.render_text!(session) =~ "toggle sidebar"
+
+    for _ <- 1..5 do
+      assert {:noreply, _, _} = Breeze.Test.input(session, "ArrowUp")
+    end
+
+    assert Breeze.Test.metadata(session).assigns.menu_popup.index == 1
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.menu_popup == nil
+    assert meta.palette.kind == :sessions
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    assert Breeze.Test.metadata(session).assigns.palette == nil
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, %{"key" => "x", "ctrlKey" => true})
+    assert Breeze.Test.metadata(session).assigns.menu_pending? == true
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, %{"key" => "z"})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.menu_pending? == false
+    assert meta.note == nil
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, %{"key" => "x", "ctrlKey" => true})
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    assert Breeze.Test.metadata(session).assigns.menu_pending? == false
+  end
+
   test "Ctrl-P/Ctrl-N navigate sent prompt history" do
     {session, _sid} = start_breeze()
     Breeze.Test.render_text!(session)

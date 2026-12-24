@@ -38,7 +38,8 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
     :history_prev,
     :history_next,
     :interrupt,
-    :abort
+    :abort,
+    :menu
   ]
 
   @editing_actions [

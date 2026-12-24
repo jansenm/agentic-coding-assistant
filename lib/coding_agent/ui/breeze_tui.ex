@@ -27,12 +27,13 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.Tools.ListFiles
   alias CodingAgent.Core.Workspace
   alias CodingAgent.UI.Breeze.{ComposerImplicit, Sidebar, Transcript}
-  alias CodingAgent.UI.{Commands, Display, Keymap, Stats, Tabs}
+  alias CodingAgent.UI.{Commands, Display, Keymap, Menu, Stats, Tabs}
 
   # Esc confirmation windows: a lone Esc never stops or quits, a second
   # Esc within the window does.
   @stop_confirm_window 1_500
   @quit_confirm_window 3_000
+  @menu_timeout 1_000
 
   @impl true
   def mount(opts, term) do
@@ -87,6 +88,9 @@ defmodule CodingAgent.UI.BreezeTui do
       child_emitted: %{},
       overlay_lines: nil,
       overlay_title_override: nil,
+      menu_pending?: false,
+      menu_timer: nil,
+      menu_popup: nil,
       note: nil,
       tool_output_expanded?: false,
       debug_visible?: false,
@@ -278,11 +282,11 @@ defmodule CodingAgent.UI.BreezeTui do
               :if={@overlay != nil}
               id="overlay"
               focusable
-              class="width-full border-rounded border-warning padding-left-1 padding-right-1 padding-top-1 padding-bottom-1"
+              class={overlay_class(@overlay)}
             >
               <box class="bold text-warning">{@overlay_title}</box>
               <box :for={line <- @overlay_lines} class="text-muted">{line}</box>
-              <box class="text-muted">{@overlay_hint}</box>
+              <box :if={@overlay_hint != ""} class="text-muted">{@overlay_hint}</box>
             </box>
             <box class="inline width-full height-1 overflow-hidden">
               <box class={if @status == :interrupted or @status == :error do
@@ -293,7 +297,15 @@ defmodule CodingAgent.UI.BreezeTui do
                 {@status_text}
               </box>
             </box>
-            <box class="width-full height-1 overflow-hidden text-muted">
+            <box
+              :if={@menu_pending?}
+              id="menu_capture"
+              focusable
+              class="width-full height-1 overflow-hidden text-accent"
+            >
+              <box class="text-accent">{@note_text}</box>
+            </box>
+            <box :if={not @menu_pending?} class="width-full height-1 overflow-hidden text-muted">
               <box :if={@note_text != ""} class="text-accent">{@note_text}</box>
               <box :if={@note_text == "" and @stream_preview != ""} class="text">
                 {@stream_preview}
@@ -398,6 +410,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
       term.assigns.palette != nil ->
         {:noreply, palette_input(term, event)}
+
+      term.assigns.menu_pending? ->
+        menu_pending_input(term, event)
+
+      term.assigns.menu_popup != nil ->
+        menu_popup_input(term, event)
 
       # The question wizard owns its own keys: y/n/e are ordinary answer
       # text there, and Enter confirms instead of being parsed as a digit.
@@ -679,6 +697,25 @@ defmodule CodingAgent.UI.BreezeTui do
   def handle_info({:agent, {:provider_status, :up}}, term) do
     {:noreply, assign(term, provider_down?: false)}
   end
+
+  def handle_info(
+        {:__menu_timeout__, ref},
+        %{assigns: %{menu_pending?: true, menu_timer: {ref, _timer}}} = term
+      ) do
+    term =
+      term
+      |> assign(
+        menu_pending?: false,
+        menu_timer: nil,
+        note: nil,
+        menu_popup: menu_popup()
+      )
+      |> focus_overlay()
+
+    {:noreply, term}
+  end
+
+  def handle_info({:__menu_timeout__, _ref}, term), do: {:noreply, term}
 
   def handle_info({:__run__, prompt}, term) do
     case send_prompt(term, prompt) do
@@ -1833,6 +1870,10 @@ defmodule CodingAgent.UI.BreezeTui do
         command_popup: nil,
         overlay_lines: nil,
         overlay_title_override: nil,
+        menu_pending?: false,
+        menu_timer: nil,
+        menu_popup: nil,
+        note: nil,
         composer: ""
       })
 
@@ -1874,21 +1915,30 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp clear_transient_overlays(term) do
     if term.assigns.file_popup != nil, do: cancel_file_fetch(term.assigns.file_popup)
+    term = cancel_menu_timer(term)
 
     assign(term,
       file_popup: nil,
       command_popup: nil,
       palette: nil,
+      menu_pending?: false,
+      menu_popup: nil,
+      note: nil,
       overlay_lines: nil,
       overlay_title_override: nil
     )
   end
 
   defp close_overlay(term) do
+    term = cancel_menu_timer(term)
+
     term
     |> assign(
       palette: nil,
       command_popup: nil,
+      menu_pending?: false,
+      menu_popup: nil,
+      note: nil,
       overlay_lines: nil,
       overlay_title_override: nil
     )
@@ -1917,7 +1967,8 @@ defmodule CodingAgent.UI.BreezeTui do
          :history_prev,
          :history_next,
          :interrupt,
-         :abort
+         :abort,
+         :menu
        ] do
       run_key_action(term, action)
     else
@@ -1931,7 +1982,138 @@ defmodule CodingAgent.UI.BreezeTui do
   defp run_key_action(term, :history_next), do: {:noreply, history_step(term, -1)}
   defp run_key_action(term, :interrupt), do: interrupt(term)
   defp run_key_action(term, :abort), do: {:stop, term}
+  defp run_key_action(term, :menu), do: menu_prefix(term)
   defp run_key_action(term, _action), do: {:noreply, term}
+
+  # -- ctrl-x menu ------------------------------------------------------------
+
+  defp menu_prefix(term) do
+    cond do
+      Map.get(term.assigns, :menu_pending?, false) ->
+        {:noreply, close_menu_popup(term)}
+
+      menu_blocked?(term) ->
+        {:noreply, term}
+
+      true ->
+        ref = make_ref()
+        timer = Process.send_after(self(), {:__menu_timeout__, ref}, @menu_timeout)
+
+        term =
+          term
+          |> cancel_menu_timer()
+          |> assign(
+            menu_pending?: true,
+            menu_timer: {ref, timer},
+            menu_popup: nil,
+            note: "menu: press a letter… (or wait for the list)"
+          )
+          |> focus_menu_capture()
+
+        {:noreply, term}
+    end
+  end
+
+  defp menu_blocked?(term) do
+    term.assigns.file_popup != nil or term.assigns.command_popup != nil or
+      term.assigns.palette != nil or term.assigns.question_prompt != nil or
+      pause_dialog?(term) or term.assigns.overlay_lines != nil or
+      term.assigns.menu_popup != nil
+  end
+
+  defp menu_pending_input(term, %{"key" => key}) do
+    term = clear_menu_pending(term)
+
+    if key == "Escape" do
+      {:noreply, term}
+    else
+      with letter when is_binary(letter) <- menu_letter(key),
+           %{} = item <- Menu.resolve(Menu.main_menu(), letter) do
+        run_menu_item(term, item)
+      else
+        _ -> {:noreply, term}
+      end
+    end
+  end
+
+  defp menu_pending_input(term, _event), do: {:noreply, clear_menu_pending(term)}
+
+  defp menu_popup_input(term, %{"key" => key}) do
+    popup = term.assigns.menu_popup
+    index = Map.get(popup, :index, 0)
+    last = max(length(popup.items) - 1, 0)
+
+    cond do
+      key == "Escape" ->
+        {:noreply, close_menu_popup(term)}
+
+      key == "ArrowUp" ->
+        {:noreply, assign(term, menu_popup: %{popup | index: max(index - 1, 0)})}
+
+      key == "ArrowDown" ->
+        {:noreply, assign(term, menu_popup: %{popup | index: min(index + 1, last)})}
+
+      key == "Enter" ->
+        case Enum.at(popup.items, index) do
+          nil -> {:noreply, close_menu_popup(term)}
+          item -> run_menu_item(term, item)
+        end
+
+      true ->
+        {:noreply, term}
+    end
+  end
+
+  defp menu_popup_input(term, _event), do: {:noreply, term}
+
+  defp menu_letter(key) when is_binary(key) do
+    if String.length(key) == 1 and Regex.match?(~r/^[A-Za-z]$/, key) do
+      String.downcase(key)
+    end
+  end
+
+  defp menu_letter(_key), do: nil
+
+  defp menu_popup do
+    menu = Menu.main_menu()
+    title = String.trim(menu.title) <> " · esc=cancel"
+    %{id: menu.id, title: title, items: menu.items, index: 0}
+  end
+
+  defp run_menu_item(term, item) do
+    term = clear_menu_pending(term)
+
+    case run_command(term, %{action: item.action}, []) do
+      {:stop, term} -> {:stop, term}
+      term -> {:noreply, term}
+    end
+  end
+
+  defp clear_menu_pending(term) do
+    term
+    |> cancel_menu_timer()
+    |> assign(
+      menu_pending?: false,
+      menu_timer: nil,
+      menu_popup: nil,
+      note: nil
+    )
+    |> focus_composer()
+  end
+
+  defp close_menu_popup(term) do
+    term
+    |> clear_menu_pending()
+  end
+
+  defp cancel_menu_timer(term) do
+    case Map.get(term.assigns, :menu_timer) do
+      {_ref, timer} when is_reference(timer) -> Process.cancel_timer(timer)
+      _ -> :ok
+    end
+
+    assign(term, menu_timer: nil)
+  end
 
   defp cycle_agent(term) do
     names =
@@ -2616,14 +2798,19 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp focus_for_dialogs(term) do
-    if term.assigns.pending != [] or term.assigns.budget_prompt != nil or
-         term.assigns.doom_prompt != nil or term.assigns.question_prompt != nil or
-         term.assigns.palette != nil or term.assigns.file_popup != nil or
-         Map.get(term.assigns, :command_popup) != nil or
-         term.assigns.overlay_lines != nil do
-      focus_overlay(term)
-    else
-      focus_composer(term)
+    cond do
+      Map.get(term.assigns, :menu_pending?, false) ->
+        focus_menu_capture(term)
+
+      term.assigns.pending != [] or term.assigns.budget_prompt != nil or
+        term.assigns.doom_prompt != nil or term.assigns.question_prompt != nil or
+        term.assigns.palette != nil or term.assigns.file_popup != nil or
+        Map.get(term.assigns, :command_popup) != nil or
+        Map.get(term.assigns, :menu_popup) != nil or term.assigns.overlay_lines != nil ->
+        focus_overlay(term)
+
+      true ->
+        focus_composer(term)
     end
   end
 
@@ -2705,7 +2892,9 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp focus_composer(term), do: Breeze.View.focus(term, "composer")
   defp focus_overlay(term), do: Breeze.View.focus(term, "overlay")
+  defp focus_menu_capture(term), do: Breeze.View.focus(term, "menu_capture")
   defp touch(term), do: clear_note(term)
+  defp clear_note(%{assigns: %{menu_pending?: true}} = term), do: term
   defp clear_note(term), do: assign(term, note: nil)
 
   defp update_in_assigns(%{assigns: assigns} = term, fun) do
@@ -2713,12 +2902,18 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp initial_focus(assigns) do
-    if assigns.pending != [] or assigns.budget_prompt != nil or assigns.doom_prompt != nil or
-         assigns.question_prompt != nil or assigns.palette != nil or assigns.file_popup != nil or
-         Map.get(assigns, :command_popup) != nil or Map.get(assigns, :overlay_lines) != nil do
-      "overlay"
-    else
-      "composer"
+    cond do
+      Map.get(assigns, :menu_pending?, false) ->
+        "menu_capture"
+
+      assigns.pending != [] or assigns.budget_prompt != nil or assigns.doom_prompt != nil or
+        assigns.question_prompt != nil or assigns.palette != nil or assigns.file_popup != nil or
+        Map.get(assigns, :command_popup) != nil or Map.get(assigns, :overlay_lines) != nil or
+          Map.get(assigns, :menu_popup) != nil ->
+        "overlay"
+
+      true ->
+        "composer"
     end
   end
 
@@ -2894,6 +3089,7 @@ defmodule CodingAgent.UI.BreezeTui do
       assigns.file_popup != nil -> :files
       Map.get(assigns, :command_popup) != nil -> :commands
       assigns.palette != nil -> :palette
+      Map.get(assigns, :menu_popup) != nil -> :menu
       assigns.pending != [] -> :approval
       assigns.budget_prompt != nil -> :budget
       assigns.doom_prompt != nil -> :doom
@@ -2903,9 +3099,17 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
+  defp overlay_class(:menu),
+    do: "width-full border-rounded border-warning padding-left-1 padding-right-1"
+
+  defp overlay_class(_overlay),
+    do:
+      "width-full border-rounded border-warning padding-left-1 padding-right-1 padding-top-1 padding-bottom-1"
+
   defp overlay_title(%{overlay: :files, file_popup: popup}), do: "Files  @#{popup.query}"
   defp overlay_title(%{overlay: :commands, command_popup: popup}), do: "Commands  /#{popup.query}"
   defp overlay_title(%{overlay: :palette, palette: palette}), do: palette.title
+  defp overlay_title(%{overlay: :menu, menu_popup: popup}), do: popup.title
 
   defp overlay_title(%{overlay: :text_overlay, overlay_title_override: title}),
     do: title || "info"
@@ -2983,6 +3187,27 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
+  defp overlay_lines(%{overlay: :menu, menu_popup: popup}) do
+    items = Map.get(popup, :items, [])
+    index = Map.get(popup, :index, 0)
+    visible = 5
+
+    if items == [] do
+      ["(no commands)"]
+    else
+      start = menu_window_start(index, length(items), visible)
+
+      items
+      |> Enum.with_index()
+      |> Enum.slice(start, visible)
+      |> Enum.map(fn {item, i} ->
+        marker = if i == index, do: "›", else: " "
+        key = item |> Map.get(:key, "") |> to_string() |> String.pad_trailing(2)
+        "#{marker} #{key}  #{Map.get(item, :label, "")}"
+      end)
+    end
+  end
+
   defp overlay_lines(%{overlay: :approval, pending: pending}) do
     pending
     |> Enum.take(6)
@@ -3038,6 +3263,11 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_lines(_), do: []
 
+  defp menu_window_start(index, count, visible) do
+    centered = index - div(visible, 2)
+    centered |> max(0) |> min(max(count - visible, 0))
+  end
+
   defp palette_prompt(%{op: {:filter, buf}}), do: "filter: #{buf}"
   defp palette_prompt(%{op: {:rename, id, buf}}), do: "rename #{id} → #{buf}"
   defp palette_prompt(%{op: {:delete, id}}), do: "delete #{id}? (y confirms)"
@@ -3063,6 +3293,7 @@ defmodule CodingAgent.UI.BreezeTui do
     do: "type to filter · ↑/↓ select · Enter insert · Esc close"
 
   defp overlay_hint(%{overlay: :palette}), do: "↑/↓ select · Enter choose · Esc close"
+  defp overlay_hint(%{overlay: :menu}), do: ""
   defp overlay_hint(%{overlay: :text_overlay}), do: "Esc close"
   defp overlay_hint(%{overlay: :approval}), do: "y approve · n reject · e edit · Esc reject"
   defp overlay_hint(%{overlay: :budget}), do: "y continue · n stop"
