@@ -127,6 +127,8 @@ defmodule CodingAgent.Core.Session.ToolRunner do
       role: Keyword.get(extras, :role),
       policy: Keyword.get(extras, :policy),
       mounts: mounts || Sandbox.Mounts.empty(),
+      env: Keyword.get(extras, :env, %{}),
+      sandbox_envs: Keyword.get(extras, :sandbox_envs, %{}),
       session_id: session_id,
       scratch: Keyword.get(extras, :scratch),
       shell_mode: shell_mode,
@@ -162,6 +164,8 @@ defmodule CodingAgent.Core.Session.ToolRunner do
           role: sandbox && sandbox.role,
           policy: (sandbox && sandbox.policy) || state.policy,
           scratch: sandbox && sandbox.scratch,
+          env: env_for(state, sandbox),
+          sandbox_envs: CodingAgent.Core.Workspace.Environment.runtime_env(state.id),
           depth: state.depth,
           subagents: state.subagents
         ],
@@ -187,7 +191,13 @@ defmodule CodingAgent.Core.Session.ToolRunner do
       ownership: sandbox.ownership,
       role: sandbox.role,
       policy: sandbox.policy || state.policy,
-      scratch: sandbox.scratch
+      scratch: sandbox.scratch,
+      env: env_for(state, sandbox),
+      sandbox_envs: CodingAgent.Core.Workspace.Environment.runtime_env(state.id)
     )
+  end
+
+  defp env_for(%State{} = state, sandbox) do
+    CodingAgent.Core.Workspace.Environment.env_for_sandbox(state.id, sandbox)
   end
 end

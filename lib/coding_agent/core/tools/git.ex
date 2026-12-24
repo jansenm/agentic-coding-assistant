@@ -269,6 +269,7 @@ defmodule CodingAgent.Core.Tools.Git do
       root_ro: read_only,
       session_id: Map.get(scope, :session_id),
       scratch: Map.get(scope, :scratch) || CodingAgent.Core.Session.Scratch.from_scope(scope),
+      env: Map.get(scope, :env, %{}) || %{},
       rw: Map.get(mounts, :rw, []),
       ro: Map.get(mounts, :ro, []),
       hide: Map.get(mounts, :hide, [])

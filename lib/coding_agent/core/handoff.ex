@@ -318,8 +318,8 @@ defmodule CodingAgent.Core.Handoff do
   end
 
   defp deliver_reserved(artifact, reservation, opts) do
-    with {:ok, state, meta} <- Transition.handoff(artifact, opts) do
-      persist_and_start(state, artifact, meta, opts, reservation)
+    with {:ok, state, meta, runtime_env} <- Transition.handoff_with_env(artifact, opts) do
+      persist_and_start(state, artifact, meta, opts, reservation, runtime_env)
     end
   end
 
@@ -434,14 +434,15 @@ defmodule CodingAgent.Core.Handoff do
     end
   end
 
-  defp persist_and_start(state, artifact, meta, opts, reservation) do
+  defp persist_and_start(state, artifact, meta, opts, reservation, runtime_env) do
     {result, started_pid} =
       try do
         case Store.save(state) do
           :ok ->
             case Session.resume(state,
                    test_mode: state.test_mode,
-                   interactive: Keyword.get(opts, :interactive, false)
+                   interactive: Keyword.get(opts, :interactive, false),
+                   runtime_env: runtime_env
                  ) do
               {:ok, pid} ->
                 case finish_handoff(state.id, artifact, meta, reservation) do

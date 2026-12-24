@@ -129,7 +129,7 @@ defmodule CodingAgent.Core.Exec do
 
   defp do_run(spec, cwd, secs, profile, opts) do
     stdin = Keyword.get(opts, :stdin)
-    env = Keyword.get(opts, :env, [])
+    env = exec_env(profile, Keyword.get(opts, :env, []))
     truncate? = Keyword.get(opts, :truncate, true)
     label = Keyword.get(opts, :label, "exec")
     max_output = Keyword.get(opts, :max_output, @max_raw_bytes)
@@ -212,6 +212,28 @@ defmodule CodingAgent.Core.Exec do
       {:DOWN, ^mon, :process, ^pid, reason} ->
         exit(reason)
     end
+  end
+
+  # Runtime workspace/dotenv values ride on the sandbox profile; explicit
+  # per-call overrides (agent_env git/pager neutralization) win over them.
+  defp exec_env(profile, overrides) do
+    profile_env =
+      case Map.get(profile, :env, %{}) do
+        %{} = map -> map
+        _ -> %{}
+      end
+
+    override_map =
+      case overrides do
+        %{} = map -> map
+        list when is_list(list) -> Map.new(list)
+        _ -> %{}
+      end
+
+    profile_env
+    |> Map.merge(override_map)
+    |> Enum.filter(fn {key, value} -> is_binary(key) and is_binary(value) end)
+    |> Enum.sort()
   end
 
   defp open(executable, argv, cwd, env) do

@@ -218,6 +218,7 @@ defmodule CodingAgent.Core.Session.Subagent do
       test_mode: parent.test_mode,
       depth: parent.depth + 1,
       persist?: false,
+      runtime_env: CodingAgent.Core.Workspace.Environment.runtime_env(parent.id),
       turn_runner: parent.subagent_runner
     )
   end

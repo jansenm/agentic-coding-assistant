@@ -135,6 +135,7 @@ defmodule CodingAgent.CLI do
               initial_prompt: prompt,
               workspace: context.workspace,
               sandboxes: context.sandboxes,
+              runtime_env: Map.get(context, :env, %{}),
               model: CodingAgent.Core.Config.model(snapshot),
               agent: parsed[:agent] || "build"
             ]

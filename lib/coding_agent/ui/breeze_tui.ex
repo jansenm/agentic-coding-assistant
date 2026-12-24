@@ -1637,6 +1637,7 @@ defmodule CodingAgent.UI.BreezeTui do
           id: new_id,
           workspace: workspace,
           sandboxes: sandboxes,
+          runtime_env: CodingAgent.Core.Workspace.Environment.runtime_env(state.id),
           model: model,
           agent: agent,
           interactive: true,
@@ -1683,8 +1684,13 @@ defmodule CodingAgent.UI.BreezeTui do
 
       {:error, _} ->
         with {:ok, loaded} <- Store.load(id),
+             {:ok, runtime_env} <- Session.env_for_resume(loaded),
              {:ok, _pid} <-
-               Session.resume(loaded, interactive: true, test_mode: test_mode?),
+               Session.resume(loaded,
+                 interactive: true,
+                 test_mode: test_mode?,
+                 runtime_env: runtime_env
+               ),
              {:ok, state} <- Session.state(id) do
           {:ok, state}
         else
@@ -3029,10 +3035,17 @@ defmodule CodingAgent.UI.BreezeTui do
   defp resume_session(resume_id, test_mode?) do
     with {:ok, full_id} <- Store.resolve_id(resume_id),
          {:ok, state} <- Store.load(full_id),
-         {:ok, _pid} <- Session.resume(state, interactive: true, test_mode: test_mode?),
+         {:ok, runtime_env} <- Session.env_for_resume(state),
+         {:ok, _pid} <-
+           Session.resume(state,
+             interactive: true,
+             test_mode: test_mode?,
+             runtime_env: runtime_env
+           ),
          {:ok, live} <- Session.state(full_id) do
       {full_id, live}
     else
+      {:error, reason} -> fail_session_start("could not resume #{resume_id}: #{inspect(reason)}")
       _ -> fail_session_start("could not resume #{resume_id}")
     end
   end
@@ -3049,6 +3062,7 @@ defmodule CodingAgent.UI.BreezeTui do
         id: id,
         workspace: workspace,
         sandboxes: sandboxes,
+        runtime_env: Keyword.get(opts, :runtime_env, %{}),
         model: model,
         agent: opts[:agent],
         interactive: Keyword.get(opts, :interactive, true),

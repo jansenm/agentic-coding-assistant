@@ -60,6 +60,8 @@ defmodule CodingAgent.Core.Tools do
           optional(:sandbox) => Sandbox.t() | nil,
           optional(:policy) => CodingAgent.Core.Permissions.t() | nil,
           optional(:mounts) => CodingAgent.Core.Sandbox.Mounts.t(),
+          optional(:env) => %{String.t() => String.t()},
+          optional(:sandbox_envs) => %{String.t() => %{String.t() => String.t()}},
           optional(:session_id) => String.t() | nil,
           optional(:scratch) => String.t() | nil,
           optional(:shell_mode) => CodingAgent.Core.Permissions.shell_mode(),
@@ -260,12 +262,26 @@ defmodule CodingAgent.Core.Tools do
       sandbox: sandbox,
       policy: sandbox.policy || Map.get(scope, :policy),
       mounts: mounts,
+      env: sandbox_env(scope, sandbox),
+      sandbox_envs: Map.get(scope, :sandbox_envs, %{}),
       session_id: Map.get(scope, :session_id),
       shell_mode: Sandbox.shell_mode(sandbox),
       depth: Map.get(scope, :depth, 0),
       subagents: Map.get(scope, :subagents, []),
       read_only: Sandbox.read_only?(sandbox) or profile[:read_only] == true
     }
+  end
+
+  defp sandbox_env(scope, sandbox) do
+    key = CodingAgent.Core.Workspace.Environment.key(sandbox)
+
+    case Map.get(scope, :sandbox_envs, %{}) do
+      envs when is_map(envs) and map_size(envs) > 0 ->
+        Map.get(envs, key, Map.get(scope, :env, %{})) || %{}
+
+      _ ->
+        Map.get(scope, :env, %{}) || %{}
+    end
   end
 
   defp available_message(sboxes) do
@@ -379,6 +395,7 @@ defmodule CodingAgent.Core.Tools do
       # one (a bare test) simply keeps the deadline.
       session_id: Map.get(scope, :session_id),
       scratch: Map.get(scope, :scratch) || CodingAgent.Core.Session.Scratch.from_scope(scope),
+      env: Map.get(scope, :env, %{}) || %{},
       rw: Map.get(mounts, :rw, []),
       ro: Map.get(mounts, :ro, []),
       hide: Map.get(mounts, :hide, [])

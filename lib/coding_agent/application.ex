@@ -35,6 +35,7 @@ defmodule CodingAgent.Application do
       # owner preserves registrations across a WriterLock restart
       CodingAgent.Core.Workspace.WriterLock.Table,
       CodingAgent.Core.Workspace.WriterLock,
+      CodingAgent.Core.Workspace.Environment.Table,
       # owns the model catalog (llm_db): warms it in the background so the
       # session mount never blocks on the ~3.7s cold load, and is the one
       # access point for our code (ADR 039).

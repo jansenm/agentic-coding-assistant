@@ -55,6 +55,7 @@ defmodule CodingAgent.Core.Sandbox do
           optional(:root_ro) => boolean(),
           optional(:session_id) => String.t() | nil,
           optional(:scratch) => String.t() | nil,
+          optional(:env) => %{String.t() => String.t()},
           optional(:rw) => [String.t()],
           optional(:ro) => [String.t()],
           optional(:hide) => [String.t()]

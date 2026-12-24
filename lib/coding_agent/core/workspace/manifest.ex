@@ -201,7 +201,8 @@ defmodule CodingAgent.Core.Workspace.Manifest do
           description: get_field(data, :description),
           members: members,
           shape: shape,
-          manifest_hash: manifest_hash(data)
+          manifest_hash: manifest_hash(data),
+          gitspace?: true
         )
 
       {:ok, %{workspace: workspace, sandboxes: sandboxes}}

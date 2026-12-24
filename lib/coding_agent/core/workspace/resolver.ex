@@ -31,11 +31,14 @@ defmodule CodingAgent.Core.Workspace.Resolver do
     * `:env` — environment map (defaults to the process environment);
     * `:cwd` — directory used for auto-detection/fallback;
     * `:gitspace_runner` — `fn env_map, cwd -> {:ok, json_or_map} | {:error, reason}`;
+    * `:gitspace_env_runner` — `fn target, env_map, cwd -> {:ok, json_or_map} | {:error, reason}`
+      used to resolve `gitspace env <target> --values --json` per sandbox;
+    * `:resolve_env` — set `false` to skip workspace env resolution (tests/tools);
     * `:auto_detect` — set `false` to skip the CLI probe.
   """
 
   alias CodingAgent.Core.Workspace
-  alias CodingAgent.Core.Workspace.{Manifest, Sandbox}
+  alias CodingAgent.Core.Workspace.{Environment, Manifest, Sandbox}
 
   @manifest_env_vars ~w(CODING_AGENT_WORKSPACE_MANIFEST AGENT_WORKSPACE_MANIFEST)
 
@@ -54,33 +57,50 @@ defmodule CodingAgent.Core.Workspace.Resolver do
   @type resolved :: %{
           workspace: Workspace.t(),
           sandboxes: [Sandbox.t()],
-          source: source()
+          source: source(),
+          env: Environment.sandbox_env()
         }
 
-  @doc "Resolves the workspace context."
+  @doc "Resolves the workspace context, including runtime-only Gitspace env."
   @spec resolve(keyword()) :: {:ok, resolved()} | {:error, term()}
   def resolve(opts \\ []) do
     env = normalize_env(Keyword.get(opts, :env))
     cwd = opts |> Keyword.get(:cwd) |> default_cwd()
 
-    cond do
-      manifest = Keyword.get(opts, :manifest) ->
-        manifest
-        |> parse_manifest_input()
-        |> with_source(:manifest)
+    result =
+      cond do
+        manifest = Keyword.get(opts, :manifest) ->
+          manifest
+          |> parse_manifest_input()
+          |> with_source(:manifest)
 
-      path = Keyword.get(opts, :manifest_path) ->
-        path
-        |> Manifest.from_file()
-        |> with_source(:manifest)
+        path = Keyword.get(opts, :manifest_path) ->
+          path
+          |> Manifest.from_file()
+          |> with_source(:manifest)
 
-      env_manifest = manifest_from_env(env) ->
-        env_manifest
-        |> parse_env_manifest()
-        |> with_source(:manifest)
+        env_manifest = manifest_from_env(env) ->
+          env_manifest
+          |> parse_env_manifest()
+          |> with_source(:manifest)
 
-      true ->
-        resolve_detected(opts, env, cwd)
+        true ->
+          resolve_detected(opts, env, cwd)
+      end
+
+    with {:ok, resolved} <- result do
+      attach_environment(resolved, opts)
+    end
+  end
+
+  defp attach_environment(%{source: :fallback} = resolved, _opts) do
+    {:ok, Map.put(resolved, :env, %{})}
+  end
+
+  defp attach_environment(%{} = resolved, opts) do
+    case Environment.resolve(resolved, opts) do
+      {:ok, env} -> {:ok, Map.put(resolved, :env, env)}
+      {:error, error} -> {:error, error}
     end
   end
 
@@ -256,7 +276,8 @@ defmodule CodingAgent.Core.Workspace.Resolver do
         topic: topic,
         root: root,
         marker_path: if(File.regular?(marker), do: marker, else: nil),
-        labels: Enum.sort(labels)
+        labels: Enum.sort(labels),
+        gitspace?: true
       )
 
     %{workspace: workspace, sandboxes: [sandbox]}

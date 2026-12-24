@@ -39,7 +39,8 @@ defmodule CodingAgent.Core.Workspace do
           description: String.t() | nil,
           members: [map()],
           shape: [map()],
-          manifest_hash: String.t() | nil
+          manifest_hash: String.t() | nil,
+          gitspace?: boolean()
         }
 
   defstruct name: nil,
@@ -51,7 +52,8 @@ defmodule CodingAgent.Core.Workspace do
             description: nil,
             members: [],
             shape: [],
-            manifest_hash: nil
+            manifest_hash: nil,
+            gitspace?: false
 
   @doc "Builds a workspace from keyword/map options."
   @spec new(keyword() | map()) :: t()
@@ -68,7 +70,9 @@ defmodule CodingAgent.Core.Workspace do
       description: Map.get(opts, :description),
       members: List.wrap(Map.get(opts, :members)),
       shape: List.wrap(Map.get(opts, :shape)),
-      manifest_hash: Map.get(opts, :manifest_hash)
+      manifest_hash: Map.get(opts, :manifest_hash),
+      gitspace?:
+        Map.get(opts, :gitspace?, false) == true or is_binary(Map.get(opts, :manifest_hash))
     }
   end
 

@@ -35,13 +35,23 @@ defmodule CodingAgent.Core.Session.Transition do
   alias CodingAgent.Core.Handoff.Artifact
   alias CodingAgent.Core.Session.{Prompt, Scratch, State, Subagent, Timing, Usage}
   alias CodingAgent.Core.Tools.Git
-  alias CodingAgent.Core.Workspace.{Manifest, Sandbox, WriterLock}
+  alias CodingAgent.Core.Workspace.{Environment, Manifest, Sandbox, WriterLock}
 
   @type meta :: map()
 
   @doc "Moves a state to a target workspace/sandboxes (same session id)."
   @spec move(State.t(), keyword()) :: {:ok, State.t(), meta()} | {:error, term()}
   def move(%State{} = state, opts) when is_list(opts) do
+    case move_with_env(state, opts) do
+      {:ok, new_state, meta, _runtime_env} -> {:ok, new_state, meta}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc false
+  @spec move_with_env(State.t(), keyword()) ::
+          {:ok, State.t(), meta(), map()} | {:error, term()}
+  def move_with_env(%State{} = state, opts) when is_list(opts) do
     do_move(state, opts)
   rescue
     error -> {:error, {:transition_failed, Exception.message(error)}}
@@ -50,6 +60,16 @@ defmodule CodingAgent.Core.Session.Transition do
   @doc "Forks a state into a new session id with a fresh binding."
   @spec fork(State.t(), keyword()) :: {:ok, State.t(), meta()} | {:error, term()}
   def fork(%State{} = state, opts) when is_list(opts) do
+    case fork_with_env(state, opts) do
+      {:ok, new_state, meta, _runtime_env} -> {:ok, new_state, meta}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc false
+  @spec fork_with_env(State.t(), keyword()) ::
+          {:ok, State.t(), meta(), map()} | {:error, term()}
+  def fork_with_env(%State{} = state, opts) when is_list(opts) do
     do_fork(state, opts)
   rescue
     error -> {:error, {:transition_failed, Exception.message(error)}}
@@ -58,7 +78,7 @@ defmodule CodingAgent.Core.Session.Transition do
   defp do_move(%State{} = state, opts) do
     with {:ok, old} <- active_binding(state),
          :ok <- boundary(state),
-         {:ok, workspace, sandboxes} <- target_context(opts),
+         {:ok, workspace, sandboxes, runtime_env} <- target_context(opts),
          :ok <- validate_target(state, workspace, sandboxes),
          :ok <- check_dirty(state, opts),
          {:ok, built} <- safe_build_transition(state, workspace, sandboxes, opts, :move),
@@ -129,7 +149,7 @@ defmodule CodingAgent.Core.Session.Transition do
         reason: reason
       }
 
-      {:ok, new_state, meta}
+      {:ok, new_state, meta, runtime_env}
     end
   end
 
@@ -139,7 +159,7 @@ defmodule CodingAgent.Core.Session.Transition do
 
     with {:ok, old} <- active_binding(state),
          :ok <- boundary(state),
-         {:ok, workspace, sandboxes} <- target_context(opts),
+         {:ok, workspace, sandboxes, runtime_env} <- target_context(opts),
          :ok <- validate_target(state, workspace, sandboxes),
          :ok <- check_dirty(state, opts),
          {:ok, built} <- safe_build_transition(state, workspace, sandboxes, opts, :fork),
@@ -218,7 +238,7 @@ defmodule CodingAgent.Core.Session.Transition do
         active_sandbox: Sandbox.label(first)
       }
 
-      {:ok, new_state, meta}
+      {:ok, new_state, meta, runtime_env}
     end
   end
 
@@ -231,6 +251,16 @@ defmodule CodingAgent.Core.Session.Transition do
   """
   @spec handoff(Artifact.t(), keyword()) :: {:ok, State.t(), meta()} | {:error, term()}
   def handoff(%Artifact{} = artifact, opts) when is_list(opts) do
+    case handoff_with_env(artifact, opts) do
+      {:ok, new_state, meta, _runtime_env} -> {:ok, new_state, meta}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc false
+  @spec handoff_with_env(Artifact.t(), keyword()) ::
+          {:ok, State.t(), meta(), map()} | {:error, term()}
+  def handoff_with_env(%Artifact{} = artifact, opts) when is_list(opts) do
     do_handoff(artifact, opts)
   rescue
     error -> {:error, {:transition_failed, Exception.message(error)}}
@@ -240,7 +270,7 @@ defmodule CodingAgent.Core.Session.Transition do
     new_id = Keyword.get(opts, :id) || CodingAgent.Core.ID.new("tui")
     opts = Keyword.put(opts, :id, new_id)
 
-    with {:ok, workspace, sandboxes} <- target_context(opts),
+    with {:ok, workspace, sandboxes, runtime_env} <- target_context(opts),
          :ok <- validate_handoff_project(artifact, workspace),
          :ok <- validate_handoff_target(workspace, sandboxes),
          {:ok, built} <- safe_build_handoff(artifact, workspace, sandboxes, new_id, opts),
@@ -307,7 +337,7 @@ defmodule CodingAgent.Core.Session.Transition do
         active_sandbox: Sandbox.label(first)
       }
 
-      {:ok, state, meta}
+      {:ok, state, meta, runtime_env}
     end
   end
 
@@ -356,12 +386,20 @@ defmodule CodingAgent.Core.Session.Transition do
   defp resolve_manifest_target(opts) do
     manifest_opts =
       opts
-      |> Keyword.take([:manifest, :manifest_path, :env, :cwd, :gitspace_runner])
+      |> Keyword.take([
+        :manifest,
+        :manifest_path,
+        :env,
+        :cwd,
+        :gitspace_runner,
+        :gitspace_env_runner,
+        :resolve_env
+      ])
       |> Keyword.put(:auto_detect, false)
 
     case Workspace.Resolver.resolve(manifest_opts) do
-      {:ok, %{workspace: workspace, sandboxes: sandboxes}} ->
-        normalize_target(workspace, sandboxes)
+      {:ok, %{workspace: workspace, sandboxes: sandboxes} = resolved} ->
+        normalize_target(workspace, sandboxes, Map.get(resolved, :env, %{}))
 
       {:error, reason} ->
         {:error, {:invalid_target, reason}}
@@ -394,10 +432,25 @@ defmodule CodingAgent.Core.Session.Transition do
           {nil, nil}
       end
 
-    normalize_target(workspace, sandboxes)
+    normalize_target(workspace, sandboxes, Keyword.get(opts, :runtime_env, %{}))
+    |> resolve_inline_env(opts)
   end
 
-  defp normalize_target(%Workspace{} = workspace, sandboxes) do
+  defp resolve_inline_env({:ok, %Workspace{} = workspace, sandboxes, runtime_env}, opts)
+       when is_map(runtime_env) and map_size(runtime_env) == 0 do
+    if Map.get(workspace, :gitspace?, false) do
+      case Environment.resolve_for_workspace(workspace, sandboxes, opts) do
+        {:ok, env} -> {:ok, workspace, sandboxes, env}
+        {:error, _} = error -> error
+      end
+    else
+      {:ok, workspace, sandboxes, runtime_env}
+    end
+  end
+
+  defp resolve_inline_env(result, _opts), do: result
+
+  defp normalize_target(%Workspace{} = workspace, sandboxes, runtime_env) do
     root = Workspace.root(workspace)
 
     cond do
@@ -406,7 +459,7 @@ defmodule CodingAgent.Core.Session.Transition do
 
       is_list(sandboxes) and sandboxes != [] ->
         if Enum.all?(sandboxes, &is_map/1) do
-          {:ok, workspace, Enum.map(sandboxes, &Sandbox.from_map/1)}
+          {:ok, workspace, Enum.map(sandboxes, &Sandbox.from_map/1), runtime_env}
         else
           {:error, {:invalid_target, :invalid_sandboxes}}
         end
@@ -416,14 +469,15 @@ defmodule CodingAgent.Core.Session.Transition do
 
         if list == [],
           do: {:error, {:invalid_target, :no_sandboxes}},
-          else: {:ok, workspace, list}
+          else: {:ok, workspace, list, runtime_env}
 
       true ->
         {:error, {:invalid_target, :invalid_sandboxes}}
     end
   end
 
-  defp normalize_target(_other, _sandboxes), do: {:error, {:invalid_target, :missing_workspace}}
+  defp normalize_target(_other, _sandboxes, _runtime_env),
+    do: {:error, {:invalid_target, :missing_workspace}}
 
   defp sandboxes_from_workspace(%Workspace{} = workspace, root) do
     members = workspace.members

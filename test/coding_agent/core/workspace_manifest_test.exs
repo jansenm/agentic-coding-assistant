@@ -100,6 +100,22 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
     Jason.encode!(%{"schema_version" => 1, "ok" => true, "data" => data})
   end
 
+  defp env_runner(entries \\ %{"DEMO_ENV" => "resolved"}) do
+    fn target, _env, _cwd ->
+      assert is_binary(target)
+
+      {:ok,
+       %{
+         "schema_version" => 1,
+         "ok" => true,
+         "data" => %{
+           "entries" =>
+             Enum.map(entries, fn {key, value} -> %{"key" => key, "value" => value} end)
+         }
+       }}
+    end
+  end
+
   describe "manifest parsing" do
     test "maps the Gitspace manifest into workspace and sandboxes", %{root: root} do
       data = manifest_data(root)
@@ -225,24 +241,45 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
       File.write!(path, json)
 
       assert {:ok, %{source: :manifest, workspace: workspace, sandboxes: [_, _]}} =
-               Resolver.resolve(manifest: data, cwd: root, auto_detect: false)
+               Resolver.resolve(
+                 manifest: data,
+                 cwd: root,
+                 auto_detect: false,
+                 gitspace_env_runner: env_runner()
+               )
 
       assert workspace.name == "demo@topic"
 
       assert {:ok, %{source: :manifest, workspace: ^workspace}} =
-               Resolver.resolve(manifest: json, cwd: root, auto_detect: false)
+               Resolver.resolve(
+                 manifest: json,
+                 cwd: root,
+                 auto_detect: false,
+                 gitspace_env_runner: env_runner()
+               )
 
       assert {:ok, %{source: :manifest, workspace: ^workspace}} =
-               Resolver.resolve(manifest_path: path, cwd: root, auto_detect: false)
+               Resolver.resolve(
+                 manifest_path: path,
+                 cwd: root,
+                 auto_detect: false,
+                 gitspace_env_runner: env_runner()
+               )
 
       assert {:ok, %{source: :manifest, workspace: ^workspace}} =
-               Resolver.resolve(manifest: path, cwd: root, auto_detect: false)
+               Resolver.resolve(
+                 manifest: path,
+                 cwd: root,
+                 auto_detect: false,
+                 gitspace_env_runner: env_runner()
+               )
 
       assert {:ok, %{source: :manifest, workspace: ^workspace}} =
                Resolver.resolve(
                  env: %{"CODING_AGENT_WORKSPACE_MANIFEST" => path},
                  cwd: root,
-                 auto_detect: false
+                 auto_detect: false,
+                 gitspace_env_runner: env_runner()
                )
     end
 
@@ -259,7 +296,8 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
                Resolver.resolve(
                  cwd: root,
                  env: %{"GITSPACE_PROJECT" => "demo"},
-                 gitspace_runner: runner
+                 gitspace_runner: runner,
+                 gitspace_env_runner: env_runner()
                )
 
       assert workspace.name == "demo@topic"
@@ -314,8 +352,15 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
 
       runner = fn _env, _cwd -> {:error, :gitspace_unavailable} end
 
-      assert {:ok, %{source: :env, workspace: workspace, sandboxes: [sandbox]}} =
-               Resolver.resolve(cwd: ws_root, env: env, gitspace_runner: runner)
+      assert {:ok, %{source: :env, workspace: workspace, sandboxes: [sandbox], env: env_map}} =
+               Resolver.resolve(
+                 cwd: ws_root,
+                 env: env,
+                 gitspace_runner: runner,
+                 gitspace_env_runner: env_runner()
+               )
+
+      assert env_map == %{"agent" => %{"DEMO_ENV" => "resolved"}}
 
       assert workspace.name == "demo@topic"
       assert workspace.project == "demo"
@@ -339,7 +384,17 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
       bin = Path.join(root, "bin")
       File.mkdir_p!(bin)
       shim = Path.join(bin, "gitspace")
-      File.write!(shim, "#!/bin/sh\ncat #{manifest_path}\n")
+
+      File.write!(
+        shim,
+        "#!/bin/sh\n" <>
+          "if [ \"$1\" = \"env\" ]; then\n" <>
+          "  printf '{\"ok\":true,\"schema_version\":1,\"data\":{\"entries\":[{\"key\":\"DEMO_ENV\",\"value\":\"from-cli\"}]}}'\n" <>
+          "else\n" <>
+          "  cat #{manifest_path}\n" <>
+          "fi\n"
+      )
+
       File.chmod!(shim, 0o755)
 
       old_path = System.get_env("PATH")
@@ -351,10 +406,11 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
           else: System.delete_env("PATH")
       end)
 
-      assert {:ok, %{source: :manifest, workspace: workspace, sandboxes: [_, _]}} =
+      assert {:ok, %{source: :manifest, workspace: workspace, sandboxes: [_, _], env: env_map}} =
                Resolver.resolve(cwd: root, env: System.get_env())
 
       assert workspace.name == "demo@topic"
+      assert env_map["alpha"] == %{"DEMO_ENV" => "from-cli"}
 
       assert {:ok, %{source: :manifest, workspace: ^workspace}} =
                CodingAgent.CLI.resolve_workspace(workspace_manifest: manifest_path)
@@ -391,8 +447,15 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
       data = manifest_data(root)
       id = "manifest-session-#{System.unique_integer([:positive])}"
 
-      assert {:ok, %{workspace: workspace, sandboxes: sandboxes}} =
-               Resolver.resolve(manifest: envelope(data), cwd: root, auto_detect: false)
+      assert {:ok, %{workspace: workspace, sandboxes: sandboxes, env: env_map}} =
+               Resolver.resolve(
+                 manifest: envelope(data),
+                 cwd: root,
+                 auto_detect: false,
+                 gitspace_env_runner: env_runner()
+               )
+
+      assert env_map["alpha"] == %{"DEMO_ENV" => "resolved"}
 
       {:ok, _} =
         Session.Supervisor.start_session(

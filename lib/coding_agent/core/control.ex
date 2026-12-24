@@ -17,7 +17,7 @@ defmodule CodingAgent.Core.Control do
   alias CodingAgent.Core.{Config, Handoff, Session, Workspace}
   alias CodingAgent.Core.Workspace.Lifecycle
   alias CodingAgent.Core.Session.{Index, Store}
-  alias CodingAgent.Core.Workspace.Sandbox
+  alias CodingAgent.Core.Workspace.{Environment, Sandbox}
 
   # -- Query / listing --------------------------------------------------------
 
@@ -59,7 +59,7 @@ defmodule CodingAgent.Core.Control do
   """
   @spec create_session(term(), keyword()) :: {:ok, Session.State.t()} | {:error, term()}
   def create_session(workspace, opts \\ []) when is_list(opts) do
-    with {:ok, workspace, sandboxes} <- resolve_context(workspace, opts),
+    with {:ok, workspace, sandboxes, runtime_env} <- resolve_context(workspace, opts),
          :ok <- validate_sandboxes(sandboxes),
          {:ok, id} <- reserve_session_id(Keyword.get(opts, :id)),
          snapshot <- Config.snapshot(workspace, List.first(sandboxes)),
@@ -77,12 +77,14 @@ defmodule CodingAgent.Core.Control do
           :manifest,
           :manifest_path,
           :env,
-          :cwd
+          :cwd,
+          :runtime_env
         ])
         |> Keyword.merge(
           id: id,
           workspace: workspace,
           sandboxes: sandboxes,
+          runtime_env: runtime_env,
           model: model,
           agent: agent,
           interactive: Keyword.get(opts, :interactive, true),
@@ -129,10 +131,12 @@ defmodule CodingAgent.Core.Control do
 
   defp attach_from_store(id, opts) do
     with {:ok, stored} <- Store.load(id),
+         {:ok, runtime_env} <- stored_runtime_env(stored, opts),
          {:ok, _pid} <-
            Session.resume(stored,
              interactive: Keyword.get(opts, :interactive, true),
-             test_mode: Keyword.get(opts, :test_mode, stored.test_mode)
+             test_mode: Keyword.get(opts, :test_mode, stored.test_mode),
+             runtime_env: runtime_env
            ),
          {:ok, state} <- Session.state(id) do
       {:ok, state}
@@ -141,6 +145,11 @@ defmodule CodingAgent.Core.Control do
       {:error, reason} -> {:error, reason}
       other -> {:error, other}
     end
+  end
+
+  defp stored_runtime_env(stored, opts) do
+    workspace = Session.State.workspace(stored) || Workspace.from_root(Session.State.root(stored))
+    Environment.resolve_for_workspace(workspace, Session.State.sandboxes(stored), opts)
   end
 
   @doc """
@@ -189,7 +198,7 @@ defmodule CodingAgent.Core.Control do
             %{acc | skipped: [summary.id | acc.skipped]}
 
           {:error, :not_found} ->
-            case resume_persisted(summary.id) do
+            case resume_persisted(summary.id, opts) do
               {:ok, _pid} -> %{acc | resumed: [summary.id | acc.resumed]}
               {:error, reason} -> %{acc | failed: [{summary.id, reason} | acc.failed]}
             end
@@ -215,9 +224,11 @@ defmodule CodingAgent.Core.Control do
 
   defp rehydrate_candidate?(_summary, _only), do: false
 
-  defp resume_persisted(id) do
+  defp resume_persisted(id, opts) do
     with {:ok, stored} <- Store.load(id),
-         {:ok, pid} <- Session.resume(stored, interactive: true) do
+         {:ok, runtime_env} <- stored_runtime_env(stored, opts),
+         {:ok, pid} <-
+           Session.resume(stored, interactive: true, runtime_env: runtime_env) do
       {:ok, pid}
     else
       {:error, :enoent} -> {:error, :not_found}
@@ -306,9 +317,11 @@ defmodule CodingAgent.Core.Control do
   # -- Context/validation helpers --------------------------------------------
 
   defp resolve_context(%Workspace{} = workspace, opts) do
+    runtime_env = Keyword.get(opts, :runtime_env, %{})
+
     cond do
       Keyword.has_key?(opts, :sandboxes) ->
-        {:ok, workspace, List.wrap(Keyword.get(opts, :sandboxes))}
+        {:ok, workspace, List.wrap(Keyword.get(opts, :sandboxes)), runtime_env}
 
       workspace.shape not in [nil, []] ->
         {:error, {:missing_sandboxes, workspace.name}}
@@ -316,24 +329,36 @@ defmodule CodingAgent.Core.Control do
       true ->
         case Workspace.root(workspace) do
           nil -> {:error, :invalid_workspace}
-          root -> {:ok, workspace, [Sandbox.from_root(root)]}
+          root -> {:ok, workspace, [Sandbox.from_root(root)], runtime_env}
         end
     end
   end
 
-  defp resolve_context(%{workspace: %Workspace{} = workspace, sandboxes: sandboxes}, _opts) do
-    {:ok, workspace, List.wrap(sandboxes)}
+  defp resolve_context(
+         %{workspace: %Workspace{} = workspace, sandboxes: sandboxes} = resolved,
+         opts
+       ) do
+    env = Map.get(resolved, :env) || Keyword.get(opts, :runtime_env, %{})
+    {:ok, workspace, List.wrap(sandboxes), env}
   end
 
   defp resolve_context(manifest, opts) when is_map(manifest) or is_binary(manifest) do
     resolver_opts =
       opts
-      |> Keyword.take([:manifest_path, :env, :cwd, :gitspace_runner, :auto_detect])
+      |> Keyword.take([
+        :manifest_path,
+        :env,
+        :cwd,
+        :gitspace_runner,
+        :gitspace_env_runner,
+        :resolve_env,
+        :auto_detect
+      ])
       |> Keyword.put(:manifest, manifest)
 
     case Workspace.Resolver.resolve(resolver_opts) do
-      {:ok, %{workspace: workspace, sandboxes: sandboxes}} ->
-        {:ok, workspace, sandboxes}
+      {:ok, %{workspace: workspace, sandboxes: sandboxes, env: env}} ->
+        {:ok, workspace, sandboxes, env}
 
       {:error, reason} ->
         {:error, {:invalid_workspace, reason}}

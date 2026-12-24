@@ -294,6 +294,23 @@ defmodule CodingAgent.Core.Session do
   end
 
   @doc """
+  Resolves runtime-only workspace environment for resuming a persisted
+  session (the store never carries secrets). Plain fallback sessions
+  return an empty map.
+  """
+  @spec env_for_resume(State.t(), keyword()) ::
+          {:ok, CodingAgent.Core.Workspace.Environment.sandbox_env()} | {:error, term()}
+  def env_for_resume(%State{} = state, opts \\ []) do
+    workspace = State.workspace(state) || Workspace.from_root(State.root(state))
+
+    CodingAgent.Core.Workspace.Environment.resolve_for_workspace(
+      workspace,
+      State.sandboxes(state),
+      opts
+    )
+  end
+
+  @doc """
   Resumes a persisted state under the session supervisor. Returns
   `{:ok, pid}` or the supervisor's error. The caller subscribes if it
   wants events.
@@ -463,11 +480,11 @@ defmodule CodingAgent.Core.Session do
   defp offline_fork(id, opts) do
     case offline_load(id) do
       {:ok, state} ->
-        case Transition.fork(state, opts) do
-          {:ok, fork_state, _meta} ->
+        case Transition.fork_with_env(state, opts) do
+          {:ok, fork_state, _meta, runtime_env} ->
             case ensure_new_session_id(fork_state.id) do
               :ok ->
-                persist_fork(fork_state, id)
+                persist_fork(fork_state, id, &Store.copy_display/2, runtime_env: runtime_env)
 
               {:error, reason} ->
                 _ = WriterLock.release(fork_state.id)
@@ -681,6 +698,8 @@ defmodule CodingAgent.Core.Session do
     end
 
     test_mode = Keyword.get(opts, :test_mode, false)
+    runtime_env = Keyword.get(opts, :runtime_env, %{})
+    runtime_env = if is_map(runtime_env), do: runtime_env, else: %{}
 
     # Drop checkpoint refs of sessions that are GONE (review N54): a killed
     # TUI leaves refs behind, and (before N53) each pinned its whole tree.
@@ -945,12 +964,14 @@ defmodule CodingAgent.Core.Session do
     if state.depth == 0 do
       case WriterLock.set_owners(state.id, State.sandbox_roots(state), self()) do
         :ok ->
+          CodingAgent.Core.Workspace.Environment.Table.put(id, runtime_env, self())
           {:ok, state}
 
         {:error, reason} ->
           {:stop, {:writer_lock_unavailable, reason}}
       end
     else
+      CodingAgent.Core.Workspace.Environment.Table.put(id, runtime_env, self())
       {:ok, state}
     end
   end
@@ -2012,6 +2033,7 @@ defmodule CodingAgent.Core.Session do
     stop_task_pid(state.boundary_pid)
     stop_task_pid(state.idle_compaction_pid)
     Interrupt.clear(state.id)
+    CodingAgent.Core.Workspace.Environment.Table.delete(state.id, self())
     WriterLock.release(state.id)
     :ok
   end
@@ -2034,6 +2056,7 @@ defmodule CodingAgent.Core.Session do
 
         {:DOWN, ^ref, :process, ^session, _reason} ->
           Interrupt.clear_for(id, session)
+          CodingAgent.Core.Workspace.Environment.Table.delete(id, session)
           :ok
       end
     end)
@@ -2621,14 +2644,17 @@ defmodule CodingAgent.Core.Session do
   # -- Boundary tasks (undo/move/fork) --------------------------------------
 
   defp run_fork(snapshot, opts, session, source_id) do
-    case Transition.fork(snapshot, Keyword.put(opts, :lock_owner, session)) do
-      {:ok, fork_state, _meta} ->
+    case Transition.fork_with_env(snapshot, Keyword.put(opts, :lock_owner, session)) do
+      {:ok, fork_state, _meta, runtime_env} ->
         case ensure_new_session_id(fork_state.id) do
           :ok ->
             # This runs inside the boundary task. A normal task exit means
             # the fork result is on its way to the session; a kill/crash
             # before that must roll the fork back.
-            persist_fork(fork_state, source_id, &Store.copy_display/2, owner_exit_commits?: true)
+            persist_fork(fork_state, source_id, &Store.copy_display/2,
+              owner_exit_commits?: true,
+              runtime_env: runtime_env
+            )
 
           {:error, reason} ->
             _ = WriterLock.release(fork_state.id)
@@ -2647,7 +2673,7 @@ defmodule CodingAgent.Core.Session do
 
         {:ok,
          start_boundary(state, from, :move, fn snapshot ->
-           Transition.move(snapshot, Keyword.put(opts, :lock_owner, session))
+           Transition.move_with_env(snapshot, Keyword.put(opts, :lock_owner, session))
          end)}
 
       {:error, reason} ->
@@ -2749,7 +2775,8 @@ defmodule CodingAgent.Core.Session do
               {{:error, reason}, state}
           end
 
-        {:move, {:ok, new_state, meta}} ->
+        {:move, {:ok, new_state, meta, runtime_env}} ->
+          CodingAgent.Core.Workspace.Environment.Table.put(state.id, runtime_env, self())
           new_state = merge_runtime(state, new_state)
           persist(new_state)
 
@@ -4894,15 +4921,13 @@ defmodule CodingAgent.Core.Session do
     persist_fork(fork_state, source_id, copy_display_fun)
   end
 
-  defp persist_fork(fork_state, source_id),
-    do: persist_fork(fork_state, source_id, &Store.copy_display/2)
-
   defp persist_fork(fork_state, source_id, copy_display_fun, opts \\ []) do
     owner_exit_commits? = Keyword.get(opts, :owner_exit_commits?, false)
+    runtime_env = Keyword.get(opts, :runtime_env, %{})
     watcher = watch_fork(fork_state.id, owner_exit_commits?)
 
     result =
-      case save_and_start_fork(fork_state) do
+      case save_and_start_fork(fork_state, runtime_env) do
         {:ok, pid} ->
           result =
             try do
@@ -4974,13 +4999,14 @@ defmodule CodingAgent.Core.Session do
   # Only the save + start step is wrapped here. Once resume/2 returned a pid,
   # the caller's finalize block catches its own errors WITH the pid in hand
   # so a late exception can still stop the started process in cleanup_fork/2.
-  defp save_and_start_fork(fork_state) do
+  defp save_and_start_fork(fork_state, runtime_env) do
     try do
       case Store.save(fork_state) do
         :ok ->
           case resume(fork_state,
                  test_mode: fork_state.test_mode,
-                 interactive: fork_state.interactive
+                 interactive: fork_state.interactive,
+                 runtime_env: runtime_env
                ) do
             {:ok, pid} -> {:ok, pid}
             {:error, reason} -> {:error, reason}

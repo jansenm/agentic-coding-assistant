@@ -202,6 +202,7 @@ defmodule CodingAgent.Core.Tools.Shell do
       root_ro: shell_mode == :ro or read_only,
       session_id: session_id(scope),
       scratch: scratch(scope),
+      env: Map.get(scope, :env, %{}) || %{},
       rw: Map.get(mounts, :rw, []),
       ro: Map.get(mounts, :ro, []),
       hide: Map.get(mounts, :hide, [])

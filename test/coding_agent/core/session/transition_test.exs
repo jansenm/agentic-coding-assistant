@@ -626,11 +626,24 @@ defmodule CodingAgent.Core.Session.TransitionTest do
 
     start_session(id, source.workspace, source.sandboxes)
 
+    env_runner = fn _target, _env, _cwd ->
+      {:ok,
+       %{
+         "ok" => true,
+         "schema_version" => 1,
+         "data" => %{"entries" => [%{"key" => "MOVA", "value" => "yes"}]}
+       }}
+    end
+
     assert {:ok, moved} =
              Session.move(id,
                manifest: manifest_data(target),
-               on_dirty: :allow
+               on_dirty: :allow,
+               gitspace_env_runner: env_runner
              )
+
+    assert CodingAgent.Core.Workspace.Environment.runtime_env(id)["alpha"] == %{"MOVA" => "yes"}
+    refute Map.has_key?(moved, :runtime_env)
 
     assert moved.id == id
     assert State.workspace(moved).name == "target-m@topic"
@@ -643,7 +656,8 @@ defmodule CodingAgent.Core.Session.TransitionTest do
     assert {:ok, forked} =
              Session.fork(id,
                manifest_path: manifest_path,
-               on_dirty: :allow
+               on_dirty: :allow,
+               gitspace_env_runner: env_runner
              )
 
     on_exit(fn -> Session.stop(forked.id) end)

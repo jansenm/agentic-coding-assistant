@@ -556,7 +556,10 @@ defmodule CodingAgent.Core.HandoffTest do
                manifest_path: manifest_path,
                model: "openai:gpt-4o",
                agent: "build",
-               test_mode: true
+               test_mode: true,
+               gitspace_env_runner: fn _target, _env, _cwd ->
+                 {:ok, %{"ok" => true, "schema_version" => 1, "data" => %{"entries" => []}}}
+               end
              )
 
     on_exit(fn -> Session.stop(delivered.id) end)
