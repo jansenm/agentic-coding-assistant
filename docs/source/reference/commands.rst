@@ -6,8 +6,9 @@ Commands reference
 ==================
 
 The commands the human can type in the composer, introduced by ``/`` at
-a word boundary (ADR 034). ``/help`` in the program prints the same list;
-``/`` opens a live-filtered palette. Every command is defined once, in
+a word boundary (ADR 034). ``/help`` in the program prints the same list
+grouped by category (alphabetical within each group); ``/`` opens a
+live-filtered palette. Every command is defined once, in
 ``CodingAgent.UI.Commands`` — this page is checked against that registry
 by ``test/coding_agent/ui/commands_test.exs`` and
 ``test/coding_agent/docs/`` so the two cannot drift.

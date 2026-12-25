@@ -16,7 +16,34 @@ defmodule CodingAgent.UI.CommandsTest do
       assert c.usage |> String.starts_with?("/" <> c.name)
       assert c.summary != ""
       assert is_atom(c.action)
+      assert is_binary(c.category) and c.category != ""
     end
+  end
+
+  test "categorized/0 lists every command once, alphabetically inside categories" do
+    categories = Commands.categorized()
+
+    names =
+      categories |> Enum.flat_map(fn {_category, commands} -> commands end) |> Enum.map(& &1.name)
+
+    assert Enum.sort(names) == Enum.sort(Enum.map(Commands.all(), & &1.name))
+
+    for {category, commands} <- categories do
+      assert category != ""
+      assert Enum.map(commands, & &1.name) == Enum.sort(Enum.map(commands, & &1.name))
+    end
+
+    help =
+      Commands.help_lines()
+      |> CodingAgent.UI.Breeze.Dialog.normalize_lines()
+      |> Enum.map_join("\n", &CodingAgent.UI.Breeze.Dialog.line_text/1)
+
+    for {category, _commands} <- categories do
+      assert help =~ category
+    end
+
+    assert help =~ "/agent [name]"
+    assert help =~ "  ctrl-x m"
   end
 
   test "resolve/1 finds a command by name, nil otherwise" do

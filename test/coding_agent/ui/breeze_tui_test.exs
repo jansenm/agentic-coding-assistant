@@ -468,9 +468,23 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} =
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
 
+    meta = Breeze.Test.metadata(session).assigns
+
+    all_help =
+      meta.overlay_lines
+      |> CodingAgent.UI.Breeze.Dialog.normalize_lines()
+      |> Enum.map_join("\n", &CodingAgent.UI.Breeze.Dialog.line_text/1)
+
+    assert all_help =~ "Sessions"
+    assert all_help =~ "Models & agents"
+    assert all_help =~ "/agent [name]"
+    assert all_help =~ "  ctrl-x m"
+    assert all_help =~ "/help"
+
     text = Breeze.Test.render_text!(session)
     assert text =~ "help"
-    assert text =~ "/agent"
+    assert text =~ "Sessions"
+    assert text =~ "/new"
     assert Breeze.Test.focused(session) == "overlay"
 
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
