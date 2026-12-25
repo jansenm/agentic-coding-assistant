@@ -3418,21 +3418,35 @@ defmodule CodingAgent.UI.BreezeTui do
     checkpoints = Enum.reduce(snapshot.sandboxes, 0, &(&1.checkpoint_count + &2))
 
     header = [
-      "workspace: #{snapshot.workspace_name || "-"}",
-      "root: #{snapshot.workspace_root || "-"}",
-      "sandboxes: #{total} · changed: #{changed} · checkpoints: #{checkpoints}",
-      ""
+      Dialog.line([
+        Dialog.span(String.pad_trailing("workspace", 10), "text-primary"),
+        Dialog.span(snapshot.workspace_name || "-", "bold text")
+      ]),
+      Dialog.line([
+        Dialog.span(String.pad_trailing("root", 10), "text-primary"),
+        Dialog.span(snapshot.workspace_root || "-", "text-muted")
+      ]),
+      Dialog.line([
+        Dialog.span(String.pad_trailing("summary", 10), "text-primary"),
+        Dialog.span(
+          "#{total} sandbox(es) · #{changed} changed · #{checkpoints} checkpoint(s)",
+          "text-muted"
+        )
+      ]),
+      Dialog.blank()
     ]
 
     if total == 0 do
-      %{lines: header ++ ["(no sandboxes in this session)"], sections: []}
+      %{lines: header ++ [Dialog.plain("(no sandboxes in this session)")], sections: []}
     else
       {blocks, sections, _offset} =
         snapshot.sandboxes
         |> Enum.with_index()
         |> Enum.reduce({[], [], length(header)}, fn {sandbox, index}, {lines, sections, offset} ->
           block = review_sandbox_lines(sandbox, index, total)
-          {lines ++ block ++ [""], sections ++ [{sandbox, offset}], offset + length(block) + 1}
+
+          {lines ++ block ++ [Dialog.blank()], sections ++ [{sandbox, offset}],
+           offset + length(block) + 1}
         end)
 
       %{lines: header ++ blocks, sections: sections}
@@ -3445,19 +3459,42 @@ defmodule CodingAgent.UI.BreezeTui do
     role = if sandbox.role in [nil, ""], do: "", else: " · role #{sandbox.role}"
 
     header = [
-      "== #{index + 1}/#{total} · #{sandbox.label} ==",
-      "  #{sandbox.ownership || "owned"} · #{mode} · branch #{branch}#{role}",
-      "  checkpoints: #{sandbox.checkpoint_count}#{last_checkpoint_suffix(sandbox.last_checkpoint_at)}"
+      Dialog.line([
+        Dialog.span("== #{index + 1}/#{total} · #{sandbox.label} ==", "bold text-primary")
+      ]),
+      Dialog.line([
+        Dialog.span("  ", nil),
+        Dialog.span(sandbox.ownership || "owned", "text-accent"),
+        Dialog.span(" · #{mode} · branch #{branch}#{role}", "text-muted")
+      ]),
+      Dialog.line([
+        Dialog.span("  checkpoints: ", "text-primary"),
+        Dialog.span(
+          "#{sandbox.checkpoint_count}#{last_checkpoint_suffix(sandbox.last_checkpoint_at)}",
+          if(sandbox.checkpoint_count > 0, do: "text-accent", else: "text-muted")
+        )
+      ])
     ]
 
     body =
       cond do
         is_binary(sandbox.error) ->
-          ["  error: #{sandbox.error}"]
+          [
+            Dialog.line([
+              Dialog.span("  error: ", "bold text-error"),
+              Dialog.span(sandbox.error, "text-error")
+            ])
+          ]
 
         true ->
           [
-            "  changes: #{sandbox.changed_files} file(s), +#{sandbox.insertions} / -#{sandbox.deletions}"
+            Dialog.line([
+              Dialog.span("  changes: ", "text-primary"),
+              Dialog.span(
+                "#{sandbox.changed_files} file(s), +#{sandbox.insertions} / -#{sandbox.deletions}",
+                if(sandbox.changed_files > 0, do: "text-warning", else: "text-muted")
+              )
+            ])
           ] ++
             review_changes_lines(sandbox) ++ review_diff_lines(sandbox.diff)
       end
@@ -3476,10 +3513,13 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp last_checkpoint_suffix(_), do: ""
 
-  defp review_changes_lines(%Review.Sandbox{changes: []}), do: ["  working tree clean"]
+  defp review_changes_lines(%Review.Sandbox{changes: []}) do
+    [Dialog.line([Dialog.span("  working tree clean", "text-success")])]
+  end
 
   defp review_changes_lines(%Review.Sandbox{changes: changes}) do
-    ["  files:"] ++ Enum.map(changes, &review_change_line/1)
+    [Dialog.line([Dialog.span("  files:", "text-primary")])] ++
+      Enum.map(changes, &review_change_line/1)
   end
 
   defp review_change_line(%Review.Change{} = change) do
@@ -3490,11 +3530,30 @@ defmodule CodingAgent.UI.BreezeTui do
         do: "#{change.old_path} -> #{change.path}",
         else: change.path
 
-    "    #{status} #{path}"
+    status_class =
+      cond do
+        change.untracked? -> "text-warning"
+        change.status in ["A"] -> "text-success"
+        change.status in ["D"] -> "text-error"
+        true -> "text-accent"
+      end
+
+    Dialog.line([
+      Dialog.span("    #{status} ", status_class),
+      Dialog.span(path, "text")
+    ])
   end
 
-  defp review_diff_lines(diff) when diff in [nil, ""],
-    do: ["  diff: (no tracked changes; untracked files are listed above)"]
+  defp review_diff_lines(diff) when diff in [nil, ""] do
+    [
+      Dialog.line([
+        Dialog.span(
+          "  diff: (no tracked changes; untracked files are listed above)",
+          "text-muted"
+        )
+      ])
+    ]
+  end
 
   defp review_diff_lines(diff) do
     lines =
@@ -3503,11 +3562,20 @@ defmodule CodingAgent.UI.BreezeTui do
       |> String.split("\n")
 
     if lines == [""] do
-      ["  diff: (no tracked changes; untracked files are listed above)"]
+      review_diff_lines(nil)
     else
-      ["  diff:"] ++ lines
+      [Dialog.line([Dialog.span("  diff:", "text-primary")])] ++
+        Enum.map(lines, fn line -> Dialog.line([Dialog.span(line, review_diff_class(line))]) end)
     end
   end
+
+  defp review_diff_class("+++" <> _), do: "bold text-muted"
+  defp review_diff_class("---" <> _), do: "bold text-muted"
+  defp review_diff_class("@@" <> _), do: "bold text-accent"
+  defp review_diff_class("diff --git" <> _), do: "bold text-primary"
+  defp review_diff_class("+" <> _), do: "text-success"
+  defp review_diff_class("-" <> _), do: "text-error"
+  defp review_diff_class(_), do: "text-muted"
 
   defp review_status_line(review, start, shown, total) do
     count = length(review.sections)
@@ -3524,11 +3592,25 @@ defmodule CodingAgent.UI.BreezeTui do
         else: "#{start + 1}-#{min(start + shown, total)}/#{total}"
 
     refreshing = if Map.get(review, :loading?, false), do: " · refreshing…", else: ""
-    "#{selected} · lines #{range}#{refreshing}"
+
+    Dialog.line([
+      Dialog.span(selected, "bold text-primary"),
+      Dialog.span(" · lines #{range}#{refreshing}", "text-muted")
+    ])
   end
 
-  defp review_error_lines(error) when is_binary(error), do: ["error: #{error}"]
-  defp review_error_lines(other), do: ["error: #{error_text(other)}"]
+  defp review_error_lines(error) when is_binary(error) do
+    [Dialog.line([Dialog.span("error: ", "bold text-error"), Dialog.span(error, "text-error")])]
+  end
+
+  defp review_error_lines(other) do
+    [
+      Dialog.line([
+        Dialog.span("error: ", "bold text-error"),
+        Dialog.span(error_text(other), "text-error")
+      ])
+    ]
+  end
 
   defp workspace_context_resolver(term) do
     Map.get(term.assigns, :workspace_context_resolver) ||
@@ -5559,7 +5641,6 @@ defmodule CodingAgent.UI.BreezeTui do
   defp scroll_text_overlay(term, key) do
     total = length(term.assigns.overlay_lines || [])
     visible = text_overlay_visible_rows(term.assigns)
-    max_scroll = max(total - visible, 0)
     scroll = Map.get(term.assigns, :overlay_scroll, 0) || 0
 
     next =
@@ -5569,10 +5650,13 @@ defmodule CodingAgent.UI.BreezeTui do
         "PageUp" -> scroll - visible
         "PageDown" -> scroll + visible
         "Home" -> 0
-        "End" -> max_scroll
+        "End" -> total
       end
 
-    assign(term, overlay_scroll: next |> max(0) |> min(max_scroll))
+    # The renderer clamps to the real body height for the current terminal;
+    # keeping this bound loose avoids under-scrolling when the input
+    # assign's terminal size differs from the rendered frame.
+    assign(term, overlay_scroll: next |> max(0) |> min(max(total, 1)))
   end
 
   defp text_overlay_visible_rows(assigns) do
@@ -7622,26 +7706,48 @@ defmodule CodingAgent.UI.BreezeTui do
 
     pending
     |> Enum.with_index(1)
-    |> Enum.map(fn {call, index} ->
+    |> Enum.flat_map(fn {call, index} ->
       {id, name, args} = ToolCall.normalize(call)
       args_lines = approval_arg_lines(args)
       target_lines = approval_target_lines(args, sandboxes)
       why = Escalation.reason(args)
-      why_lines = if why, do: ["  why: #{why}"], else: []
 
-      (["#{index}/#{total}  #{name} (#{id})"] ++
-         target_lines ++ args_lines ++ why_lines)
-      |> Enum.join("\n")
+      why_lines =
+        if why do
+          [
+            Dialog.line([
+              Dialog.span("  why: ", "text-warning"),
+              Dialog.span(why, "text-warning")
+            ])
+          ]
+        else
+          []
+        end
+
+      [
+        Dialog.line([
+          Dialog.span("#{index}/#{total}", "bold text-warning"),
+          Dialog.span("  #{name} ", "bold text-primary"),
+          Dialog.span("(#{id})", "text-muted")
+        ])
+      ] ++ target_lines ++ args_lines ++ why_lines
     end)
-    |> Enum.join("\n\n")
-    |> String.split("\n")
+    |> Enum.intersperse(Dialog.blank())
   end
 
-  defp overlay_lines(%{overlay: :budget}),
-    do: ["Continue with a fresh tool-round budget or wrap up?"]
+  defp overlay_lines(%{overlay: :budget}) do
+    [Dialog.line([Dialog.span("Continue with a fresh tool-round budget or wrap up?", "text")])]
+  end
 
-  defp overlay_lines(%{overlay: :doom, doom_prompt: tool}),
-    do: ["The model repeated #{tool} three rounds in a row."]
+  defp overlay_lines(%{overlay: :doom, doom_prompt: tool}) do
+    [
+      Dialog.line([
+        Dialog.span("The model repeated ", "text-warning"),
+        Dialog.span(to_string(tool), "bold text-error"),
+        Dialog.span(" three rounds in a row.", "text-warning")
+      ])
+    ]
+  end
 
   defp overlay_lines(%{overlay: :question, question_prompt: questions, question_state: qstate}) do
     qstate = qstate || initial_question_state(questions) || %{index: 0, selected: [], custom: nil}
@@ -7660,24 +7766,46 @@ defmodule CodingAgent.UI.BreezeTui do
 
     question_lines =
       case question_text do
-        [first | rest] -> [progress <> first <> mode | rest]
-        [] -> [progress <> mode]
+        [first | rest] ->
+          [Dialog.line([Dialog.span(progress <> first <> mode, "bold text-primary")])] ++
+            Enum.map(rest, &Dialog.line([Dialog.span(&1, "text")]))
+
+        [] ->
+          [Dialog.line([Dialog.span(progress <> mode, "bold text-primary")])]
       end
 
     option_lines =
       options
       |> Enum.with_index(1)
       |> Enum.map(fn {opt, i} ->
-        mark = if (i - 1) in qstate.selected, do: "●", else: "○"
+        selected? = (i - 1) in qstate.selected
+        mark = if selected?, do: "●", else: "○"
         desc = Map.get(opt, "description") || ""
-        suffix = if desc == "", do: "", else: " — #{desc}"
-        "#{i}. #{mark} #{Map.get(opt, "label")}#{suffix}"
+
+        Dialog.line(
+          [
+            Dialog.span("#{i}. ", "text-accent bold"),
+            Dialog.span(mark <> " ", if(selected?, do: "text-success", else: "text-muted")),
+            Dialog.span(
+              to_string(Map.get(opt, "label")),
+              if(selected?, do: "bold text-success", else: "text")
+            )
+          ] ++ if(desc == "", do: [], else: [Dialog.span(" — #{desc}", "text-muted")])
+        )
       end)
 
     custom_mark = if qstate.custom != nil, do: "●", else: "○"
     custom_suffix = if qstate.custom != nil, do: ": #{qstate.custom}", else: ""
 
-    question_lines ++ option_lines ++ ["0. #{custom_mark} type your own#{custom_suffix}"]
+    custom_line =
+      Dialog.line([
+        Dialog.span("0. ", "text-accent bold"),
+        Dialog.span(custom_mark <> " ", "text-muted"),
+        Dialog.span("type your own", "text"),
+        Dialog.span(custom_suffix, "text-accent")
+      ])
+
+    question_lines ++ [Dialog.blank()] ++ option_lines ++ [custom_line]
   end
 
   defp overlay_lines(_), do: []
@@ -7694,10 +7822,13 @@ defmodule CodingAgent.UI.BreezeTui do
       items
       |> Enum.reject(fn {key, _value} -> to_string(key) == "reason" end)
       |> Enum.map(fn {key, value} ->
-        "  #{key}: #{String.slice(approval_value_text(value), 0, 160)}"
+        Dialog.line([
+          Dialog.span("  #{key}: ", "text-primary"),
+          Dialog.span(String.slice(approval_value_text(value), 0, 160), "text")
+        ])
       end)
     else
-      ["  #{inspect(args)}"]
+      [Dialog.line([Dialog.span("  #{inspect(args)}", "text-muted")])]
     end
   end
 
@@ -7727,17 +7858,29 @@ defmodule CodingAgent.UI.BreezeTui do
                sandbox[:repo] == repo or sandbox[:id] == repo or sandbox[:path] == repo
              end) do
           nil ->
-            ["  target: #{repo} (unknown sandbox)"]
+            [
+              Dialog.line([
+                Dialog.span("  target: ", "text-primary"),
+                Dialog.span("#{repo} (unknown sandbox)", "text-warning")
+              ])
+            ]
 
           sandbox ->
             label = sandbox[:repo] || sandbox[:id] || repo
             policy = sandbox[:policy_short] || sandbox[:policy] || "unknown"
             branch = if is_binary(sandbox[:branch]), do: " @#{sandbox[:branch]}", else: ""
-            ["  target: #{label}#{branch} · #{policy}"]
+
+            [
+              Dialog.line([
+                Dialog.span("  target: ", "text-primary"),
+                Dialog.span("#{label}#{branch}", "bold text-warning"),
+                Dialog.span(" · #{policy}", "text-muted")
+              ])
+            ]
         end
 
       other ->
-        ["  target: #{inspect(other)}"]
+        [Dialog.line([Dialog.span("  target: #{inspect(other)}", "text-warning")])]
     end
   end
 
@@ -7909,6 +8052,92 @@ defmodule CodingAgent.UI.BreezeTui do
     ])
   end
 
+  defp overlay_footer(%{overlay: :approval} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "y", label: "approve"},
+      %{key: "e", label: "edit"},
+      %{key: "n", label: "reject"},
+      %{key: "Esc", label: "reject"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :budget} = assigns) do
+    footer_for_mode(assigns, [%{key: "y", label: "continue"}, %{key: "n", label: "stop"}])
+  end
+
+  defp overlay_footer(%{overlay: :doom} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "y", label: "continue"},
+      %{key: "n", label: "reject"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :question} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "0-9", label: "toggle"},
+      %{key: "type", label: "custom"},
+      %{key: "Enter", label: "confirm"},
+      %{key: "Esc", label: "skip all"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :text_overlay, overlay_title_override: "stats" <> _} = assigns) do
+    footer_for_mode(assigns, [%{key: "y", label: "copy"}, %{key: "Esc", label: "close"}])
+  end
+
+  defp overlay_footer(
+         %{overlay: :text_overlay, overlay_title_override: "dirty working tree"} = assigns
+       ) do
+    footer_for_mode(assigns, [
+      %{key: "y", label: "continue"},
+      %{key: "Esc", label: "cancel"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :text_overlay, overlay_title_override: "handoff" <> _} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "e", label: "edit"},
+      %{key: "r", label: "review"},
+      %{key: "d", label: "deliver"},
+      %{key: "Esc", label: "close"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :text_overlay} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "↑↓/Pg", label: "scroll"},
+      %{key: "Esc", label: "close"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :review, review: review} = assigns) do
+    keybindings =
+      cond do
+        Map.get(review, :undoing?) != nil ->
+          []
+
+        match?(%Review.Sandbox{}, review.confirm_undo) ->
+          [
+            %{key: "y", label: "undo #{review.confirm_undo.label}"},
+            %{key: "n/Esc", label: "cancel"}
+          ]
+
+        Map.get(review, :loading?, false) and is_nil(review.snapshot) ->
+          [%{key: "Esc", label: "cancel"}]
+
+        true ->
+          [
+            %{key: "[ ]", label: "sandbox"},
+            %{key: "↑↓/Pg", label: "scroll"},
+            %{key: "u", label: "undo"},
+            %{key: "r", label: "reload"},
+            %{key: "Esc", label: "close"}
+          ]
+      end
+
+    footer_for_mode(assigns, keybindings)
+  end
+
   defp overlay_footer(_assigns), do: []
 
   defp footer_for_mode(%{mode: :inline}, _keybindings), do: []
@@ -7999,7 +8228,7 @@ defmodule CodingAgent.UI.BreezeTui do
     do: "undoing…"
 
   defp overlay_hint(%{overlay: :review, review: %{confirm_undo: %Review.Sandbox{label: label}}}),
-    do: "undo last checkpoint for #{label}? y confirm · n cancel"
+    do: "undo last checkpoint for #{label}?"
 
   defp overlay_hint(%{overlay: :review, review: %{loading?: true, snapshot: nil}}),
     do: "loading review…"
@@ -8007,26 +8236,13 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay_hint(%{overlay: :review, review: %{loading?: true}}),
     do: "refreshing review…"
 
-  defp overlay_hint(%{overlay: :review}),
-    do: "[ ] sandbox · ↑/↓ PgUp/PgDn scroll · u undo · r refresh · Esc close"
+  defp overlay_hint(%{overlay: :review}), do: ""
 
-  defp overlay_hint(%{overlay: :text_overlay, overlay_title_override: "stats" <> _}),
-    do: "y copy · Esc close"
-
-  defp overlay_hint(%{overlay: :text_overlay, overlay_title_override: "dirty working tree"}),
-    do: "y continue (leave changes behind) · Esc cancel"
-
-  defp overlay_hint(%{overlay: :text_overlay, overlay_title_override: "handoff" <> _}),
-    do: "e edit · r review · d deliver · Esc close"
-
-  defp overlay_hint(%{overlay: :text_overlay}), do: "↑/↓ PgUp/PgDn scroll · Esc close"
-  defp overlay_hint(%{overlay: :approval}), do: "y approve · n reject · Esc reject"
-  defp overlay_hint(%{overlay: :budget}), do: "y continue · n stop"
-  defp overlay_hint(%{overlay: :doom}), do: "y continue · n reject"
-
-  defp overlay_hint(%{overlay: :question}),
-    do: "0-9 toggle · type custom · Enter confirm · Esc skip all"
-
+  defp overlay_hint(%{overlay: :text_overlay}), do: ""
+  defp overlay_hint(%{overlay: :approval}), do: ""
+  defp overlay_hint(%{overlay: :budget}), do: ""
+  defp overlay_hint(%{overlay: :doom}), do: ""
+  defp overlay_hint(%{overlay: :question}), do: ""
   defp overlay_hint(_), do: ""
 
   defp agent_name(%{name: name}) when is_binary(name), do: name

@@ -2911,7 +2911,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert text =~ "command:"
     assert text =~ "why: needs to reach the registry"
     refute text =~ "reason: needs"
-    refute text =~ "e edit"
+    assert text =~ "y approve"
     assert text =~ "Esc reject"
 
     scrolled =
@@ -4002,8 +4002,14 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     review = Breeze.Test.metadata(session).assigns.review
 
     assert length(review.sections) == 2
-    all_text = Enum.join(review.lines, "\n")
-    assert all_text =~ "workspace: review@topic"
+
+    all_text =
+      review.lines
+      |> CodingAgent.UI.Breeze.Dialog.normalize_lines()
+      |> Enum.map_join("\n", &CodingAgent.UI.Breeze.Dialog.line_text/1)
+
+    assert all_text =~ "workspace review@topic"
+    assert all_text =~ "root      /tmp/review"
     assert all_text =~ "== 1/2 · alpha =="
     assert all_text =~ "branch feature/alpha"
     assert all_text =~ "checkpoints: 1"
@@ -4019,7 +4025,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert text =~ "Review · review@topic · 1/2 alpha"
     assert text =~ "1/2 alpha · lines"
     assert text =~ "changes: 2 file(s), +1 / -1"
-    assert text =~ "a.txt"
+    assert text =~ "u undo"
 
     assert {:noreply, _, _} = Breeze.Test.input(session, "]")
     meta = Breeze.Test.metadata(session).assigns
@@ -4101,9 +4107,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, _, _} = Breeze.Test.input(session, "u")
     meta = Breeze.Test.metadata(session).assigns
     assert meta.review.confirm_undo.label == "alpha"
-
-    assert Breeze.Test.render_text!(session) =~
-             "undo last checkpoint for alpha? y confirm · n cancel"
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "undo last checkpoint for alpha?"
+    assert text =~ "y undo alpha"
 
     assert {:noreply, _, _} = Breeze.Test.input(session, "n")
     assert Breeze.Test.metadata(session).assigns.review.confirm_undo == nil
