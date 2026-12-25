@@ -4,15 +4,29 @@
 
 defmodule CodingAgent.UI.Breeze.Transcript do
   @moduledoc """
-  Transcript entry formatting for the Breeze TUI (ADR 056).
+  Transcript entry formatting and pure viewport layout for the Breeze TUI.
 
   Inline mode appends completed entries to terminal scrollback; panel mode
-  renders the bounded transcript list for tests/storybook. Both use the same
-  role labels and colours.
+  renders a line-based, tail-anchored viewport. The scroll model is the one
+  from ADR 028, ported to Breeze:
+
+    * heights are measured from the actual wrapped lines (the same
+      `BackBreeze.TextLayout` the renderer uses), not estimated;
+    * measurement is lazy and tail-first — only the entries needed to cover
+      the requested window are measured;
+    * the offset counts lines ABOVE the bottom edge (`0` = follow the tail),
+      so the viewport can clip entries at both edges line-accurately.
+
+  The rendered viewport paints the exact lines `viewport/4` measured, so
+  measurement and paint cannot drift apart.
   """
+
+  alias BackBreeze.{TextLayout, TextSpan}
 
   @type role :: :user | :assistant | :reasoning | :tool | :info | :summary | :handoff
   @type entry :: %{role: role(), text: String.t(), label: String.t() | nil}
+  @type line :: %{kind: :label | :body | :padding, class: String.t(), spans: [TextSpan.t()]}
+  @type selected_entry :: {map(), integer(), pos_integer()}
 
   @markdown_roles [:assistant, :reasoning, :summary]
 
@@ -36,13 +50,13 @@ defmodule CodingAgent.UI.Breeze.Transcript do
   and every span is italic so thinking stays visually subordinate to the
   agent's actual answer.
   """
-  @spec render_markdown(String.t(), pos_integer(), role() | nil) :: [BackBreeze.TextSpan.t()]
+  @spec render_markdown(String.t(), pos_integer(), role() | nil) :: [TextSpan.t()]
   def render_markdown(text, width, role \\ nil) do
     spans =
       text
       |> Breeze.Markdown.render(width)
       |> Enum.map(fn
-        %BackBreeze.TextSpan{style: %{background_color: 3}, text: span_text} = span ->
+        %TextSpan{style: %{background_color: 3}, text: span_text} = span ->
           stripped = Regex.replace(~r/^#+\s*/, span_text, "")
           padding = String.length(span_text) - String.length(stripped)
 
@@ -55,7 +69,7 @@ defmodule CodingAgent.UI.Breeze.Transcript do
     if role == :reasoning, do: Enum.map(spans, &mute_span/1), else: spans
   end
 
-  defp mute_span(%BackBreeze.TextSpan{style: style} = span) do
+  defp mute_span(%TextSpan{style: style} = span) do
     style =
       style
       |> Map.drop([:foreground_color, :background_color])
@@ -80,6 +94,7 @@ defmodule CodingAgent.UI.Breeze.Transcript do
       end
 
     %{
+      role: role,
       label: Map.get(entry, :label) || entry_label(role, Map.get(entry, :agent)),
       text: text,
       label_class: role_label_class(role),
@@ -164,4 +179,243 @@ defmodule CodingAgent.UI.Breeze.Transcript do
   defp role_body_class(:reasoning), do: "text-muted"
   defp role_body_class(:tool), do: "text-muted"
   defp role_body_class(_), do: "text"
+
+  # -- layout / viewport (ADR 028, ported to Breeze) --------------------------
+
+  @doc """
+  Lay out one entry as flat painted lines at `width`.
+
+  The label is one or more wrapped lines, the body is wrapped by the same
+  `BackBreeze.TextLayout` the renderer uses, and one blank padding line is
+  the entry's air below it (the Breeze entry box's `padding-bottom-1`).
+  """
+  @spec layout_entry(map(), pos_integer()) :: %{height: pos_integer(), lines: [line()]}
+  def layout_entry(entry, width) when is_integer(width) and width > 0 do
+    view = panel_view(entry, width)
+
+    label_lines =
+      view.label
+      |> binary_lines(width)
+      |> Enum.map(&line(:label, view.label_class, &1))
+
+    body_lines =
+      if view.markdown? do
+        view.markdown_spans
+        |> span_lines(width)
+        |> Enum.map(fn spans -> %{kind: :body, class: view.body_class, spans: spans} end)
+      else
+        view.text
+        |> binary_lines(width)
+        |> Enum.map(&line(:body, view.body_class, &1))
+      end
+
+    lines = label_lines ++ body_lines ++ [%{kind: :padding, class: "", spans: []}]
+    %{height: length(lines), lines: lines}
+  end
+
+  defp line(kind, class, text) do
+    %{kind: kind, class: class, spans: [TextSpan.new(text, %{})]}
+  end
+
+  # The Breeze template trims trailing newlines/spaces from binary content;
+  # mirror that here so the measured lines match what the row paints.
+  defp binary_lines(text, width) do
+    text
+    |> to_string()
+    |> String.trim_trailing("\n  ")
+    |> TextLayout.prepare(width, :auto, 0)
+    |> then(fn prepared ->
+      TextLayout.visible_lines(prepared, 0, prepared.raw_line_count)
+    end)
+  end
+
+  defp span_lines(spans, width) do
+    prepared = TextLayout.prepare(spans, width, :auto, 0)
+
+    prepared
+    |> TextLayout.visible_lines(0, prepared.raw_line_count)
+    |> Enum.map(fn segments ->
+      Enum.map(segments, fn
+        %TextSpan{} = span -> span
+        {text, style} -> %TextSpan{text: text, style: style}
+      end)
+    end)
+  end
+
+  @doc "Measured height of one entry at `width` (cached; see ADR 028)."
+  @spec height(map(), pos_integer()) :: pos_integer()
+  def height(entry, width) when is_integer(width) and width > 0 do
+    case cache_key(entry) do
+      nil ->
+        layout_entry(entry, width).height
+
+      key ->
+        hash = content_hash(entry)
+
+        case cache_get(key) do
+          {^width, ^hash, measured} ->
+            measured
+
+          _ ->
+            measured = layout_entry(entry, width).height
+            cache_put(key, {width, hash, measured})
+            measured
+        end
+    end
+  end
+
+  @doc """
+  Eager total height — the test primitive and benchmark baseline (ADR 028).
+  Production paths use the lazy tail-first walk in `viewport/4`.
+  """
+  @spec total_height([map()], pos_integer()) :: non_neg_integer()
+  def total_height(entries, width) do
+    Enum.reduce(entries, 0, &(&2 + height(&1, width)))
+  end
+
+  @doc """
+  Viewport model (classic scroll): `offset` counts lines ABOVE the bottom
+  edge (`0` = follow the tail). Returns `{clamped_offset, selected}` where
+  each selected entry carries its PANE-RELATIVE top row (`0` = the pane's
+  first row; negative when the entry starts above the pane and is clipped).
+
+  Measurement is lazy and tail-first: only entries needed to cover
+  `offset + height` lines from the tail are measured. When the walk reaches
+  the head the accumulated lines ARE the total, so the offset clamps to
+  `max(total - height, 0)`.
+  """
+  @spec viewport([map()], pos_integer(), non_neg_integer(), pos_integer()) ::
+          {non_neg_integer(), [selected_entry()]}
+  def viewport([], _height, _offset, _width), do: {0, []}
+
+  def viewport(entries, height, offset, width)
+      when is_integer(height) and height > 0 and is_integer(width) and width > 0 do
+    offset = max(offset, 0)
+
+    {measured, total_or_covered, exhausted?} =
+      measure_from_tail(entries, width, offset + height)
+
+    clamped =
+      if exhausted? do
+        min(offset, max(total_or_covered - height, 0))
+      else
+        offset
+      end
+
+    # Top edge counted from the transcript bottom. Normally the pane is a
+    # window of `height` above the bottom at `offset`; when content is
+    # shorter than the pane it is the content's own top, so short content
+    # sits at the pane top instead of floating at the bottom.
+    pane_top =
+      if exhausted? do
+        min(height + clamped, total_or_covered)
+      else
+        height + clamped
+      end
+
+    selected =
+      measured
+      |> Enum.filter(fn {_entry, acc, h} -> acc < pane_top and acc + h > pane_top - height end)
+      |> Enum.map(fn {entry, acc, h} -> {entry, pane_top - acc - h, h} end)
+
+    {clamped, selected}
+  end
+
+  @doc """
+  The exact painted lines for a viewport selection returned by
+  `viewport/4` — clipped line-accurately at both top and bottom.
+  """
+  @spec visible_lines([selected_entry()], pos_integer(), pos_integer()) :: [line()]
+  def visible_lines(selected, height, width) when is_integer(height) and height > 0 do
+    selected
+    |> Enum.flat_map(fn {entry, top, _h} ->
+      lines = layout_entry(entry, width).lines
+      total = length(lines)
+      first = max(0, -top)
+      last_exclusive = min(total, height - top)
+
+      if first < last_exclusive do
+        Enum.slice(lines, first, last_exclusive - first)
+      else
+        []
+      end
+    end)
+    |> Enum.take(height)
+  end
+
+  @doc "Convenience wrapper: viewport clamp + exact visible lines."
+  @spec viewport_lines([map()], pos_integer(), non_neg_integer(), pos_integer()) ::
+          {non_neg_integer(), [line()]}
+  def viewport_lines(entries, height, offset, width) do
+    {clamped, selected} = viewport(entries, height, offset, width)
+    {clamped, visible_lines(selected, height, width)}
+  end
+
+  defp measure_from_tail(entries, width, target) do
+    entries
+    |> Enum.reverse()
+    |> measure(0, [], width, target)
+  end
+
+  defp measure([], acc, measured, _width, _target), do: {measured, acc, true}
+
+  defp measure(_rest, acc, measured, _width, target) when acc >= target,
+    do: {measured, acc, false}
+
+  defp measure([entry | rest], acc, measured, width, target) do
+    h = height(entry, width)
+    # prepend: the walk goes tail -> head, so `measured` ends in list order
+    measure(rest, acc + h, [{entry, acc, h} | measured], width, target)
+  end
+
+  # -- measured-height cache ---------------------------------------------------
+
+  @height_cache :breeze_transcript_heights
+
+  defp cache_key(entry) do
+    case Map.get(entry, :id) do
+      id when is_binary(id) and id != "" -> {:entry, id}
+      _ -> nil
+    end
+  end
+
+  defp content_hash(entry) do
+    :erlang.phash2({
+      Map.get(entry, :role),
+      Map.get(entry, :label),
+      Map.get(entry, :agent),
+      Map.get(entry, :text)
+    })
+  end
+
+  defp cache_get(key) do
+    case :ets.lookup(@height_cache, key) do
+      [{^key, value}] -> value
+      [] -> :not_found
+    end
+  rescue
+    _ -> :not_found
+  end
+
+  defp cache_put(key, value) do
+    :ets.insert(@height_cache, {key, value})
+  rescue
+    _ ->
+      ensure_cache_table()
+      :ets.insert(@height_cache, {key, value})
+  end
+
+  # Lazy creation is racy under parallel renders: create only when absent
+  # and treat "already exists" as success.
+  defp ensure_cache_table do
+    if :ets.whereis(@height_cache) == :undefined do
+      try do
+        :ets.new(@height_cache, [:named_table, :public, :set, read_concurrency: true])
+      rescue
+        ArgumentError -> :ok
+      end
+    end
+
+    :ok
+  end
 end

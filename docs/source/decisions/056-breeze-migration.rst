@@ -92,8 +92,17 @@ Consequences
   (unbound non-printable keys are consumed so Breeze's implicit is not a
   second authority), and a coverage test pins every default action to an
   owner. `scroll_up`/`scroll_down` are documented as terminal-owned
-  scrollback actions in the inline view. Esc keeps the double-press
-  semantics for stop/quit, and sent prompts feed a recall history. The
+  scrollback actions in the inline view. Amendment 2026-12-25: panel
+  transcript scrolling was ported back to the line-based tail-offset
+  viewport from ADR 028 (`UI.Breeze.Transcript`: lazy tail measurement of
+  actual wrapped lines, exact partial-entry clipping, per-view
+  `Tabs.scroll_offset`), replacing the estimated entry-window scroller;
+  `PgUp`/`PgDn` page with one-line overlap, `Alt+Up`/`Alt+Down` scroll a
+  line, `Alt+Home`/`Alt+End` jump to top/tail, and the status line shows
+  lines scrolled up. Stream output and appended entries keep a scrolled
+  view anchored; a new prompt re-attaches the primary view to the tail.
+  Esc keeps the double-press semantics for stop/quit, and sent prompts
+  feed a recall history. The
   single-question rendering crash (`progress` nil with one question) is
   fixed. The `/sessions` picker is a session manager now: live
   metadata filtering (`/`), workspace/all-store scope (`a`), switch on

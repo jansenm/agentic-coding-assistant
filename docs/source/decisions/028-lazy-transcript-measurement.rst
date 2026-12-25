@@ -50,6 +50,24 @@ Transcript measurement: lazy, tail-first, not eager
    The differential test now covers the short case and an expanded tool
    (an ``open_id`` changes measured heights) as well.
 
+   **Amended 2026-12-25 (Breeze port).** The Breeze cutover had replaced
+   this model with an entry-index window plus estimated line counts
+   (``transcript_scroll_end``), which regressed scrolling to uneven
+   entry jumps; the port restores the line-based tail offset in
+   ``CodingAgent.UI.Breeze.Transcript``: lazy tail-first measurement of
+   actual wrapped lines through ``BackBreeze.TextLayout``, cached by
+   entry id + width + content hash, exact line clipping at both viewport
+   edges, and ``Tabs.scroll_offset/1`` per active view (0 = tail).
+   Measured lines are painted directly, so measurement and paint cannot
+   diverge. ``PgUp``/``PgDn`` move a page (height - 1), ``Alt+Up``/
+   ``Alt+Down`` one line, ``Alt+Home``/``Alt+End`` jump to top/tail, and
+   delivered mouse-wheel events move two lines per repeat. Jumping to the
+   top walks the whole transcript once (heights cache per width), which
+   answers open question 2: the binding exists and pays one lazy full
+   measure on demand. While scrolled up, tail growth (stream deltas and
+   appended entries) increases the offset by the added lines so the view
+   stays anchored; a new prompt re-attaches the primary view to the tail.
+
 Context
 -------
 

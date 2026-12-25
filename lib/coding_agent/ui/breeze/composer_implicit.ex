@@ -39,6 +39,10 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
     :history_next,
     :scroll_up,
     :scroll_down,
+    :scroll_line_up,
+    :scroll_line_down,
+    :scroll_top,
+    :scroll_bottom,
     :interrupt,
     :abort,
     :menu

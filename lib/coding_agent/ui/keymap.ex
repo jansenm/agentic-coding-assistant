@@ -82,6 +82,10 @@ defmodule CodingAgent.UI.Keymap do
           | :history_next
           | :scroll_up
           | :scroll_down
+          | :scroll_line_up
+          | :scroll_line_down
+          | :scroll_top
+          | :scroll_bottom
           | :toggle_tool_output
           | :switch_agent
           | :approve
@@ -123,11 +127,16 @@ defmodule CodingAgent.UI.Keymap do
       kill_line: [key(:ctrl_u)],
       history_prev: [key(:ctrl_p), key(:arrow_up, :ctrl)],
       history_next: [key(:ctrl_n), key(:arrow_down, :ctrl)],
-      # Panel transcript scrolling (PgUp/PgDn); the inline view's completed
+      # Panel transcript scrolling: PgUp/PgDn by page, Alt+Up/Down by one
+      # line, Alt+Home/End to the top/tail. The inline view's completed
       # transcript lives in terminal scrollback, so terminal copy-mode /
       # Shift+PageUp remains the way to scroll there.
       scroll_up: [key(:page_up)],
       scroll_down: [key(:page_down)],
+      scroll_line_up: [key(:arrow_up, :alt)],
+      scroll_line_down: [key(:arrow_down, :alt)],
+      scroll_top: [key(:home, :alt)],
+      scroll_bottom: [key(:end_key, :alt)],
       # tool-output toggle: ctrl-t ('t' must stay free for text input;
       # found live — the owner types t in messages). The bridge emits
       # synthesized ctrl_ names for ctrl chords: :ctrl_t, mod :none.
@@ -169,7 +178,17 @@ defmodule CodingAgent.UI.Keymap do
        :kill_word,
        :kill_line
      ]},
-    {"History & scrolling", [:history_prev, :history_next, :scroll_up, :scroll_down]},
+    {"History & scrolling",
+     [
+       :history_prev,
+       :history_next,
+       :scroll_up,
+       :scroll_down,
+       :scroll_line_up,
+       :scroll_line_down,
+       :scroll_top,
+       :scroll_bottom
+     ]},
     {"View & control", [:toggle_tool_output, :switch_agent, :menu, :interrupt, :abort]}
   ]
 
@@ -237,11 +256,7 @@ defmodule CodingAgent.UI.Keymap do
     end)
   end
 
-  defp pattern_text(%{key: key, mod: mod}) when mod in [nil, :none],
-    do: Atom.to_string(key)
-
-  defp pattern_text(%{key: key, mod: mod}),
-    do: "#{mod}-#{Atom.to_string(key)}"
+  defp pattern_text(pattern), do: pattern_to_spec(pattern) || inspect(pattern)
 
   @doc """
   Resolves an event against a keymap: the action atom, or :unbound when
@@ -416,18 +431,19 @@ defmodule CodingAgent.UI.Keymap do
     end
   end
 
+  defp key_spec_name(:arrow_up), do: "up"
+  defp key_spec_name(:arrow_down), do: "down"
+  defp key_spec_name(:arrow_left), do: "left"
+  defp key_spec_name(:arrow_right), do: "right"
+  defp key_spec_name(:end_key), do: "end"
+
   defp key_spec_name(key) when is_atom(key) do
     name = Atom.to_string(key)
 
-    cond do
-      String.starts_with?(name, "ctrl_") ->
-        "ctrl-" <> String.replace_prefix(name, "ctrl_", "")
-
-      key in [:enter, :esc, :tab, :backspace, :delete, :insert, :home, :end_key] ->
-        name
-
-      true ->
-        name
+    if String.starts_with?(name, "ctrl_") do
+      "ctrl-" <> String.replace_prefix(name, "ctrl_", "")
+    else
+      name
     end
   end
 

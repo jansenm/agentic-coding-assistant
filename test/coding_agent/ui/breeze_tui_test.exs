@@ -936,19 +936,176 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     text = Breeze.Test.render_text!(session)
     assert text =~ "marker 30"
-    refute text =~ "↑ scrolled"
+    refute text =~ "↑"
 
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "PageUp")
 
     text = Breeze.Test.render_text!(session)
-    assert text =~ "↑ scrolled (PgDn=bottom)"
+    assert text =~ "↑ 17 lines (alt-end=tail)"
     refute text =~ "marker 30"
     assert text =~ ~r/marker (2[0-9]|1[0-9])/
 
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "PageDown")
     text = Breeze.Test.render_text!(session)
     assert text =~ "marker 30"
-    refute text =~ "↑ scrolled"
+    refute text =~ "↑"
+  end
+
+  test "Alt+Up/Down scroll line by line and Alt+Home/End jump to top and tail" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    for i <- 1..30 do
+      assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:info, "line #{i}"}})
+    end
+
+    _ = Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "ArrowUp", "altKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "↑ 1 lines (alt-end=tail)"
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "ArrowUp", "altKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "↑ 2 lines (alt-end=tail)"
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "ArrowDown", "altKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "↑ 1 lines (alt-end=tail)"
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Home", "altKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "line 1"
+    refute text =~ "line 30"
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "End", "altKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "line 30"
+    refute text =~ "↑"
+  end
+
+  test "a scrolled view stays anchored while stream output and entries grow at the tail" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    for i <- 1..30 do
+      assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:info, "marker #{i}"}})
+    end
+
+    _ = Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "PageUp")
+    text_before = Breeze.Test.render_text!(session)
+    assert text_before =~ "marker 20"
+    offset_before = Breeze.Test.metadata(session).assigns.tabs.primary_scroll_offset
+    assert offset_before > 0
+
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:llm_deltas, "streamed"}})
+    offset_after_first = Breeze.Test.metadata(session).assigns.tabs.primary_scroll_offset
+    assert offset_after_first > offset_before
+
+    # adding words to the same line does not move the anchored view
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:llm_deltas, " more"}})
+
+    assert Breeze.Test.metadata(session).assigns.tabs.primary_scroll_offset ==
+             offset_after_first
+
+    # a new paragraph grows the tail and the offset follows it
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:llm_deltas, "\n\nsecond paragraph"}})
+
+    offset_after_paragraph = Breeze.Test.metadata(session).assigns.tabs.primary_scroll_offset
+    assert offset_after_paragraph > offset_after_first
+
+    text_after = Breeze.Test.render_text!(session)
+    assert text_after =~ "marker 20"
+    refute text_after =~ "second paragraph"
+
+    # appending a normal entry while scrolled up also anchors the view
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:info, "tail info"}})
+
+    assert Breeze.Test.metadata(session).assigns.tabs.primary_scroll_offset >
+             offset_after_paragraph
+
+    text_after_info = Breeze.Test.render_text!(session)
+    assert text_after_info =~ "marker 20"
+    refute text_after_info =~ "tail info"
+
+    # the next user prompt re-attaches the primary view to the tail
+    assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:llm_message, "done"}})
+    assert {:noreply, "composer", true} = type(session, "next question")
+    assert {:noreply, _, _} = Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.tabs.primary_scroll_offset == 0
+  end
+
+  test "mouse wheel events scroll the panel transcript by line steps" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    for i <- 1..30 do
+      assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:info, "wheel #{i}"}})
+    end
+
+    _ = Breeze.Test.render_text!(session)
+
+    assert {:noreply, _, _} =
+             Breeze.Test.input(session, %{
+               "mouse" => %{"button" => "wheel_up", "x" => 70, "y" => 5, "repeat" => 2}
+             })
+
+    assert Breeze.Test.metadata(session).assigns.tabs.primary_scroll_offset == 4
+
+    assert {:noreply, _, _} =
+             Breeze.Test.input(session, %{
+               "mouse" => %{"button" => "wheel_down", "x" => 70, "y" => 5}
+             })
+
+    assert Breeze.Test.metadata(session).assigns.tabs.primary_scroll_offset == 2
+  end
+
+  test "the viewport clips partial entries line by line while scrolling" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    long = Enum.map_join(1..30, "\n\n", &"wrapped line #{&1}")
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:llm_message, long}})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "wrapped line 30"
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "ArrowUp", "altKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "wrapped line 30"
+    refute text =~ "wrapped line 1\n"
+
+    # jump to the top and back: the markdown entry is clipped, not skipped
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Home", "altKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "wrapped line 1"
+    refute text =~ "wrapped line 30"
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "End", "altKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "wrapped line 30"
+    refute text =~ "↑"
   end
 
   test "reasoning markdown is muted and italic, distinct from assistant markdown" do
