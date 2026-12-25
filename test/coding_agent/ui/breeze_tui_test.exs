@@ -550,6 +550,62 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.metadata(session).assigns.model == "openai:gpt-4o"
   end
 
+  test "/model opens configured providers first and preselects the current provider" do
+    parent = self()
+
+    runner = fn provider, _provider_config ->
+      send(parent, {:model_discovery, provider})
+
+      {:ok,
+       %{
+         entries: [
+           %{id: "a-model", source: :catalog},
+           %{id: "z-model", source: :catalog}
+         ],
+         note: nil
+       }}
+    end
+
+    {session, _sid} =
+      start_breeze(
+        model: "ollama_cloud:current-model",
+        model_discovery_runner: runner
+      )
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/model")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.kind == :model_providers
+    assert meta.palette.title == "Model · provider"
+    values = Enum.map(meta.palette.items, & &1.value)
+    assert hd(values) == "ollama_cloud"
+    assert meta.palette.index == 0
+    assert Enum.any?(values, &(&1 == "hostyourai"))
+    assert Enum.any?(values, &(&1 == "ollama"))
+    assert Breeze.Test.render_text!(session) =~ "ollama_cloud (current)"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert_receive {:model_discovery, "ollama_cloud"}
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.kind == :models
+    assert meta.palette.title == "Model · ollama_cloud"
+
+    ids = Enum.map(meta.palette.items, & &1.value)
+    assert hd(ids) == "ollama_cloud:current-model"
+    assert Enum.all?(ids, &String.starts_with?(&1, "ollama_cloud:"))
+    refute Enum.any?(ids, &String.starts_with?(&1, "hostyourai:"))
+    assert "ollama_cloud:a-model" in ids
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "ArrowDown")
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    assert Breeze.Test.metadata(session).assigns.model == "ollama_cloud:a-model"
+  end
+
   test "composer honors editing overrides from the keymap" do
     {keymap, []} =
       CodingAgent.UI.Keymap.merge(CodingAgent.UI.Keymap.defaults(), %{

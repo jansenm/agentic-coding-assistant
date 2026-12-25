@@ -62,6 +62,15 @@ defmodule CodingAgent.Core.Providers.DiscoveryTest do
     Process.exit(pid, :kill)
   end
 
+  test "configured_providers accepts the whole config and the providers subtree" do
+    whole = %{"providers" => %{"beta" => %{}, "alpha" => %{}}}
+    subtree = %{"beta" => %{}, "alpha" => %{}}
+
+    assert Discovery.configured_providers(whole) == ["alpha", "beta"]
+    assert Discovery.configured_providers(subtree) == ["alpha", "beta"]
+    assert Discovery.configured_providers(%{}) == []
+  end
+
   describe "models/2 (menu-facing, never raises)" do
     test "unknown discover dialect: note, no entries, no raise" do
       cfg = %{

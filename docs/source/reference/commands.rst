@@ -55,7 +55,8 @@ by ``test/coding_agent/ui/commands_test.exs`` and
      -
    * - ``/model [name]``
      - Switch the model for the next turn. Without a name, opens the
-       model list.
+       configured-provider list (current provider preselected), then the
+       models for that provider.
      - ``ctrl-x m``
    * - ``/agent [name]``
      - Switch the primary agent for the next turn. Without a name, cycles

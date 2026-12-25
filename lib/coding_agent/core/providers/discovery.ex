@@ -44,6 +44,17 @@ defmodule CodingAgent.Core.Providers.Discovery do
   end
 
   @doc """
+  The configured provider names from either config shape: the WHOLE
+  merged config map or the session's `[providers.*]` subtree.
+  """
+  @spec configured_providers(%{String.t() => term()}) :: [String.t()]
+  def configured_providers(config) when is_map(config) do
+    if Map.has_key?(config, "providers"),
+      do: Providers.list(config),
+      else: Map.keys(config) |> Enum.sort()
+  end
+
+  @doc """
   Model candidates across ALL declared providers. `config` accepts the
   WHOLE merged config map (with a "providers" table) OR the
   `[providers.*]` subtree itself (the session's provider_config
@@ -52,10 +63,7 @@ defmodule CodingAgent.Core.Providers.Discovery do
   @spec all_models(%{String.t() => term()}) ::
           {:ok, %{entries: [model_entry()], note: String.t() | nil}}
   def all_models(config) when is_map(config) do
-    providers =
-      if Map.has_key?(config, "providers"),
-        do: Providers.list(config),
-        else: Map.keys(config) |> Enum.sort()
+    providers = configured_providers(config)
 
     {entries, notes} =
       providers

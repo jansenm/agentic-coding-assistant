@@ -183,6 +183,7 @@ defmodule CodingAgent.UI.BreezeTui do
       review: nil,
       review_runner: Keyword.get(opts, :review_runner),
       undo_runner: Keyword.get(opts, :undo_runner),
+      model_discovery_runner: Keyword.get(opts, :model_discovery_runner),
       confirm: nil,
       inventory_entries: nil,
       inventory_warning: nil,
@@ -1738,20 +1739,142 @@ defmodule CodingAgent.UI.BreezeTui do
     provider_config = Map.get(state || %{}, :provider_config, %{})
     current = term.assigns.model
 
-    entries =
-      case Discovery.all_models_cached(provider_config) do
-        {:ok, %{entries: entries}} -> Enum.map(entries, & &1.id)
-        _ -> []
+    current_provider =
+      case current do
+        value when is_binary(value) -> value |> String.split(":", parts: 2) |> hd()
+        _ -> nil
+      end
+
+    providers = Discovery.configured_providers(provider_config)
+
+    ordered =
+      case current_provider do
+        p when is_binary(p) and p != "" ->
+          if p in providers, do: [p | Enum.reject(providers, &(&1 == p))], else: providers
+
+        _ ->
+          providers
+      end
+
+    cond do
+      ordered == [] ->
+        items =
+          if is_binary(current) do
+            [%{value: current, label: "#{current} (current)"}]
+          else
+            []
+          end
+
+        palette = %{
+          kind: :models,
+          title: "Model",
+          items: items,
+          all_items: items,
+          index: 0,
+          header_lines: ["no configured providers — use /model provider:model"]
+        }
+
+        term |> assign(palette: palette) |> focus_overlay()
+
+      length(ordered) == 1 ->
+        open_model_palette_for_provider(term, hd(ordered))
+
+      true ->
+        items =
+          Enum.map(ordered, fn provider ->
+            label = if provider == current_provider, do: "#{provider} (current)", else: provider
+
+            detail =
+              if provider == current_provider and is_binary(current) do
+                "current model: #{current}"
+              else
+                provider_detail(provider_config, provider)
+              end
+
+            %{value: provider, label: label, detail: detail}
+          end)
+
+        index = Enum.find_index(ordered, &(&1 == current_provider)) || 0
+
+        palette = %{
+          kind: :model_providers,
+          title: "Model · provider",
+          items: items,
+          all_items: items,
+          index: index,
+          header_lines: ["configured providers"]
+        }
+
+        term |> assign(palette: palette) |> focus_overlay()
+    end
+  end
+
+  defp provider_detail(provider_config, provider) do
+    entry =
+      cond do
+        Map.has_key?(provider_config, "providers") ->
+          get_in(provider_config, ["providers", provider]) || %{}
+
+        true ->
+          Map.get(provider_config, provider) || %{}
+      end
+
+    case Map.get(entry, "base_url") do
+      url when is_binary(url) and url != "" -> "configured · #{url}"
+      _ -> "configured"
+    end
+  end
+
+  defp open_model_palette_for_provider(term, provider) do
+    state = current_state(term)
+    provider_config = Map.get(state || %{}, :provider_config, %{})
+    current = term.assigns.model
+    runner = Map.get(term.assigns, :model_discovery_runner) || (&Discovery.models/2)
+
+    {entries, note} =
+      case runner.(provider, provider_config) do
+        {:ok, %{entries: entries, note: note}} when is_list(entries) -> {entries, note}
+        {:error, reason} -> {[], "discovery failed: #{inspect(reason)}"}
+        other -> {[], "unexpected discovery result: #{inspect(other)}"}
       end
 
     ids =
-      ([current] ++ entries)
-      |> Enum.reject(&is_nil/1)
+      entries
+      |> Enum.map(&"#{provider}:#{&1.id}")
       |> Enum.uniq()
+      |> Enum.sort()
+
+    ids =
+      if is_binary(current) and String.starts_with?(current, provider <> ":") do
+        [current | Enum.reject(ids, &(&1 == current))]
+      else
+        ids
+      end
       |> Enum.take(80)
 
-    items = Enum.map(ids, fn id -> %{value: id, label: id} end)
-    open_palette(term, :models, "Model", items)
+    items =
+      Enum.map(ids, fn id ->
+        label = if id == current, do: "#{id} (current)", else: id
+        %{value: id, label: label}
+      end)
+
+    header =
+      cond do
+        is_binary(note) and note != "" -> ["discovery: #{note}"]
+        items == [] -> ["no models found for #{provider}"]
+        true -> ["#{length(entries)} model(s) for #{provider}"]
+      end
+
+    palette = %{
+      kind: :models,
+      title: "Model · #{provider}",
+      items: items,
+      all_items: items,
+      index: 0,
+      header_lines: header
+    }
+
+    term |> assign(palette: palette) |> focus_overlay()
   end
 
   defp open_session_palette(term) do
@@ -5245,6 +5368,10 @@ defmodule CodingAgent.UI.BreezeTui do
   defp palette_key(term, _key), do: term
 
   defp palette_selected(term, :agents, name), do: set_agent(term, name)
+
+  defp palette_selected(term, :model_providers, provider),
+    do: open_model_palette_for_provider(term, provider)
+
   defp palette_selected(term, :models, model), do: set_model(term, model)
   defp palette_selected(term, :sessions, id), do: switch_session(term, id)
   defp palette_selected(term, :projects, project), do: open_workspace_palette(term, project)
@@ -8169,7 +8296,7 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_footer(%{overlay: :palette, palette: %{kind: kind}} = assigns)
-       when kind in [:agents, :models, :subagents] do
+       when kind in [:agents, :models, :model_providers, :subagents] do
     footer_for_mode(assigns, [
       %{key: "↑/↓", label: "select"},
       %{key: "Enter", label: "choose"},
