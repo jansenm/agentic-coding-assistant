@@ -1310,17 +1310,20 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute render =~ "debug ·"
   end
 
-  test "Tab cycles the primary agent through the configured keymap" do
+  test "Shift+Tab cycles the primary agent; Tab does not" do
     {session, _sid} = start_breeze()
     Breeze.Test.render_text!(session)
     assert Breeze.Test.metadata(session).assigns.agent == "build"
 
-    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Tab")
+    _ = Breeze.Test.input(session, "Tab")
+    assert Breeze.Test.metadata(session).assigns.agent == "build"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "ShiftTab")
     meta = Breeze.Test.metadata(session).assigns
     assert meta.agent == "plan"
     assert Breeze.Test.render_text!(session) =~ "agent → plan"
 
-    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Tab")
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "ShiftTab")
     assert Breeze.Test.metadata(session).assigns.agent == "build"
   end
 
@@ -4099,7 +4102,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute text =~ "alpha @main"
     assert text =~ "build · model openai:gpt-4o · alpha, beta"
 
-    assert {:noreply, "composer", true} = type(session, "/workspace")
+    assert {:noreply, "composer", true} = type(session, "/where")
 
     assert {:noreply, "overlay", true} =
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
@@ -4130,12 +4133,12 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert text =~ "target: beta @dev · read-only"
   end
 
-  test "/workspace labels a plain-directory session with cwd context" do
+  test "/where labels a plain-directory session with cwd context" do
     {session, _sid} = start_breeze()
     root = Breeze.Test.metadata(session).assigns.workspace_root
     Breeze.Test.render_text!(session)
 
-    assert {:noreply, "composer", true} = type(session, "/workspace")
+    assert {:noreply, "composer", true} = type(session, "/where")
 
     assert {:noreply, "overlay", true} =
              Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})

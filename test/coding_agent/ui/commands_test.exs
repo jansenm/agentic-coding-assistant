@@ -46,6 +46,18 @@ defmodule CodingAgent.UI.CommandsTest do
     assert help =~ "  ctrl-x m"
   end
 
+  test "default ctrl-x shortcuts follow the frequency policy" do
+    keys = Map.new(Commands.all(), &{&1.name, &1.key})
+    assert keys["new"] == "n"
+    assert keys["review"] == nil
+    assert keys["undo"] == nil
+    assert keys["debug"] == nil
+    assert keys["fork"] == nil
+    assert keys["move"] == nil
+    assert keys["handoff"] == nil
+    assert keys["quit"] == nil
+  end
+
   test "resolve/1 finds a command by name, nil otherwise" do
     assert %{action: :switch_model} = Commands.resolve("model")
     assert Commands.resolve("nope") == nil
@@ -148,10 +160,10 @@ defmodule CodingAgent.UI.CommandsTest do
       assert Enum.any?(warnings, &(&1 =~ "duplicated"))
 
       {commands, warnings} =
-        Commands.apply_key_overrides(%{"new" => "long", "nope" => "x"})
+        Commands.apply_key_overrides(%{"stats" => "long", "nope" => "x"})
 
       keys = Map.new(commands, &{&1.name, &1.key})
-      assert keys["new"] == nil
+      assert keys["stats"] == nil
       assert length(warnings) == 2
     end
   end

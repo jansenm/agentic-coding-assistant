@@ -25,7 +25,7 @@ by ``test/coding_agent/ui/commands_test.exs`` and
      - ``ctrl-x h``
    * - ``/new``
      - Start a fresh session for this directory.
-     -
+     - ``ctrl-x n``
    * - ``/sessions``
      - Switch to another Coding-Agent session. Sessions whose workspace
        root is missing are shown greyed out and cannot be resumed (they
@@ -39,8 +39,9 @@ by ``test/coding_agent/ui/commands_test.exs`` and
        are not listed here; use ``/sessions`` for sessions across all
        workspaces.
      - ``ctrl-x w``
-   * - ``/workspace``
-     - Show the current workspace, bindings and sandbox/checkpoint context.
+   * - ``/where``
+     - Show the current workspace (or plain directory/cwd), bindings and
+       sandbox/checkpoint context.
      -
    * - ``/about``
      - Show application and environment information: version/build,
@@ -62,8 +63,8 @@ by ``test/coding_agent/ui/commands_test.exs`` and
        the filter, then closes.
      - ``ctrl-x m``
    * - ``/agent [name]``
-     - Switch the primary agent for the next turn. Without a name, cycles
-       like Tab.
+     - Switch the primary agent for the next turn. Without a name, opens the
+       agent picker; Shift+Tab cycles the primary agent.
      -
    * - ``/export [md|json]``
      - Write this session as a transcript (default ``md``).
@@ -73,7 +74,7 @@ by ``test/coding_agent/ui/commands_test.exs`` and
        against HEAD, change counts and checkpoint stack for each sandbox.
        Supports scrolling, jumping between sandboxes, refresh and
        per-sandbox undo (``u``).
-     - ``ctrl-x r``
+     -
    * - ``/undo [repo]``
      - Restore the working tree to the checkpoint taken before the last
        turn (files only; the conversation is kept). With ``repo`` only
@@ -84,7 +85,7 @@ by ``test/coding_agent/ui/commands_test.exs`` and
    * - ``/fork``
      - Fork this session into another workspace of the same project with
        the same shape; the source session stays unchanged.
-     - ``ctrl-x f``
+     -
    * - ``/move``
      - Move this session to another workspace of the same project with the
        same shape, keeping the session id and transcript.
@@ -122,14 +123,14 @@ by ``test/coding_agent/ui/commands_test.exs`` and
      - ``ctrl-x p``
    * - ``/debug``
      - Toggle the debug line.
-     - ``ctrl-x d``
+     -
    * - ``/keymaps``
      - Show the key bindings grouped by category, alphabetical inside each
        category.
      - ``ctrl-x k``
    * - ``/quit``
-     - Leave the program.
-     - ``ctrl-x q``
+     - Leave the program (F10 also quits).
+     -
 
 Notes
 -----
@@ -145,4 +146,5 @@ Notes
   including commands without a single-letter shortcut. Keyed letters also
   work inside the popup. Shortcuts are configurable in ``ui.toml`` under
   ``[commands]``: set a single letter to add/change one, or ``""`` to remove
-  it.
+  it. Commands that change state at turn/workspace level (notably undo) have
+  no default fast-path key.

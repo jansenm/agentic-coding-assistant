@@ -71,7 +71,7 @@ defmodule CodingAgent.UI.Commands do
   defp default_commands do
     [
       cmd("help", "show all commands", "/help", :help, key: "h", category: "General"),
-      cmd("new", "start a fresh session", "/new", :new_session, category: "Sessions"),
+      cmd("new", "start a fresh session", "/new", :new_session, key: "n", category: "Sessions"),
       cmd(
         "sessions",
         "switch session",
@@ -96,9 +96,9 @@ defmodule CodingAgent.UI.Commands do
         category: "Workspaces"
       ),
       cmd(
-        "workspace",
-        "show workspace and sandbox context",
-        "/workspace",
+        "where",
+        "show current workspace context and sandboxes",
+        "/where",
         :show_workspace,
         category: "Workspaces"
       ),
@@ -146,7 +146,6 @@ defmodule CodingAgent.UI.Commands do
         "fork session into another workspace",
         "/fork",
         :fork_session,
-        key: "f",
         category: "Workspaces"
       ),
       cmd(
@@ -168,7 +167,6 @@ defmodule CodingAgent.UI.Commands do
         "review diffs and checkpoints per sandbox",
         "/review",
         :show_review,
-        key: "r",
         category: "Context & review"
       ),
       cmd(
@@ -230,7 +228,6 @@ defmodule CodingAgent.UI.Commands do
         "toggle debug line",
         "/debug",
         :toggle_debug,
-        key: "d",
         category: "Tools & interface"
       ),
       cmd(
@@ -241,7 +238,7 @@ defmodule CodingAgent.UI.Commands do
         key: "k",
         category: "Tools & interface"
       ),
-      cmd("quit", "quit", "/quit", :quit, key: "q", category: "General")
+      cmd("quit", "quit", "/quit", :quit, category: "General")
     ]
   end
 

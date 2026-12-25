@@ -144,10 +144,10 @@ defmodule CodingAgent.UI.Keymap do
       # prefix menu (ctrl-x): the next letter runs a menu command directly,
       # or waiting opens the navigable command popup.
       menu: [key(:ctrl_x)],
-      # switch the primary agent for the NEXT turn (ADR 018): Tab. A turn
-      # in flight keeps its agent; Tab only changes what the next input
-      # starts with.
-      switch_agent: [key(:tab)],
+      # switch the primary agent for the NEXT turn (ADR 018): Shift+Tab. Plain
+      # Tab is too easy to hit by accident; a turn in flight keeps its agent
+      # and Shift+Tab only changes what the next input starts with.
+      switch_agent: [key(:back_tab), key(:tab, :shift)],
       # interrupt the running turn: while a turn is in flight esc is a
       # DOUBLE press (a lone esc is pressed out of habit in text fields —
       # vim muscle memory); while idle esc is the double-press quit

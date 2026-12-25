@@ -140,9 +140,14 @@ defmodule CodingAgent.UI.KeymapTest do
     test "a shifted special with no explicit binding falls back to its plain binding" do
       # Regression: mapping every shifted special to :shift used to
       # unbind these, which had worked as their plain keys.
-      assert Keymap.resolve(@defaults, %{key: :tab, mod: :shift}) == :switch_agent
       assert Keymap.resolve(@defaults, %{key: :page_up, mod: :shift}) == :scroll_up
       assert Keymap.resolve(@defaults, %{key: :page_down, mod: :shift}) == :scroll_down
+    end
+
+    test "Shift+Tab switches agents; plain Tab is unbound" do
+      assert Keymap.resolve(@defaults, %{key: :back_tab, mod: :none}) == :switch_agent
+      assert Keymap.resolve(@defaults, %{key: :tab, mod: :shift}) == :switch_agent
+      assert Keymap.resolve(@defaults, %{key: :tab, mod: :none}) == :unbound
     end
 
     test "an explicit shift binding wins over the fallback (shift+enter sends)" do

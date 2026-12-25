@@ -232,7 +232,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
       Enum.flat_map(sandboxes, fn sandbox ->
         label = sandbox[:repo] || sandbox[:id] || "sandbox"
         mode = if sandbox[:read_only], do: "ro", else: "rw"
-        # One compact badge per repo; branch context belongs in `/workspace`
+        # One compact badge per repo; branch context belongs in `/where`
         # and approvals, not in the narrow sidebar where a long branch wraps
         # the whole block.
         fit_line("  #{label} (#{mode})", width)

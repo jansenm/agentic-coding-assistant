@@ -54,8 +54,8 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicitTest do
     state = state_with_keymap(Keymap.defaults())
 
     for {event, action} <- [
-          {%{"key" => "\t"}, :switch_agent},
-          {%{"key" => "Tab"}, :switch_agent},
+          {%{"key" => "ShiftTab"}, :switch_agent},
+          {%{"key" => "Tab", "shiftKey" => true}, :switch_agent},
           {%{"key" => "Escape"}, :interrupt},
           {%{"key" => "c", "ctrlKey" => true}, :abort},
           {%{"key" => "\x03"}, :abort},
@@ -69,6 +69,15 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicitTest do
       assert {{:change, {:key_action, ^action}}, _state} =
                ComposerImplicit.handle_event(:input, event, state)
     end
+  end
+
+  test "plain Tab no longer switches agents" do
+    state = state_with_keymap(Keymap.defaults(), "abc")
+
+    assert {:noreply, same, consumed: true} =
+             ComposerImplicit.handle_event(:input, %{"key" => "\t"}, state)
+
+    assert same.value == "abc"
   end
 
   test "custom action bindings are honored" do
