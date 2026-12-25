@@ -1736,6 +1736,8 @@ defmodule CodingAgent.UI.BreezeTui do
       workspace_topic: Keyword.get(opts, :workspace_topic),
       target_workspace: Keyword.get(opts, :target_workspace),
       compact?: compact?,
+      filtered_count: 0,
+      filtered_size: 0,
       header_lines: []
     }
   end
@@ -3504,12 +3506,17 @@ defmodule CodingAgent.UI.BreezeTui do
 
     index = min(Map.get(palette, :index, 0), max(length(items) - 1, 0))
 
+    total_size =
+      Enum.reduce(filtered, 0, fn session, acc -> acc + Map.get(session, :size, 0) end)
+
     palette =
       palette
       |> Map.put(:items, items)
       |> Map.put(:index, max(index, 0))
       |> Map.put(:title, session_palette_title(palette))
-      |> Map.put(:header_lines, session_palette_header(palette, filtered))
+      |> Map.put(:filtered_count, length(filtered))
+      |> Map.put(:filtered_size, total_size)
+      |> Map.put(:header_lines, [])
 
     assign(term, palette: palette)
   end
@@ -3558,10 +3565,10 @@ defmodule CodingAgent.UI.BreezeTui do
   defp session_palette_item(s, _palette) do
     id = s |> Map.get(:id) |> to_string() |> String.slice(0, 22)
     status = s |> Map.get(:status) |> to_string()
+    age = format_age(Map.get(s, :saved_at))
+    size = format_size(Map.get(s, :size, 0))
 
-    label =
-      "#{id}  #{status}  #{format_age(Map.get(s, :saved_at))}  " <>
-        "#{format_size(Map.get(s, :size, 0))}"
+    label = "#{id}  #{status}  #{age}  #{size}"
 
     detail =
       case Map.get(s, :matches) do
@@ -3582,40 +3589,194 @@ defmodule CodingAgent.UI.BreezeTui do
           if workspace == "", do: model, else: "#{model} · #{workspace}"
       end
 
-    %{value: s.id, label: label, detail: detail}
+    %{
+      value: s.id,
+      label: label,
+      detail: detail,
+      id: id,
+      status: status,
+      age: age,
+      size: size
+    }
   end
 
-  defp session_palette_header(palette, filtered) do
-    total = filtered |> Enum.map(&Map.get(&1, :size, 0)) |> Enum.sum()
+  defp session_palette_meta_line(palette) do
+    count = Map.get(palette, :filtered_count, length(Map.get(palette, :items, [])))
+    size = format_size(Map.get(palette, :filtered_size, 0))
     search = palette |> Map.get(:search) |> to_string() |> String.trim()
     filter = palette.filter |> to_string() |> String.trim()
 
     scope =
       cond do
         search != "" -> "search"
-        Map.get(palette, :all?, false) -> "all"
+        Map.get(palette, :all?, false) -> "all workspaces"
         true -> Map.get(palette, :workspace_name) || "this dir"
       end
 
-    extras =
-      []
-      |> then(fn acc -> if search != "", do: acc ++ ["search: #{search}"], else: acc end)
-      |> then(fn acc -> if filter != "", do: acc ++ ["filter: #{filter}"], else: acc end)
-
-    tail = if extras == [], do: "", else: "  " <> Enum.join(extras, "  ")
-
-    if Map.get(palette, :compact?, false) do
+    spans =
       [
-        "store: #{Store.path()} · #{length(filtered)} session(s), #{format_size(total)} " <>
-          "[#{scope}]#{tail}"
+        Dialog.span("#{count} session(s)", "bold text-primary"),
+        Dialog.span(" · #{size}", "text-muted"),
+        Dialog.span("  [#{scope}]", "text-accent")
       ]
-    else
-      [
-        "store: #{Store.path()}",
-        "#{length(filtered)} session(s), #{format_size(total)}  [#{scope}]#{tail}",
-        "enter=resume  n=new  a=all/dir  /=filter  s=search  q=quit",
-        "d=del  D=del all  r=rename  e/E=export  P=age  S=size"
-      ]
+      |> then(fn acc ->
+        if search != "", do: acc ++ [Dialog.span("  search: #{search}", "text-accent")], else: acc
+      end)
+      |> then(fn acc ->
+        if filter != "", do: acc ++ [Dialog.span("  filter: #{filter}", "text-accent")], else: acc
+      end)
+
+    Dialog.line(spans)
+  end
+
+  defp session_palette_prompt_line(palette) do
+    case Map.get(palette, :op) do
+      {:filter, buf} ->
+        Dialog.line([Dialog.span("filter: ", "text-primary"), Dialog.span(buf, "text")])
+
+      {:search, buf} ->
+        Dialog.line([Dialog.span("search: ", "text-primary"), Dialog.span(buf, "text")])
+
+      {:rename, id, buf} ->
+        Dialog.line([Dialog.span("rename #{id}: ", "text-primary"), Dialog.span(buf, "text")])
+
+      {:prune, buf} ->
+        Dialog.line([
+          Dialog.span("prune older than N days: ", "text-primary"),
+          Dialog.span(buf, "text")
+        ])
+
+      {:prune_size, buf} ->
+        Dialog.line([
+          Dialog.span("prune larger than N MB: ", "text-primary"),
+          Dialog.span(buf, "text")
+        ])
+
+      _ ->
+        nil
+    end
+  end
+
+  defp session_status_class("idle"), do: "text-success"
+  defp session_status_class("running"), do: "text-warning"
+  defp session_status_class("streaming"), do: "text-warning"
+  defp session_status_class("interrupted"), do: "text-warning"
+  defp session_status_class("error"), do: "text-error"
+  defp session_status_class(_), do: "text-muted"
+
+  defp session_palette_lines(palette, assigns) do
+    header = [
+      session_palette_meta_line(palette),
+      Dialog.blank(),
+      Dialog.blank()
+    ]
+
+    prompt = session_palette_prompt_line(palette)
+    header = if prompt == nil, do: header, else: header ++ [prompt]
+
+    available = overlay_list_rows(assigns, length(header))
+    compact? = Map.get(assigns, :mode) == :inline
+
+    header ++ session_item_lines(palette.items, Map.get(palette, :index, 0), available, compact?)
+  end
+
+  defp session_item_lines([], _index, _available, _compact?) do
+    [Dialog.line([Dialog.span("(no sessions)", "text-muted")])]
+  end
+
+  defp session_item_lines(items, index, available, compact?) do
+    available = max(available, 1)
+    visible = if compact?, do: available, else: max(div(available, 2), 1)
+    start = list_window_start(index, length(items), visible)
+
+    items
+    |> Enum.with_index()
+    |> Enum.slice(start, visible)
+    |> Enum.flat_map(fn {item, i} ->
+      selected? = i == index
+
+      marker =
+        if selected?,
+          do: Dialog.span("› ", "text-accent bold"),
+          else: Dialog.span("  ", "text-muted")
+
+      id_class = if selected?, do: "bold text-primary", else: "text-primary"
+
+      first =
+        Dialog.line([
+          marker,
+          Dialog.span(String.pad_trailing(to_string(Map.get(item, :id, "")), 22), id_class),
+          Dialog.span(" "),
+          Dialog.span(
+            String.pad_trailing(to_string(Map.get(item, :status, "")), 11),
+            session_status_class(to_string(Map.get(item, :status, "")))
+          ),
+          Dialog.span(String.pad_trailing(to_string(Map.get(item, :age, "")), 8), "text-muted"),
+          Dialog.span(to_string(Map.get(item, :size, "")), "text-muted")
+        ])
+
+      detail = Map.get(item, :detail)
+
+      if compact? or detail in [nil, ""] do
+        [first]
+      else
+        [first, Dialog.line([Dialog.span("    " <> detail, "text-muted")])]
+      end
+    end)
+  end
+
+  defp session_picker_keybindings(palette) do
+    case Map.get(palette, :op) do
+      {:filter, _} ->
+        [
+          %{key: "type", label: "filter text"},
+          %{key: "Enter", label: "apply"},
+          %{key: "Esc", label: "clear"}
+        ]
+
+      {:search, _} ->
+        [
+          %{key: "type", label: "search text"},
+          %{key: "Enter", label: "apply"},
+          %{key: "Esc", label: "clear"}
+        ]
+
+      {:rename, _, _} ->
+        [
+          %{key: "type", label: "new id"},
+          %{key: "Enter", label: "rename"},
+          %{key: "Esc", label: "cancel"}
+        ]
+
+      {:prune, _} ->
+        [
+          %{key: "digits", label: "days"},
+          %{key: "Enter", label: "continue"},
+          %{key: "Esc", label: "cancel"}
+        ]
+
+      {:prune_size, _} ->
+        [
+          %{key: "digits", label: "MB"},
+          %{key: "Enter", label: "continue"},
+          %{key: "Esc", label: "cancel"}
+        ]
+
+      _ ->
+        [
+          %{key: "Enter", label: "resume"},
+          %{key: "n", label: "new"},
+          %{key: "a", label: "all/dir"},
+          %{key: "/", label: "filter"},
+          %{key: "s", label: "search"},
+          %{key: "d", label: "delete"},
+          %{key: "D", label: "delete all"},
+          %{key: "r", label: "rename"},
+          %{key: "e/E", label: "export"},
+          %{key: "P", label: "prune age"},
+          %{key: "S", label: "prune size"},
+          %{key: "Esc", label: "close"}
+        ]
     end
   end
 
@@ -4383,20 +4544,6 @@ defmodule CodingAgent.UI.BreezeTui do
             end
         end
 
-      {:delete, id} ->
-        if key == "y" do
-          confirm_session_delete(term, palette, id)
-        else
-          assign(term, palette: %{palette | op: nil})
-        end
-
-      {:delete_many, ids} ->
-        if key == "y" do
-          confirm_session_delete_many(term, palette, ids)
-        else
-          assign(term, palette: %{palette | op: nil})
-        end
-
       {:prune, buf} ->
         cond do
           key == "Escape" ->
@@ -4431,13 +4578,6 @@ defmodule CodingAgent.UI.BreezeTui do
 
           true ->
             term
-        end
-
-      {:prune_confirm, ids, why} ->
-        if key == "y" do
-          confirm_session_prune(term, palette, ids, why)
-        else
-          assign(term, palette: %{palette | op: nil})
         end
     end
   end
@@ -7150,6 +7290,10 @@ defmodule CodingAgent.UI.BreezeTui do
     workspace_create_lines(palette, assigns)
   end
 
+  defp overlay_lines(%{overlay: :palette, palette: %{kind: :sessions} = palette} = assigns) do
+    session_palette_lines(palette, assigns)
+  end
+
   defp overlay_lines(%{overlay: :review, review: review} = assigns) do
     cond do
       review == nil ->
@@ -7395,6 +7539,10 @@ defmodule CodingAgent.UI.BreezeTui do
     |> Enum.map(&Dialog.fit_line(&1, width))
   end
 
+  defp overlay_footer(%{overlay: :palette, palette: %{kind: :sessions} = palette} = assigns) do
+    if Map.get(assigns, :mode) == :inline, do: [], else: session_picker_keybindings(palette)
+  end
+
   defp overlay_footer(_assigns), do: []
 
   defp panel_transcript_height(assigns) do
@@ -7463,19 +7611,12 @@ defmodule CodingAgent.UI.BreezeTui do
   defp palette_prompt(%{op: {:filter, buf}}), do: "filter: #{buf}"
   defp palette_prompt(%{op: {:search, buf}}), do: "search content: #{buf}"
   defp palette_prompt(%{op: {:rename, id, buf}}), do: "rename #{id} → #{buf}"
-  defp palette_prompt(%{op: {:delete, id}}), do: "delete #{id}? (y confirms)"
-
-  defp palette_prompt(%{op: {:delete_many, ids}}),
-    do: "delete #{length(ids)} visible session(s)? (y confirms)"
 
   defp palette_prompt(%{op: {:prune, buf}}),
     do: "prune older than N days: #{buf}"
 
   defp palette_prompt(%{op: {:prune_size, buf}}),
     do: "prune larger than N MB: #{buf}"
-
-  defp palette_prompt(%{op: {:prune_confirm, ids, why}}),
-    do: "delete #{length(ids)} session(s) #{why}? (y confirms)"
 
   defp palette_prompt(_), do: nil
 
@@ -7490,24 +7631,6 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:search, _}}}),
     do: "type to search · Enter apply · Esc clear"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:delete, _}}}),
-    do: "y confirm delete · any other key cancels"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:delete_many, _}}}),
-    do: "y confirm delete · any other key cancels"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:prune, _}}}),
-    do: "digits threshold · Enter confirm · Esc cancel"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:prune_size, _}}}),
-    do: "digits MB threshold · Enter confirm · Esc cancel"
-
-  defp overlay_hint(%{
-         overlay: :palette,
-         palette: %{kind: :sessions, op: {:prune_confirm, _, _}}
-       }),
-       do: "y confirm prune · any other key cancels"
 
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions}}), do: ""
 

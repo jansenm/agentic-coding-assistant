@@ -1291,9 +1291,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute Enum.any?(palette.items, &(&1.detail =~ "elsewhere:model"))
 
     text = Breeze.Test.render_text!(session)
-    assert text =~ "store: "
+    refute text =~ "store:"
     assert text =~ "session(s)"
-    assert text =~ "enter=resume"
+    assert text =~ "Enter resume"
 
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "a")
     palette = Breeze.Test.metadata(session).assigns.palette
@@ -1369,8 +1369,8 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     text = Breeze.Test.render_text!(session)
     assert text =~ "Sessions"
     assert text =~ id
-    assert text =~ "store: "
-    assert text =~ "enter=resume"
+    refute text =~ "store:"
+    assert text =~ "Enter resume"
 
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
 
@@ -1466,6 +1466,73 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     on_exit(fn -> Breeze.Test.stop(second) end)
     Breeze.Test.render_text!(second)
     assert {:stop, _, _} = Breeze.Test.input(second, "q")
+  end
+
+  test "session picker uses a structured header, two blank lines and a bottom key bar" do
+    {session, _sid} = start_breeze()
+    meta = Breeze.Test.metadata(session).assigns
+    root = meta.workspace_root
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+    suffix = System.unique_integer([:positive])
+    id = save_session!("picker-layout-#{suffix}", workspace, [sandbox], "layout:model")
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/sessions")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :sessions and Enum.any?(palette.items, &(&1.value == id))
+           end)
+
+    text = Breeze.Test.render_text!(session)
+    refute text =~ "store:"
+    assert text =~ "session(s)"
+    assert text =~ "["
+    assert text =~ "Enter resume"
+    assert text =~ "delete all"
+
+    lines = String.split(text, "\n")
+    title_idx = Enum.find_index(lines, &(&1 =~ "Sessions ("))
+    assert title_idx != nil
+    overlay = Enum.drop(lines, title_idx)
+    meta_idx = Enum.find_index(overlay, &(&1 =~ "session(s)"))
+    assert meta_idx != nil
+
+    middle = fn line ->
+      line |> String.split("│") |> Enum.at(1, "") |> String.trim()
+    end
+
+    # exactly two empty rows between the count line and the session list
+    assert middle.(Enum.at(overlay, meta_idx + 1)) == ""
+    assert middle.(Enum.at(overlay, meta_idx + 2)) == ""
+    assert middle.(Enum.at(overlay, meta_idx + 3)) != ""
+
+    footer_idx =
+      Enum.find_index(lines, fn line ->
+        String.contains?(line, "Enter resume")
+      end)
+
+    assert footer_idx != nil
+    assert footer_idx > title_idx
+    # footer stays pinned to the bottom of the overlay, before its bottom border
+    bottom_idx =
+      lines
+      |> Enum.with_index()
+      |> Enum.find_value(fn {line, idx} ->
+        if idx > footer_idx and String.contains?(line, "╰"), do: idx
+      end)
+
+    assert bottom_idx != nil
+    assert bottom_idx - footer_idx <= 4
+
+    # the footer remains visible at a smaller terminal height
+    small = Breeze.Test.resize(session, {80, 24})
+    small_text = Breeze.Test.render_text!(small)
+    assert small_text =~ "Enter resume"
   end
 
   test "session picker content search shows matches and Esc clears the query" do
@@ -1741,7 +1808,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     session = Breeze.Test.start!(BreezeTui, size: {100, 30}, start_opts: opts)
     on_exit(fn -> Breeze.Test.stop(session) end)
     text = Breeze.Test.render_text!(session)
-    assert text =~ "store: "
+    refute text =~ "store:"
 
     for id <- ids do
       assert text =~ String.slice(id, 0, 22)
