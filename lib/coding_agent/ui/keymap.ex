@@ -4,6 +4,7 @@
 
 defmodule CodingAgent.UI.Keymap do
   alias CodingAgent.Core.UserConfig
+  alias CodingAgent.UI.Breeze.Dialog
 
   @moduledoc """
   Input keymap as DATA (ADR 011): action => [event patterns], defaults
@@ -150,6 +151,97 @@ defmodule CodingAgent.UI.Keymap do
   end
 
   defp key(k, mod \\ :none), do: %{key: k, mod: mod}
+
+  @help_categories [
+    {"Editing",
+     [
+       :send_input,
+       :insert_newline,
+       :backspace,
+       :delete,
+       :cursor_home,
+       :cursor_end,
+       :cursor_left,
+       :cursor_right,
+       :cursor_up,
+       :cursor_down,
+       :kill_to_end,
+       :kill_word,
+       :kill_line
+     ]},
+    {"History & scrolling", [:history_prev, :history_next, :scroll_up, :scroll_down]},
+    {"View & control", [:toggle_tool_output, :switch_agent, :menu, :interrupt, :abort]}
+  ]
+
+  @help_keys_width 34
+
+  @doc """
+  The effective keymap grouped for ``/keymaps``: actions present in
+  `keymap`, sorted alphabetically inside each category.
+  """
+  @spec categorized(t()) :: [{String.t(), [{action(), [pattern()]}]}]
+  def categorized(keymap) do
+    present =
+      keymap
+      |> Enum.reject(fn {action, _patterns} -> action == :__overridden end)
+      |> Map.new()
+
+    known = Enum.flat_map(@help_categories, fn {_label, actions} -> actions end)
+
+    categories =
+      @help_categories
+      |> Enum.map(fn {label, actions} ->
+        entries =
+          actions
+          |> Enum.filter(&Map.has_key?(present, &1))
+          |> Enum.sort_by(&Atom.to_string/1)
+          |> Enum.map(&{&1, Map.fetch!(present, &1)})
+
+        {label, entries}
+      end)
+      |> Enum.reject(fn {_label, entries} -> entries == [] end)
+
+    leftovers =
+      present
+      |> Map.keys()
+      |> Enum.reject(&(&1 in known))
+      |> Enum.sort_by(&Atom.to_string/1)
+      |> Enum.map(&{&1, Map.fetch!(present, &1)})
+
+    if leftovers == [], do: categories, else: categories ++ [{"Other", leftovers}]
+  end
+
+  @doc "The styled lines for ``/keymaps``, grouped by category."
+  @spec help_lines(t()) :: [Dialog.line()]
+  def help_lines(keymap) do
+    keymap
+    |> categorized()
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {{category, entries}, index} ->
+      spacer = if index == 0, do: [], else: [Dialog.blank()]
+      heading = Dialog.line([Dialog.span(category, "bold text-accent")])
+
+      rows =
+        Enum.map(entries, fn {action, patterns} ->
+          keys = Enum.map_join(patterns, ", ", &pattern_text/1)
+
+          Dialog.line([
+            Dialog.span("  ", nil),
+            Dialog.span(String.pad_trailing(keys, @help_keys_width), "text-accent bold"),
+            Dialog.span("  ", nil),
+            Dialog.span(Atom.to_string(action), "text")
+          ])
+        end)
+
+      spacer ++ [heading | rows]
+    end)
+  end
+
+  defp pattern_text(%{key: key, mod: mod}) when mod in [nil, :none],
+    do: Atom.to_string(key)
+
+  defp pattern_text(%{key: key, mod: mod}),
+    do: "#{mod}-#{Atom.to_string(key)}"
 
   @doc """
   Resolves an event against a keymap: the action atom, or :unbound when

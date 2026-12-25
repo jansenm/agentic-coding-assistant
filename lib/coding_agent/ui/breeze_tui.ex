@@ -1671,7 +1671,10 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp run_command(term, %{action: :show_keymaps}, _args) do
     term
-    |> assign(overlay_lines: keymap_lines(term.assigns.keymap), overlay_title_override: "keymaps")
+    |> assign(
+      overlay_lines: Keymap.help_lines(term.assigns.keymap),
+      overlay_title_override: "keymaps"
+    )
     |> focus_overlay()
   end
 
@@ -6224,22 +6227,6 @@ defmodule CodingAgent.UI.BreezeTui do
       end
     end
   end
-
-  defp keymap_lines(keymap) do
-    keymap
-    |> Enum.reject(fn {action, _patterns} -> action == :__overridden end)
-    |> Enum.sort_by(fn {action, _} -> Atom.to_string(action) end)
-    |> Enum.map(fn {action, patterns} ->
-      keys = Enum.map_join(patterns, ", ", &keymap_pattern_text/1)
-      "#{keys}  —  #{action}"
-    end)
-  end
-
-  defp keymap_pattern_text(%{key: key, mod: mod}) when mod in [nil, :none],
-    do: Atom.to_string(key)
-
-  defp keymap_pattern_text(%{key: key, mod: mod}),
-    do: "#{mod}-#{Atom.to_string(key)}"
 
   # -- @ file picker (ADR 032) -------------------------------------------------
 

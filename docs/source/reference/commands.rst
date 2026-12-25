@@ -120,7 +120,8 @@ by ``test/coding_agent/ui/commands_test.exs`` and
      - Toggle the debug line.
      - ``ctrl-x d``
    * - ``/keymaps``
-     - Show the key bindings.
+     - Show the key bindings grouped by category, alphabetical inside each
+       category.
      - ``ctrl-x k``
    * - ``/quit``
      - Leave the program.

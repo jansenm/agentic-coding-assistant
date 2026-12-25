@@ -525,9 +525,20 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     text = Breeze.Test.render_text!(session)
     assert text =~ "keymaps"
-    assert text =~ "abort"
+    assert text =~ "Editing"
 
-    assert Enum.any?(Breeze.Test.metadata(session).assigns.overlay_lines, &(&1 =~ "send_input"))
+    meta = Breeze.Test.metadata(session).assigns
+
+    all_keys =
+      meta.overlay_lines
+      |> CodingAgent.UI.Breeze.Dialog.normalize_lines()
+      |> Enum.map_join("\n", &CodingAgent.UI.Breeze.Dialog.line_text/1)
+
+    assert all_keys =~ "send_input"
+    assert all_keys =~ "abort"
+    assert all_keys =~ "History & scrolling"
+    assert all_keys =~ "View & control"
+
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
 
     _ = Breeze.Test.render_text!(session)

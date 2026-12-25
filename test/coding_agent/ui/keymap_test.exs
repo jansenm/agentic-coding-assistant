@@ -43,6 +43,44 @@ defmodule CodingAgent.UI.KeymapTest do
     assert Keymap.resolve(@defaults, %{key: :ctrl_x, mod: :none}) == :menu
   end
 
+  test "help categories cover every action alphabetically" do
+    categories = Keymap.categorized(@defaults)
+
+    names =
+      Enum.flat_map(categories, fn {_category, entries} ->
+        Enum.map(entries, fn {action, _patterns} -> Atom.to_string(action) end)
+      end)
+
+    expected =
+      @defaults
+      |> Map.keys()
+      |> Enum.reject(&(&1 == :__overridden))
+      |> Enum.map(&Atom.to_string/1)
+      |> Enum.sort()
+
+    assert Enum.sort(names) == expected
+
+    for {category, entries} <- categories do
+      assert category != ""
+
+      assert Enum.map(entries, fn {action, _patterns} -> Atom.to_string(action) end) ==
+               entries
+               |> Enum.map(fn {action, _patterns} -> Atom.to_string(action) end)
+               |> Enum.sort()
+    end
+
+    help =
+      Keymap.help_lines(@defaults)
+      |> CodingAgent.UI.Breeze.Dialog.normalize_lines()
+      |> Enum.map_join("\n", &CodingAgent.UI.Breeze.Dialog.line_text/1)
+
+    assert help =~ "Editing"
+    assert help =~ "History & scrolling"
+    assert help =~ "View & control"
+    assert help =~ "send_input"
+    refute help =~ "__overridden"
+  end
+
   test "merge overrides defaults; missing :mod means none" do
     {km, warnings} =
       Keymap.merge(@defaults, %{
