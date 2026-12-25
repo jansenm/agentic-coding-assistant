@@ -14,6 +14,9 @@ defmodule CodingAgent.Core.Workspace.Creation do
   Gitspace index or `.gitspace.json` directly.
   """
 
+  alias CodingAgent.Core.Workspace
+  alias CodingAgent.Core.Workspace.Sandbox
+
   @gitspace_timeout_ms 15_000
 
   defmodule Project do
@@ -45,6 +48,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
 
     @type t :: %__MODULE__{
             repo: String.t() | nil,
+            remote: String.t() | nil,
             name: String.t() | nil,
             ownership: String.t() | nil,
             branch: String.t() | nil,
@@ -57,6 +61,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
           }
 
     defstruct repo: nil,
+              remote: nil,
               name: nil,
               ownership: nil,
               branch: nil,
@@ -197,6 +202,104 @@ defmodule CodingAgent.Core.Workspace.Creation do
           {:ok, Result.t()} | {:error, {:partial, Result.t(), Error.t()} | Error.t()}
   def create(spec, opts \\ []) do
     run_workspace_new(spec, Keyword.put(opts, :dry_run, false))
+  end
+
+  @doc """
+  Builds the resolved workspace context from a successful `workspace new`
+  result.
+
+  The creation result is already a Gitspace JSON contract carrying the
+  workspace identity and every member checkout. Reusing it lets a session
+  start immediately after creation without a second `workspace manifest`
+  probe (which older Gitspace CLIs do not implement yet).
+  """
+  @spec to_context(Result.t()) ::
+          {:ok,
+           %{
+             workspace: Workspace.t(),
+             sandboxes: [Sandbox.t()],
+             source: :creation,
+             env: %{}
+           }}
+          | {:error, Error.t()}
+  def to_context(%Result{} = result) do
+    with {:ok, root} <- context_root(result),
+         {:ok, members} <- context_members(result) do
+      root = Path.expand(root)
+      normalized = Enum.map(members, &normalize_context_member(&1, root))
+      sandboxes = Enum.map(normalized, &Sandbox.from_manifest_member/1)
+
+      workspace =
+        Workspace.new(
+          name: result.workspace || Path.basename(root),
+          project: result.project,
+          topic: result.topic,
+          root: root,
+          marker_path: result.marker_path,
+          labels: result.labels || [],
+          description: result.description,
+          members: normalized,
+          shape: Workspace.shape_from_members(normalized),
+          gitspace?: true
+        )
+
+      {:ok, %{workspace: workspace, sandboxes: sandboxes, source: :creation, env: %{}}}
+    end
+  end
+
+  def to_context(_other),
+    do: {:error, error("error", "workspace creation result is missing")}
+
+  defp context_root(%Result{path: path}) when is_binary(path) and path != "", do: {:ok, path}
+
+  defp context_root(%Result{workspace: name}) do
+    {:error,
+     error("error", "created workspace #{name || "(unnamed)"} has no path",
+       hint: "check the Gitspace CLI response for the workspace path"
+     )}
+  end
+
+  defp context_members(%Result{members: [_ | _] = members}) do
+    if Enum.all?(members, &valid_context_member?/1) do
+      {:ok, members}
+    else
+      {:error,
+       error("error", "workspace creation result contains an invalid member",
+         hint: "every member needs a path and a supported ownership"
+       )}
+    end
+  end
+
+  defp context_members(%Result{workspace: name}) do
+    {:error, error("error", "created workspace #{name || "(unnamed)"} has no members")}
+  end
+
+  defp valid_context_member?(%Member{path: path, ownership: ownership}) do
+    is_binary(path) and path != "" and Sandbox.valid_ownership?(ownership || "owned")
+  end
+
+  defp valid_context_member?(_other), do: false
+
+  defp normalize_context_member(%Member{} = member, root) do
+    path = Path.expand(member.path)
+    ownership = member.ownership || "owned"
+    name = member.name || member.repo || Path.basename(path)
+    repo = member.repo || name
+
+    %{
+      name: name,
+      repo: repo,
+      remote_key: member.remote || repo,
+      ownership: ownership,
+      role: member.role,
+      rel_path: if(ownership == "owned", do: Path.relative_to(path, root), else: nil),
+      path: path,
+      branch: member.branch,
+      ref: member.ref || member.branch,
+      base: nil,
+      head_sha: member.head,
+      detached: member.detached
+    }
   end
 
   defp run_workspace_new(spec, opts) do
@@ -473,6 +576,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
   defp normalize_member(member) do
     %Member{
       repo: fetch(member, :repo),
+      remote: fetch(member, :remote),
       name: fetch(member, :name),
       ownership: fetch(member, :ownership),
       branch: fetch(member, :branch),

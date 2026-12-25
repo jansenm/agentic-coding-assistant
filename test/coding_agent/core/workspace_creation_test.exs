@@ -233,4 +233,87 @@ defmodule CodingAgent.Core.WorkspaceCreationTest do
     assert "workspace" in args
     assert function_exported?(Workspace.Creation, :preview, 2)
   end
+
+  test "creation result maps directly to a multi-sandbox workspace context" do
+    root = CodingAgent.TestScope.root!("creation-context")
+    root = CodingAgent.TestScope.declare_window!(root)
+    api_root = Path.join(root, "api")
+    web_root = Path.join(root, "web")
+    File.mkdir_p!(api_root)
+    File.mkdir_p!(web_root)
+
+    result = %Result{
+      workspace: "app@feature-x",
+      project: "app",
+      topic: "feature-x",
+      path: root,
+      marker_path: Path.join(root, ".gitspace.json"),
+      created: true,
+      labels: ["jira"],
+      description: "Demo",
+      members: [
+        %Creation.Member{
+          repo: "api",
+          remote: "github.com/example/api",
+          name: "api",
+          ownership: "owned",
+          branch: "feature/x",
+          ref: "feature/x",
+          head: String.duplicate("a", 40),
+          action: "created",
+          path: api_root
+        },
+        %Creation.Member{
+          repo: "web",
+          remote: "github.com/example/web",
+          name: "web",
+          ownership: "owned",
+          branch: "feature/x",
+          ref: "feature/x",
+          head: String.duplicate("b", 40),
+          action: "created",
+          path: web_root
+        }
+      ]
+    }
+
+    assert {:ok, resolved} = Control.resolve_workspace_creation_context(result)
+    assert resolved.source == :creation
+    assert resolved.env == %{}
+
+    assert %Workspace{} = workspace = resolved.workspace
+    assert workspace.name == "app@feature-x"
+    assert workspace.project == "app"
+    assert workspace.topic == "feature-x"
+    assert workspace.root == Path.expand(root)
+    assert workspace.labels == ["jira"]
+    assert workspace.gitspace?
+    assert length(workspace.members) == 2
+    assert length(workspace.shape) == 2
+    assert Enum.all?(workspace.shape, &(is_binary(&1["name"]) and is_binary(&1["repo_identity"])))
+
+    assert Enum.find(workspace.shape, &(&1["name"] == "api"))["repo_identity"] ==
+             "github.com/example/api"
+
+    assert [api, web] = Enum.sort_by(resolved.sandboxes, & &1.name)
+    assert api.name == "api"
+    assert api.repo == "api"
+    assert api.root == Path.expand(api_root)
+    assert api.branch == "feature/x"
+    assert api.ref == "feature/x"
+    assert api.head_sha == String.duplicate("a", 40)
+    assert web.root == Path.expand(web_root)
+  end
+
+  test "creation context rejects results without a path or members" do
+    assert {:error, %Error{message: message}} =
+             Creation.to_context(%Result{workspace: "app@topic", members: []})
+
+    assert message =~ "has no path"
+
+    assert {:error, %Error{message: message}} =
+             Creation.to_context(%Result{workspace: "app@topic", path: "/tmp/x", members: []})
+
+    assert message =~ "has no members"
+  end
 end

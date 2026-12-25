@@ -125,6 +125,57 @@ defmodule CodingAgent.Core.Workspace do
   def root!(context), do: root(context) || File.cwd!()
 
   @doc """
+  Derives the deterministic workspace shape from member maps.
+
+  Gitspace emits the canonical shape in its manifest; this helper lets the
+  creation-result and inventory-member fallbacks build the same shape when
+  that manifest command is unavailable. Shape keys match the manifest
+  contract (string keys).
+  """
+  @spec shape_from_members([map()]) :: [map()]
+  def shape_from_members(members) when is_list(members) do
+    members
+    |> Enum.map(fn member ->
+      get = fn key -> Map.get(member, key) || Map.get(member, Atom.to_string(key)) end
+      ownership = get.(:ownership) || "owned"
+      path = get.(:path)
+      rel_path = get.(:rel_path)
+
+      location =
+        cond do
+          ownership == "owned" and is_binary(rel_path) and rel_path != "" ->
+            rel_path
+
+          is_binary(path) and path != "" and ownership == "owned" ->
+            Path.expand(path)
+
+          is_binary(path) and path != "" ->
+            Path.expand(path)
+
+          true ->
+            nil
+        end
+
+      %{
+        "name" => get.(:name) || get.(:repo),
+        "repo_identity" => get.(:remote_key) || get.(:remote) || get.(:repo) || get.(:name),
+        "ownership" => ownership,
+        "role" => get.(:role),
+        "location" => location
+      }
+    end)
+    |> Enum.sort_by(fn member ->
+      {
+        member["name"] || "",
+        member["repo_identity"] || "",
+        member["ownership"] || "",
+        member["role"] || "",
+        member["location"] || ""
+      }
+    end)
+  end
+
+  @doc """
   Builds a workspace and its sandboxes from a Gitspace manifest map/envelope
   (delegates to `Core.Workspace.Manifest`).
   """

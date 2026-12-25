@@ -80,6 +80,15 @@ defmodule CodingAgent.Core.Control do
           | {:error, {:partial, Creation.Result.t(), Creation.Error.t()} | Creation.Error.t()}
   def create_workspace(spec, opts \\ []), do: Creation.create(spec, opts)
 
+  @doc "Build the resolved workspace context from a successful creation result."
+  @spec resolve_workspace_creation_context(Creation.Result.t()) ::
+          {:ok, map()} | {:error, Creation.Error.t()}
+  def resolve_workspace_creation_context(%Creation.Result{} = result),
+    do: Creation.to_context(result)
+
+  def resolve_workspace_creation_context(_other),
+    do: {:error, %Creation.Error{code: "error", message: "workspace creation result is missing"}}
+
   @doc """
   Read-only per-sandbox review snapshot for a session (changed files,
   unified diff, checkpoint counts). Works for live and persisted sessions;
@@ -186,31 +195,35 @@ defmodule CodingAgent.Core.Control do
   end
 
   defp fallback_entry_context(entry, resolved, root) do
-    sandboxes = List.wrap(Map.get(resolved, :sandboxes))
+    {workspace, sandboxes} =
+      case entry_member_context(entry, resolved, root) do
+        {:ok, workspace, sandboxes} ->
+          {workspace, sandboxes}
+
+        :none ->
+          workspace =
+            build_fallback_workspace(
+              entry,
+              resolved,
+              root,
+              [],
+              Map.get(resolved, :workspace) || Workspace.from_root(root)
+            )
+
+          {workspace, List.wrap(Map.get(resolved, :sandboxes))}
+      end
+
     count = entry.member_count
 
     if is_integer(count) and count > length(sandboxes) do
       {:error,
        {:workspace_context_unavailable,
-        %{name: entry.name || root, expected_sandboxes: count, found_sandboxes: length(sandboxes)}}}
+        %{
+          name: entry.name || Workspace.root(workspace) || root,
+          expected_sandboxes: count,
+          found_sandboxes: length(sandboxes)
+        }}}
     else
-      workspace = Map.get(resolved, :workspace) || Workspace.from_root(root)
-
-      workspace =
-        Workspace.new(
-          name: entry.name || workspace.name,
-          project: entry.project || workspace.project,
-          topic: entry.topic || workspace.topic,
-          root: root,
-          labels:
-            if(entry.labels == [],
-              do: workspace.labels,
-              else: entry.labels
-            ),
-          gitspace?: workspace.gitspace?,
-          env_source: :env
-        )
-
       {:ok,
        %{
          workspace: workspace,
@@ -219,6 +232,97 @@ defmodule CodingAgent.Core.Control do
          env: Map.get(resolved, :env, %{})
        }}
     end
+  end
+
+  # Older Gitspace CLIs lack `workspace manifest`, but their `workspace ls
+  # --json` already carries member_details. Use those (when the entry came
+  # from the Gitspace inventory) to build the multi-sandbox context instead of
+  # collapsing to the single-directory fallback.
+  defp entry_member_context(entry, resolved, root) do
+    members =
+      entry
+      |> Map.get(:members, [])
+      |> List.wrap()
+      |> Enum.filter(&is_map/1)
+
+    normalized =
+      members
+      |> Enum.map(&normalize_entry_member(&1, root))
+      |> Enum.reduce_while({:ok, []}, fn
+        {:ok, member}, {:ok, acc} -> {:cont, {:ok, [member | acc]}}
+        :error, _acc -> {:halt, :error}
+      end)
+
+    case normalized do
+      {:ok, [_ | _] = normalized} ->
+        normalized = Enum.reverse(normalized)
+        sandboxes = Enum.map(normalized, &Sandbox.from_manifest_member/1)
+
+        workspace =
+          build_fallback_workspace(
+            entry,
+            resolved,
+            root,
+            normalized,
+            Map.get(resolved, :workspace) || Workspace.from_root(root)
+          )
+
+        {:ok, workspace, sandboxes}
+
+      _ ->
+        :none
+    end
+  end
+
+  defp normalize_entry_member(member, root) do
+    get = fn key -> Map.get(member, key) || Map.get(member, Atom.to_string(key)) end
+    path = get.(:path)
+    ownership = get.(:ownership) || "owned"
+
+    if is_binary(path) and path != "" and Sandbox.valid_ownership?(ownership) do
+      path = Path.expand(path)
+      name = get.(:name) || get.(:repo) || Path.basename(path)
+      repo = get.(:repo) || name
+      branch = get.(:branch)
+
+      {:ok,
+       %{
+         name: name,
+         repo: repo,
+         remote_key: get.(:remote_key) || get.(:remote) || repo,
+         ownership: ownership,
+         role: get.(:role),
+         rel_path: if(ownership == "owned", do: Path.relative_to(path, root), else: nil),
+         path: path,
+         branch: branch,
+         ref: get.(:ref) || branch,
+         base: get.(:base),
+         head_sha: get.(:head_sha) || get.(:head),
+         detached: get.(:detached) == true
+       }}
+    else
+      :error
+    end
+  end
+
+  defp build_fallback_workspace(entry, _resolved, root, members, workspace) do
+    Workspace.new(
+      name: entry.name || workspace.name,
+      project: entry.project || workspace.project,
+      topic: entry.topic || workspace.topic,
+      root: root,
+      marker_path: workspace.marker_path,
+      labels:
+        if(entry.labels == [],
+          do: workspace.labels,
+          else: entry.labels
+        ),
+      description: workspace.description,
+      members: members,
+      shape: if(members == [], do: [], else: Workspace.shape_from_members(members)),
+      gitspace?: workspace.gitspace? or entry.source == :gitspace,
+      env_source: :env
+    )
   end
 
   @doc "Lists indexed sessions, newest first; filters are those of `Store.query/1`."

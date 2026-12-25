@@ -70,6 +70,43 @@ defmodule CodingAgent.Core.WorkspaceInventoryTest do
     assert alpha.dirty == 1
     assert alpha.root == Path.expand(Path.join(root, "alpha-work"))
 
+    detailed =
+      Inventory.list(
+        gitspace_runner: fn _env, _cwd ->
+          {:ok,
+           %{
+             "schema_version" => 1,
+             "ok" => true,
+             "data" => %{
+               "workspaces" => [
+                 %{
+                   "name" => "alpha@topic",
+                   "project" => "alpha",
+                   "topic" => "topic",
+                   "path" => Path.join(root, "alpha-work"),
+                   "members" => 1,
+                   "member_details" => [
+                     %{
+                       "name" => "alpha",
+                       "repo" => "alpha",
+                       "ownership" => "owned",
+                       "branch" => "main",
+                       "path" => Path.join(root, "alpha-work/alpha")
+                     }
+                   ]
+                 }
+               ]
+             }
+           }}
+        end,
+        cwd: root,
+        current: nil,
+        include_sessions: false,
+        include_current: false
+      )
+
+    assert [%Inventory.Entry{members: [%{"name" => "alpha"}]}] = detailed
+
     beta = Enum.find(entries, &(&1.name == "beta@topic"))
     assert %Inventory.Entry{project: "beta", topic: "topic", source: :sessions} = beta
     assert beta.root == Path.expand(beta_root)
@@ -256,6 +293,61 @@ defmodule CodingAgent.Core.WorkspaceInventoryTest do
     assert resolved.workspace.topic == "topic"
     assert length(resolved.sandboxes) == 2
     assert resolved.env == %{}
+  end
+
+  test "resolve_workspace_context uses inventory member_details when manifest is unavailable" do
+    root = CodingAgent.TestScope.root!("inventory-member-fallback")
+    root = CodingAgent.TestScope.declare_window!(root)
+    alpha_root = Path.join(root, "alpha")
+    beta_root = Path.join(root, "beta")
+    File.mkdir_p!(alpha_root)
+    File.mkdir_p!(beta_root)
+
+    entry = %Inventory.Entry{
+      name: "ctx@topic",
+      project: "ctx",
+      topic: "topic",
+      root: root,
+      member_count: 2,
+      source: :gitspace,
+      members: [
+        %{
+          "name" => "alpha",
+          "repo" => "alpha",
+          "ownership" => "owned",
+          "branch" => "feature/topic",
+          "path" => alpha_root,
+          "head_sha" => "aaa"
+        },
+        %{
+          "name" => "beta",
+          "repo" => "beta",
+          "ownership" => "owned",
+          "branch" => "feature/topic",
+          "path" => beta_root,
+          "head_sha" => "bbb"
+        }
+      ]
+    }
+
+    runner = fn _env, _cwd -> {:error, :gitspace_unavailable} end
+
+    assert {:ok, resolved} =
+             Control.resolve_workspace_context(entry, env: %{}, gitspace_runner: runner)
+
+    assert resolved.source == :fallback
+    assert resolved.workspace.name == "ctx@topic"
+    assert resolved.workspace.project == "ctx"
+    assert resolved.workspace.topic == "topic"
+    assert length(resolved.workspace.shape) == 2
+    assert Enum.map(resolved.sandboxes, & &1.name) |> Enum.sort() == ["alpha", "beta"]
+
+    assert Enum.map(resolved.sandboxes, &Path.expand(&1.root)) |> Enum.sort() == [
+             alpha_root,
+             beta_root
+           ]
+
+    assert Enum.all?(resolved.sandboxes, &(&1.branch == "feature/topic"))
   end
 
   test "resolve_workspace_context rejects missing roots and unresolvable multi-sandbox shapes" do

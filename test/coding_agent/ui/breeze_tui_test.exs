@@ -79,12 +79,13 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     |> Enum.map(fn {_arg, index} -> Enum.at(args, index + 1) end)
   end
 
-  defp creation_result_payload(args) do
+  defp creation_result_payload(args, root \\ nil) do
     [workspace | _] = Enum.drop(args, 2)
     [project, topic] = String.split(workspace, "@", parts: 2)
     dry_run? = "--dry-run" in args
     branch = List.first(creation_arg_values(args, "--branch")) || "feature/#{topic}"
     base = List.first(creation_arg_values(args, "--base"))
+    root = root || "/projects/#{project}/#{topic}"
 
     members =
       args
@@ -92,11 +93,13 @@ defmodule CodingAgent.UI.BreezeTuiTest do
       |> Enum.map(fn repo ->
         %{
           "repo" => repo,
+          "remote" => "example.test/#{repo}",
           "name" => repo,
           "ownership" => "owned",
           "branch" => branch,
+          "ref" => branch,
           "action" => if(dry_run?, do: "create", else: "created"),
-          "path" => "/projects/#{project}/#{topic}/#{repo}"
+          "path" => Path.join(root, repo)
         }
       end)
 
@@ -107,8 +110,8 @@ defmodule CodingAgent.UI.BreezeTuiTest do
         "workspace" => workspace,
         "project" => project,
         "topic" => topic,
-        "path" => "/projects/#{project}/#{topic}",
-        "marker_path" => "/projects/#{project}/#{topic}/.gitspace.json",
+        "path" => root,
+        "marker_path" => Path.join(root, ".gitspace.json"),
         "created" => true,
         "dry_run" => dry_run?,
         "base" => base,
@@ -4163,6 +4166,107 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute "--dry-run" in create_args
     assert creation_arg_values(create_args, "--own") == ["web"]
     assert Enum.any?(entries(session), &(&1[:text] =~ "created workspace #{project}@#{topic}"))
+  end
+
+  test "after workspace creation, n starts a multi-sandbox session from the creation result" do
+    parent = self()
+    suffix = System.unique_integer([:positive])
+    project = "createctx#{suffix}"
+    topic = "topic#{suffix}"
+    root = CodingAgent.TestScope.root!("breeze-created-context")
+    root = CodingAgent.TestScope.declare_window!(root)
+    api_root = Path.join(root, "api")
+    web_root = Path.join(root, "web")
+    File.mkdir_p!(api_root)
+    File.mkdir_p!(web_root)
+
+    runner = fn
+      ["project", "ls", "--json"], _env, _cwd ->
+        {:ok, creation_project_payload(project, ["api", "web"])}
+
+      ["workspace", "new" | _] = args, _env, _cwd ->
+        {:ok, creation_result_payload(args, root)}
+    end
+
+    resolver = fn entry ->
+      send(parent, {:unexpected_resolver, entry})
+      {:error, :resolver_should_not_be_called}
+    end
+
+    {session, old_sid} =
+      start_breeze(
+        workspace_creation_runner: runner,
+        workspace_context_resolver: resolver
+      )
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/workspace-new")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :workspace_create and palette.loading? == false
+           end)
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert {:noreply, "overlay", true} = type(session, topic)
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert Breeze.Test.metadata(session).assigns.palette.stage == :members
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.stage == :preview and palette.loading? == false and palette.preview != nil
+           end)
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+
+             palette != nil and palette.kind == :sessions and
+               palette.workspace_name == "#{project}@#{topic}"
+           end)
+
+    palette = Breeze.Test.metadata(session).assigns.palette
+    assert %{workspace: %Workspace{name: name}, sandboxes: [_, _]} = palette.target_context
+    assert name == "#{project}@#{topic}"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "n")
+
+    assert wait_until(fn ->
+             meta = Breeze.Test.metadata(session).assigns
+
+             is_binary(meta.session_id) and meta.session_id != old_sid and
+               meta.palette == nil
+           end)
+
+    refute_received {:unexpected_resolver, _}
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.workspace == "#{project}@#{topic}"
+    assert meta.workspace_root == Path.expand(root)
+
+    assert {:ok, new_state} = Session.state(meta.session_id)
+    new_workspace = State.workspace(new_state)
+    assert new_workspace.name == "#{project}@#{topic}"
+    assert new_workspace.project == project
+    assert new_workspace.topic == topic
+    assert length(new_workspace.shape) == 2
+
+    sandboxes = State.sandboxes(new_state)
+    assert length(sandboxes) == 2
+
+    assert Enum.sort(Enum.map(sandboxes, &Path.expand(&1.root))) ==
+             Enum.sort([api_root, web_root])
+
+    assert Enum.all?(sandboxes, &(&1.ownership == "owned" and &1.branch == "feature/#{topic}"))
+
+    on_exit(fn -> Session.stop(meta.session_id) end)
+    on_exit(fn -> Store.delete(meta.session_id) end)
   end
 
   test "navigator c opens workspace creation preloaded with the selected project" do

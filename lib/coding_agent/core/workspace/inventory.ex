@@ -28,6 +28,7 @@ defmodule CodingAgent.Core.Workspace.Inventory do
             root: String.t() | nil,
             labels: [String.t()],
             member_count: non_neg_integer() | nil,
+            members: [map()],
             dirty: non_neg_integer(),
             source: :gitspace | :sessions | :current
           }
@@ -38,6 +39,7 @@ defmodule CodingAgent.Core.Workspace.Inventory do
               root: nil,
               labels: [],
               member_count: nil,
+              members: [],
               dirty: 0,
               source: :sessions
   end
@@ -222,6 +224,7 @@ defmodule CodingAgent.Core.Workspace.Inventory do
         root: expand(root),
         labels: normalize_labels(get.(:labels)),
         member_count: member_count(get.(:members), get.(:member_details)),
+        members: normalize_members(get.(:member_details)),
         dirty: normalize_non_neg(get.(:dirty)),
         source: :gitspace
       }
@@ -283,6 +286,7 @@ defmodule CodingAgent.Core.Workspace.Inventory do
           else: incoming.labels
         ),
       member_count: incoming.member_count || existing.member_count,
+      members: if(incoming.members == [], do: existing.members, else: incoming.members),
       dirty: max(incoming.dirty || 0, existing.dirty || 0),
       source:
         cond do
@@ -329,6 +333,11 @@ defmodule CodingAgent.Core.Workspace.Inventory do
   defp member_count(count, _details) when is_integer(count) and count >= 0, do: count
   defp member_count(_count, details) when is_list(details), do: length(details)
   defp member_count(_, _), do: nil
+
+  defp normalize_members(details) when is_list(details),
+    do: Enum.filter(details, &is_map/1)
+
+  defp normalize_members(_details), do: []
 
   defp normalize_non_neg(value) when is_integer(value) and value >= 0, do: value
   defp normalize_non_neg(_), do: 0

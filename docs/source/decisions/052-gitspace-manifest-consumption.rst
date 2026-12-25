@@ -89,6 +89,17 @@ session already consumes workspace + sandboxes (phase 04 steps 1/2), so the
 manifest becomes the prompt's workspace/sandbox list, the gate/tool targets
 and the per-sandbox config/profile/scratch/checkpoints.
 
+**4. Creation and inventory results fill gaps when ``workspace
+manifest`` is unavailable.** Amendment 2026-12-25: a successful
+``gitspace workspace new --json`` result already carries the workspace
+identity and every member checkout, so the TUI builds the multi-sandbox
+context directly from it instead of immediately re-querying a manifest
+(which older installed Gitspace CLIs may not implement). For navigator
+entries, ``gitspace workspace ls --json`` ``member_details`` are also
+kept on the inventory entry and used as the resolver fallback when the
+manifest probe fails and no indexed session context exists. The manifest
+remains the preferred source and the canonical shape/hash source.
+
 Consequences
 ------------
 

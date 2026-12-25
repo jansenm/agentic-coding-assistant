@@ -1934,14 +1934,21 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
-  defp open_workspace_sessions(term, %Workspace.Inventory.Entry{root: root} = entry)
+  defp open_workspace_sessions(term, entry, resolved_context \\ nil)
+
+  defp open_workspace_sessions(
+         term,
+         %Workspace.Inventory.Entry{root: root} = entry,
+         resolved_context
+       )
        when is_binary(root) and root != "" do
     palette =
       new_session_palette(root, term.assigns.mode == :inline,
         workspace_name: entry.name,
         workspace_project: entry.project,
         workspace_topic: entry.topic,
-        target_workspace: entry
+        target_workspace: entry,
+        target_context: resolved_context
       )
 
     term
@@ -1950,7 +1957,7 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_overlay()
   end
 
-  defp open_workspace_sessions(term, %Workspace.Inventory.Entry{} = entry),
+  defp open_workspace_sessions(term, %Workspace.Inventory.Entry{} = entry, _resolved_context),
     do: missing_workspace_root(term, entry)
 
   defp new_session_palette(root, compact?, opts \\ []) do
@@ -1968,6 +1975,7 @@ defmodule CodingAgent.UI.BreezeTui do
       workspace_project: Keyword.get(opts, :workspace_project),
       workspace_topic: Keyword.get(opts, :workspace_topic),
       target_workspace: Keyword.get(opts, :target_workspace),
+      target_context: Keyword.get(opts, :target_context),
       compact?: compact?,
       filtered_count: 0,
       filtered_size: 0,
@@ -2282,13 +2290,19 @@ defmodule CodingAgent.UI.BreezeTui do
             note =
               "· created workspace #{created.workspace} at #{created.path || "(unknown path)"}"
 
+            resolved_context =
+              case Control.resolve_workspace_creation_context(created) do
+                {:ok, resolved} -> resolved
+                {:error, _reason} -> nil
+              end
+
             term =
               term
               |> append_entry(%{role: :info, text: note})
               |> assign(palette: nil)
 
             if is_binary(entry.root) and entry.root != "" do
-              open_workspace_sessions(term, entry)
+              open_workspace_sessions(term, entry, resolved_context)
             else
               focus_composer(term)
             end
@@ -5038,7 +5052,11 @@ defmodule CodingAgent.UI.BreezeTui do
       key == "n" ->
         case Map.get(palette, :target_workspace) do
           %Workspace.Inventory.Entry{} = entry ->
-            start_new_session_in_workspace(term, entry)
+            start_new_session_in_workspace(
+              term,
+              entry,
+              Map.get(palette, :target_context)
+            )
 
           _ ->
             term = term |> assign(palette: nil) |> focus_composer()
@@ -5736,7 +5754,13 @@ defmodule CodingAgent.UI.BreezeTui do
     end)
   end
 
-  defp start_new_session_in_workspace(term, %Workspace.Inventory.Entry{root: root} = entry)
+  defp start_new_session_in_workspace(term, entry, resolved_context \\ nil)
+
+  defp start_new_session_in_workspace(
+         term,
+         %Workspace.Inventory.Entry{root: root} = entry,
+         resolved_context
+       )
        when is_binary(root) and root != "" do
     parent = self()
     test_mode? = term.assigns.test_mode?
@@ -5748,12 +5772,21 @@ defmodule CodingAgent.UI.BreezeTui do
     |> assign(palette: nil)
     |> focus_composer()
     |> run_ui_task(:new_session, fn ->
-      result = start_session_in_workspace(resolver, entry, model, agent, test_mode?)
+      result =
+        start_session_in_workspace(
+          resolver,
+          entry,
+          model,
+          agent,
+          test_mode?,
+          resolved_context
+        )
+
       send(parent, {:__new_session_started__, result})
     end)
   end
 
-  defp start_new_session_in_workspace(term, %Workspace.Inventory.Entry{} = entry),
+  defp start_new_session_in_workspace(term, %Workspace.Inventory.Entry{} = entry, _resolved),
     do: missing_workspace_root(term, entry)
 
   defp missing_workspace_root(term, %Workspace.Inventory.Entry{} = entry) do
@@ -5765,8 +5798,15 @@ defmodule CodingAgent.UI.BreezeTui do
     |> focus_composer()
   end
 
-  defp start_session_in_workspace(resolver, entry, model, agent, test_mode?) do
-    with {:ok, resolved} <- resolver.(entry) do
+  defp start_session_in_workspace(
+         resolver,
+         entry,
+         model,
+         agent,
+         test_mode?,
+         resolved_context
+       ) do
+    with {:ok, resolved} <- resolve_session_context(resolver, entry, resolved_context) do
       opts =
         [
           agent: agent,
@@ -5785,6 +5825,15 @@ defmodule CodingAgent.UI.BreezeTui do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  defp resolve_session_context(
+         _resolver,
+         _entry,
+         %{workspace: %Workspace{}, sandboxes: [_ | _]} = resolved
+       ),
+       do: {:ok, resolved}
+
+  defp resolve_session_context(resolver, entry, _resolved_context), do: resolver.(entry)
 
   defp start_new_session_result(current_id, workspace_root, model_fallback, agent, test_mode?) do
     case Session.state(current_id) do
@@ -8717,9 +8766,10 @@ defmodule CodingAgent.UI.BreezeTui do
     do: "workspace #{name || "?"} has no root path"
 
   defp error_text({:workspace_context_unavailable, %{} = info}) do
-    "workspace #{info[:name] || "?"} needs #{info[:expected_sandboxes]} sandbox(es) " <>
-      "but only #{info[:found_sandboxes]} could be resolved " <>
-      "(gitspace manifest unavailable and no indexed session context)"
+    "workspace #{info[:name] || "?"} has #{info[:expected_sandboxes]} member sandbox(es) " <>
+      "but only #{info[:found_sandboxes]} could be resolved: the installed Gitspace CLI " <>
+      "does not provide `workspace manifest`, and there is no indexed session with this " <>
+      "workspace's sandboxes yet"
   end
 
   defp error_text(reason) when is_binary(reason), do: reason
