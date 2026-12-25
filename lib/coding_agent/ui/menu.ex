@@ -20,7 +20,8 @@ defmodule CodingAgent.UI.Menu do
   - the timeout shows the POPUP instead (navigate with arrows, enter
     picks) — the ctrl-p-style menu.
 
-  Items come from the registry records that declare a fast-path ``key``.
+  The popup lists every command from the registry; records that declare a
+  fast-path ``key`` are also reachable by pressing that letter directly.
   """
 
   alias CodingAgent.UI.Commands
@@ -28,7 +29,8 @@ defmodule CodingAgent.UI.Menu do
   @typedoc "One menu item: action + presentation + behavior."
   @type item :: %{
           action: atom(),
-          key: String.t(),
+          name: String.t(),
+          key: String.t() | nil,
           label: String.t(),
           # which popup lists this item (nil = fires on the prefix only)
           menu: atom() | nil,
@@ -50,8 +52,9 @@ defmodule CodingAgent.UI.Menu do
     Enum.map(Commands.menu_commands(), fn c ->
       %{
         action: c.action,
+        name: c.name,
         key: c.key,
-        label: c.summary,
+        label: "#{c.usage}  #{c.summary}",
         menu: :main,
         needs_popup: c.action in @popup_actions
       }
@@ -63,16 +66,18 @@ defmodule CodingAgent.UI.Menu do
   def main_menu do
     %{
       id: :main,
-      title: " commands  (letter=run, arrows/enter=navigate)",
+      title: " commands  (arrows/enter=run, letter=fast path)",
       items: Enum.filter(commands(), &(&1.menu == :main))
     }
   end
 
   @doc "Resolve a pressed letter against a menu: the item or nil."
   @spec resolve(t(), String.t()) :: item() | nil
-  def resolve(menu, key) do
+  def resolve(menu, key) when is_binary(key) do
     Enum.find(menu.items, &(&1.key == key))
   end
+
+  def resolve(_menu, _key), do: nil
 
   @doc "Fires an item directly from the prefix (fast path, no popup)."
   @spec fast_path(item()) ::

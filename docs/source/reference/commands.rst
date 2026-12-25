@@ -137,6 +137,7 @@ Notes
 - ``escape`` closes the palette without running anything.
 - A command left in the field is executed on send, so a paste or an
   unopened palette still works.
-- ``ctrl-x`` enters the command menu: a following letter runs that
+- ``ctrl-x`` enters the command menu: a following letter runs a keyed
   command directly; waiting about a second opens a navigable popup
-  (``↑/↓``, ``enter``, ``escape``).
+  (``↑/↓``, ``enter``, ``escape``) listing every command alphabetically,
+  including commands without a single-letter shortcut.

@@ -86,9 +86,14 @@ defmodule CodingAgent.UI.CommandsTest do
     registry_actions = Commands.menu_commands() |> Enum.map(& &1.action)
 
     assert menu_actions == registry_actions
+    assert :create_workspace in menu_actions
 
-    # fast-path letters are unique across the menu
-    keys = Commands.menu_commands() |> Enum.map(& &1.key)
+    menu_names = Menu.main_menu().items |> Enum.map(& &1.name)
+    assert menu_names == Enum.sort(Enum.map(Commands.all(), & &1.name))
+
+    # fast-path letters are unique across the menu; unkeyed commands are
+    # still listed and navigable with arrows/Enter
+    keys = Commands.menu_commands() |> Enum.map(& &1.key) |> Enum.reject(&is_nil/1)
     assert keys == Enum.uniq(keys)
   end
 

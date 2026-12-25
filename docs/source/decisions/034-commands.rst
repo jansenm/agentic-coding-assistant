@@ -91,7 +91,12 @@ item list becomes a projection of the command records that also declare
 a fast-path letter. The menu keeps its timing behaviour (letter within
 1 s fires, otherwise the popup); it stops being an independent table.
 An action reachable both ways (``/sessions`` and ``ctrl-x s``) is one
-record with two triggers.
+record with two triggers. Amendment 2026-12-25: the popup itself lists
+every registry command alphabetically (keyed records first on the key
+column, unkeyed records still navigable with arrows/Enter); only the
+instant one-letter path requires a key. This keeps newer commands such
+as ``/workspace-new`` discoverable in the menu instead of silently
+missing.
 
 **5. The reference page is generated-checked against the registry.**
 ``docs/source/reference/commands.rst`` lists the commands; a drift test

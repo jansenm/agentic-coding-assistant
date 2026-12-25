@@ -293,12 +293,12 @@ defmodule CodingAgent.UI.Commands do
   end
 
   @doc """
-  The command rows for the ``ctrl-x`` menu (records with a fast-path
-  letter), in registry order. ``UI.Menu`` projects these into items so the
-  menu and the palette cannot disagree.
+  The command rows shown in the ``ctrl-x`` menu: every registry record,
+  alphabetically by name. Records with a fast-path ``key`` stay reachable
+  by letter; unkeyed records are navigable with arrows/Enter.
   """
   @spec menu_commands() :: [t()]
-  def menu_commands, do: Enum.filter(all(), &(&1.key != nil))
+  def menu_commands, do: Enum.sort_by(all(), & &1.name)
 
   @doc """
   Commands grouped for ``/help``: registry order by category, sorted

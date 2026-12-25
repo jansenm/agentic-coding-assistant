@@ -1381,16 +1381,23 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     text = Breeze.Test.render_text!(session)
     assert text =~ "commands"
     assert text =~ "show all commands"
-    assert text =~ "switch session"
-    assert text =~ "toggle sidebar"
-    assert text =~ "quit"
+    assert text =~ "/about"
+    assert text =~ "/new"
+    refute text =~ "missing"
+
+    popup = Breeze.Test.metadata(session).assigns.menu_popup
+    names = Enum.map(popup.items, & &1.name)
+    assert "workspace-new" in names
+    assert "sessions" in names
+    assert "quit" in names
+    assert names == Enum.sort(names)
 
     assert {:noreply, _, _} = Breeze.Test.input(session, "ArrowDown")
     assert Breeze.Test.metadata(session).assigns.menu_popup.index == 1
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     meta = Breeze.Test.metadata(session).assigns
     assert meta.menu_popup == nil
-    assert meta.palette.kind == :sessions
+    assert meta.palette.kind == :agents
 
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
     assert Breeze.Test.metadata(session).assigns.palette == nil
