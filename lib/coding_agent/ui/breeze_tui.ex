@@ -1771,6 +1771,8 @@ defmodule CodingAgent.UI.BreezeTui do
           items: items,
           all_items: items,
           index: 0,
+          op: nil,
+          filter: "",
           header_lines: ["no configured providers — use /model provider:model"]
         }
 
@@ -1802,6 +1804,8 @@ defmodule CodingAgent.UI.BreezeTui do
           items: items,
           all_items: items,
           index: index,
+          op: nil,
+          filter: "",
           header_lines: ["configured providers"]
         }
 
@@ -1871,6 +1875,8 @@ defmodule CodingAgent.UI.BreezeTui do
       items: items,
       all_items: items,
       index: 0,
+      op: nil,
+      filter: "",
       header_lines: header
     }
 
@@ -4310,8 +4316,19 @@ defmodule CodingAgent.UI.BreezeTui do
   defp format_age(_), do: "-"
 
   defp open_palette(term, kind, title, items) do
+    palette = %{
+      kind: kind,
+      title: title,
+      items: items,
+      all_items: items,
+      index: 0,
+      op: nil,
+      filter: "",
+      header_lines: []
+    }
+
     term
-    |> assign(palette: %{kind: kind, title: title, items: items, index: 0})
+    |> assign(palette: palette)
     |> focus_overlay()
   end
 
@@ -4391,12 +4408,86 @@ defmodule CodingAgent.UI.BreezeTui do
       when kind in [:projects, :workspaces, :transfer, :handoffs, :handoff_target] ->
         nav_palette_input(term, event)
 
+      %{kind: kind}
+      when kind in [:agents, :models, :model_providers, :subagents] ->
+        filter_palette_input(term, event)
+
       _ ->
         palette_key(term, key)
     end
   end
 
   defp palette_input(term, _event), do: term
+
+  defp filter_palette_input(term, %{"key" => key} = event) do
+    palette = term.assigns.palette
+
+    case Map.get(palette, :op) do
+      {:filter, buf} ->
+        cond do
+          key == "Escape" ->
+            if buf == "" do
+              close_overlay(term)
+            else
+              assign(term,
+                palette: %{
+                  palette
+                  | op: nil,
+                    items: Map.get(palette, :all_items, palette.items),
+                    index: 0
+                }
+              )
+            end
+
+          key in ["ArrowUp", "ArrowDown", "Enter"] ->
+            palette_key(term, key)
+
+          backspace_key?(key) ->
+            next = String.slice(buf, 0..-2//1)
+            apply_palette_filter(term, palette, next)
+
+          true ->
+            case printable_input(event) do
+              nil -> term
+              text -> apply_palette_filter(term, palette, buf <> text)
+            end
+        end
+
+      _ ->
+        cond do
+          key == "Escape" ->
+            close_overlay(term)
+
+          key in ["ArrowUp", "ArrowDown", "Enter"] ->
+            palette_key(term, key)
+
+          key == "/" ->
+            assign(term,
+              palette: %{
+                palette
+                | op: {:filter, ""},
+                  items: Map.get(palette, :all_items, palette.items),
+                  index: 0
+              }
+            )
+
+          true ->
+            case printable_input(event) do
+              nil -> term
+              text -> apply_palette_filter(term, palette, text)
+            end
+        end
+    end
+  end
+
+  defp filter_palette_input(term, _event), do: term
+
+  defp apply_palette_filter(term, palette, buf) do
+    all_items = Map.get(palette, :all_items, palette.items)
+    items = filter_nav_items(all_items, buf)
+    palette = %{palette | op: {:filter, buf}, items: items, index: 0}
+    assign(term, palette: palette)
+  end
 
   defp open_transfer_palette(term, operation) do
     state = current_state(term)
@@ -8298,6 +8389,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay_footer(%{overlay: :palette, palette: %{kind: kind}} = assigns)
        when kind in [:agents, :models, :model_providers, :subagents] do
     footer_for_mode(assigns, [
+      %{key: "type", label: "filter"},
       %{key: "↑/↓", label: "select"},
       %{key: "Enter", label: "choose"},
       %{key: "Esc", label: "close"}

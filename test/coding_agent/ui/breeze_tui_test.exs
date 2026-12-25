@@ -588,6 +588,17 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Enum.any?(values, &(&1 == "ollama"))
     assert Breeze.Test.render_text!(session) =~ "ollama_cloud (current)"
 
+    # typing filters the provider list live; Escape clears the filter first
+    assert {:noreply, "overlay", _} = type(session, "hosty")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.op == {:filter, "hosty"}
+    assert Enum.map(meta.palette.items, & &1.value) == ["hostyourai"]
+    assert {:noreply, "overlay", _} = Breeze.Test.input(session, "Escape")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.op == nil
+    assert meta.palette.index == 0
+    assert hd(Enum.map(meta.palette.items, & &1.value)) == "ollama_cloud"
+
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     assert_receive {:model_discovery, "ollama_cloud"}
 
@@ -601,9 +612,13 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute Enum.any?(ids, &String.starts_with?(&1, "hostyourai:"))
     assert "ollama_cloud:a-model" in ids
 
-    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "ArrowDown")
+    assert {:noreply, "overlay", _} = type(session, "z")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.op == {:filter, "z"}
+    assert Enum.map(meta.palette.items, & &1.value) == ["ollama_cloud:z-model"]
+
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
-    assert Breeze.Test.metadata(session).assigns.model == "ollama_cloud:a-model"
+    assert Breeze.Test.metadata(session).assigns.model == "ollama_cloud:z-model"
   end
 
   test "composer honors editing overrides from the keymap" do
