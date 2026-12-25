@@ -17,7 +17,7 @@ defmodule CodingAgent.Core.Control do
   alias CodingAgent.Core.{Config, Handoff, Session, Workspace}
   alias CodingAgent.Core.Workspace.Lifecycle
   alias CodingAgent.Core.Session.{Index, Store}
-  alias CodingAgent.Core.Workspace.{Creation, Environment, Sandbox}
+  alias CodingAgent.Core.Workspace.{Creation, Environment, Review, Sandbox}
 
   # -- Query / listing --------------------------------------------------------
 
@@ -79,6 +79,40 @@ defmodule CodingAgent.Core.Control do
           {:ok, Creation.Result.t()}
           | {:error, {:partial, Creation.Result.t(), Creation.Error.t()} | Creation.Error.t()}
   def create_workspace(spec, opts \\ []), do: Creation.create(spec, opts)
+
+  @doc """
+  Read-only per-sandbox review snapshot for a session (changed files,
+  unified diff, checkpoint counts). Works for live and persisted sessions;
+  options are those of `Workspace.Review.snapshot/2`.
+  """
+  @spec session_review(String.t(), keyword()) ::
+          {:ok, Review.Snapshot.t()} | {:error, term()}
+  def session_review(id, opts \\ []) when is_binary(id) do
+    case review_state(id) do
+      {:ok, state} ->
+        {:ok, Review.snapshot(state, opts)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp review_state(id) do
+    case Session.state(id) do
+      {:ok, state} ->
+        {:ok, state}
+
+      {:error, :not_found} ->
+        case Store.load(id) do
+          {:ok, state} -> {:ok, state}
+          {:error, :enoent} -> {:error, :not_found}
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
 
   @doc """
   Resolves a navigator workspace entry into a fresh session context.

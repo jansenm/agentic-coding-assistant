@@ -53,10 +53,18 @@ by ``test/coding_agent/ui/commands_test.exs`` and
    * - ``/export [md|json]``
      - Write this session as a transcript (default ``md``).
      -
-   * - ``/undo``
+   * - ``/review``
+     - Read-only per-sandbox review: working tree status, unified diff
+       against HEAD, change counts and checkpoint stack for each sandbox.
+       Supports scrolling, jumping between sandboxes, refresh and
+       per-sandbox undo (``u``).
+     - ``ctrl-x r``
+   * - ``/undo [repo]``
      - Restore the working tree to the checkpoint taken before the last
-       turn (files only; the conversation is kept). Repeated ``/undo``
-       goes further back, up to ``checkpoint_depth``.
+       turn (files only; the conversation is kept). With ``repo`` only
+       that sandbox is restored; without it every sandbox with a
+       checkpoint. Repeated ``/undo [repo]`` goes further back, up to
+       ``checkpoint_depth``.
      -
    * - ``/fork``
      - Fork this session into another workspace of the same project with

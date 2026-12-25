@@ -65,7 +65,20 @@ defmodule CodingAgent.UI.Commands do
       cmd("fork", "fork session into another workspace", "/fork", :fork_session, key: "f"),
       cmd("move", "move session to another workspace", "/move", :move_session),
       cmd("handoff", "handoff artifacts and cross-project transfer", "/handoff", :handoff),
-      cmd("undo", "restore files to the last checkpoint", "/undo", :undo),
+      cmd(
+        "review",
+        "review diffs and checkpoints per sandbox",
+        "/review",
+        :show_review,
+        key: "r"
+      ),
+      cmd(
+        "undo",
+        "restore files to the last checkpoint (one sandbox or all)",
+        "/undo [repo]",
+        :undo,
+        arg: :optional
+      ),
       cmd("compact", "summarize older context now", "/compact", :compact, key: "c"),
       cmd("stats", "where this session's time and money went", "/stats", :show_stats),
       cmd("catalog", "refresh the model catalog", "/catalog", :refresh_catalog),

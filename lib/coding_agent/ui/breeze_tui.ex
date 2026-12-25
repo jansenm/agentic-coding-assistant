@@ -26,6 +26,7 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.Session.{Export, Prompt, State, Store, Timing, ToolRunner, Usage}
   alias CodingAgent.Core.Tools.{Escalation, ListFiles}
   alias CodingAgent.Core.Workspace
+  alias CodingAgent.Core.Workspace.Review
   alias CodingAgent.UI.Breeze.{ComposerImplicit, Sidebar, Transcript}
   alias CodingAgent.UI.{Commands, Display, Keymap, Menu, ProviderHealth, Stats, Tabs}
 
@@ -164,6 +165,9 @@ defmodule CodingAgent.UI.BreezeTui do
       inventory_runner: Keyword.get(opts, :inventory_runner),
       workspace_creation_runner: Keyword.get(opts, :workspace_creation_runner),
       workspace_context_resolver: Keyword.get(opts, :workspace_context_resolver),
+      review: nil,
+      review_runner: Keyword.get(opts, :review_runner),
+      undo_runner: Keyword.get(opts, :undo_runner),
       inventory_entries: nil,
       inventory_warning: nil,
       transition_prompt: nil,
@@ -554,6 +558,9 @@ defmodule CodingAgent.UI.BreezeTui do
 
       term.assigns.command_popup != nil ->
         command_popup_input(term, event)
+
+      term.assigns.review != nil ->
+        {:noreply, review_input(term, event)}
 
       term.assigns.palette != nil ->
         case palette_input(term, event) do
@@ -1120,11 +1127,33 @@ defmodule CodingAgent.UI.BreezeTui do
   def handle_info({:__undo_done__, result}, term) do
     note =
       case result do
-        {:ok, 0} -> "· undone — no earlier checkpoint left"
-        {:ok, n} -> "· undone — #{n} earlier checkpoint(s) left"
-        {:error, :nothing_to_undo} -> "· nothing to undo"
-        {:error, :busy} -> "· cannot undo while a turn runs"
-        {:error, reason} -> "· undo failed: #{inspect(reason)}"
+        {:ok, 0} ->
+          "· undone — no earlier checkpoint left"
+
+        {:ok, n} ->
+          "· undone — #{n} earlier checkpoint(s) left"
+
+        {:error, :nothing_to_undo} ->
+          "· nothing to undo"
+
+        {:error, :busy} ->
+          "· cannot undo while a turn runs"
+
+        {:error, {:unknown_sandbox, repo}} ->
+          "· unknown sandbox: #{repo}"
+
+        {:error, {:undo_partial, %{restored: restored, failed: failed}}} ->
+          restored_text = Enum.join(restored, ", ")
+
+          failed_text =
+            Enum.map_join(failed, "; ", fn {label, reason} ->
+              "#{label}: #{error_text(reason)}"
+            end)
+
+          "· undo partial — restored: #{restored_text}; failed: #{failed_text}"
+
+        {:error, reason} ->
+          "· undo failed: #{error_text(reason)}"
       end
 
     {:noreply, term |> append_entry(%{role: :info, text: note}) |> focus_composer()}
@@ -1415,6 +1444,7 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp run_command(term, %{action: :create_workspace}, _args), do: open_workspace_create(term)
+  defp run_command(term, %{action: :show_review}, _args), do: open_review(term)
 
   defp run_command(term, %{action: :new_session}, _args), do: start_new_session(term)
 
@@ -1423,13 +1453,19 @@ defmodule CodingAgent.UI.BreezeTui do
     export_session(term, format)
   end
 
-  defp run_command(term, %{action: :undo}, _args) do
+  defp run_command(term, %{action: :undo}, args) do
     session_id = term.assigns.session_id
     parent = self()
 
+    opts =
+      case List.first(args) do
+        repo when is_binary(repo) and repo != "" -> [repo: repo]
+        _ -> []
+      end
+
     term
     |> run_ui_task(:undo, fn ->
-      result = Session.undo(session_id)
+      result = Session.undo(session_id, opts)
       send(parent, {:__undo_done__, result})
     end)
     |> append_entry(%{role: :info, text: "· undoing…"})
@@ -2666,6 +2702,456 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp map_get(_, _), do: nil
 
+  # -- Per-sandbox review / diff / checkpoints --------------------------------
+
+  defp open_review(term) do
+    token = make_ref()
+    term = clear_transient_overlays(term)
+
+    review = %{
+      token: token,
+      loading?: true,
+      undoing?: nil,
+      snapshot: nil,
+      error: nil,
+      lines: [],
+      sections: [],
+      selected: 0,
+      scroll: 0,
+      confirm_undo: nil
+    }
+
+    term
+    |> assign(review: review)
+    |> start_review_load(token)
+    |> focus_overlay()
+  end
+
+  defp start_review_load(term, token) do
+    session_id = term.assigns.session_id
+    runner = Map.get(term.assigns, :review_runner) || (&Control.session_review/1)
+
+    run_ui_task(term, {:review_load, token}, fn -> runner.(session_id) end)
+  end
+
+  defp refresh_review(term, review) do
+    token = make_ref()
+    review = %{review | token: token, loading?: true, error: nil, confirm_undo: nil}
+    term = assign(term, review: review)
+    start_review_load(term, token)
+  end
+
+  defp apply_review_result(term, token, result) do
+    case term.assigns.review do
+      %{token: ^token} = review ->
+        case result do
+          {:ok, %Review.Snapshot{} = snapshot} ->
+            apply_review_snapshot(term, review, snapshot, [])
+            |> focus_overlay()
+
+          {:error, reason} ->
+            assign(term, review: %{review | loading?: false, error: reason})
+
+          other ->
+            error = {:invalid_review_result, other}
+            assign(term, review: %{review | loading?: false, error: error})
+        end
+
+      _ ->
+        term
+    end
+  end
+
+  defp apply_review_snapshot(term, review, %Review.Snapshot{} = snapshot, opts) do
+    layout = review_layout(snapshot)
+    count = length(layout.sections)
+    selected = review.selected |> max(0) |> min(max(count - 1, 0))
+
+    scroll =
+      if Keyword.get(opts, :jump_selected?, false) do
+        case Enum.at(layout.sections, selected) do
+          {_sandbox, start} -> start
+          nil -> 0
+        end
+      else
+        max_scroll = max(length(layout.lines) - 1, 0)
+        review.scroll |> max(0) |> min(max_scroll)
+      end
+
+    review = %{
+      review
+      | loading?: false,
+        undoing?: nil,
+        error: nil,
+        snapshot: snapshot,
+        lines: layout.lines,
+        sections: layout.sections,
+        selected: selected,
+        scroll: scroll,
+        confirm_undo: nil
+    }
+
+    assign(term, review: review)
+  end
+
+  defp apply_review_undo_result(term, token, %Review.Sandbox{} = sandbox, result) do
+    case term.assigns.review do
+      %{token: ^token} = review ->
+        {undo_result, review_result} = result
+        review = %{review | undoing?: nil, confirm_undo: nil}
+        term = assign(term, review: review)
+
+        term =
+          case review_result do
+            {:ok, %Review.Snapshot{} = snapshot} ->
+              apply_review_snapshot(term, review, snapshot, jump_selected?: true)
+
+            _ ->
+              term
+          end
+
+        assign(term, note: review_undo_note(sandbox, undo_result))
+
+      _ ->
+        term
+    end
+  end
+
+  defp review_undo_note(sandbox, result) do
+    label = sandbox.label || sandbox.id || "sandbox"
+
+    case result do
+      {:ok, 0} ->
+        "· undid last checkpoint for #{label} — no earlier checkpoint left"
+
+      {:ok, n} ->
+        "· undid last checkpoint for #{label} — #{n} checkpoint(s) left"
+
+      {:error, :nothing_to_undo} ->
+        "· nothing to undo for #{label}"
+
+      {:error, :busy} ->
+        "· cannot undo while a turn runs"
+
+      {:error, {:unknown_sandbox, repo}} ->
+        "· unknown sandbox: #{repo}"
+
+      {:error, {:undo_partial, %{restored: restored, failed: failed}}} ->
+        restored_text = Enum.join(restored, ", ")
+
+        failed_text =
+          Enum.map_join(failed, "; ", fn {name, reason} ->
+            "#{name}: #{error_text(reason)}"
+          end)
+
+        "· undo partial for #{label} — restored: #{restored_text}; failed: #{failed_text}"
+
+      {:error, reason} ->
+        "· undo failed for #{label}: #{error_text(reason)}"
+    end
+  end
+
+  defp review_input(term, %{"key" => key}) do
+    review = term.assigns.review
+
+    cond do
+      review == nil ->
+        term
+
+      Map.get(review, :undoing?) != nil ->
+        term
+
+      Map.get(review, :loading?, false) ->
+        if key == "Escape", do: close_review(term), else: term
+
+      review.confirm_undo != nil ->
+        cond do
+          key in ["y", "Y"] ->
+            start_review_undo(term, review, review.confirm_undo)
+
+          key in ["n", "N", "Escape"] ->
+            assign(term, review: %{review | confirm_undo: nil})
+
+          true ->
+            term
+        end
+
+      key == "Escape" ->
+        close_review(term)
+
+      key in ["r", "R"] ->
+        refresh_review(term, review)
+
+      key in ["u", "U"] ->
+        review_prompt_undo(term, review)
+
+      key in ["[", "ArrowLeft"] ->
+        review_select_sandbox(term, review, -1)
+
+      key in ["]", "ArrowRight"] ->
+        review_select_sandbox(term, review, 1)
+
+      key in ["ArrowUp", "k"] ->
+        review_scroll(term, review, -1)
+
+      key in ["ArrowDown", "j"] ->
+        review_scroll(term, review, 1)
+
+      key in ["PageUp", "page_up"] ->
+        review_scroll(term, review, -review_visible_lines_term(term))
+
+      key in ["PageDown", "page_down"] ->
+        review_scroll(term, review, review_visible_lines_term(term))
+
+      key in ["Home", "g"] ->
+        review_scroll_to(term, review, 0)
+
+      key in ["End", "G"] ->
+        review_scroll_to(term, review, review_max_scroll(term, review))
+
+      true ->
+        term
+    end
+  end
+
+  defp review_input(term, _event), do: term
+
+  defp close_review(term) do
+    term
+    |> assign(review: nil)
+    |> focus_composer()
+  end
+
+  defp review_visible_lines(assigns), do: max(overlay_list_rows(assigns, 1), 1)
+
+  defp review_visible_lines_term(term) do
+    max(transcript_height_for_term(term) - 7, 1)
+  end
+
+  defp review_max_scroll(term, review) do
+    max(length(review.lines) - review_visible_lines_term(term), 0)
+  end
+
+  defp review_scroll(term, review, delta) do
+    review_scroll_to(term, review, review.scroll + delta)
+  end
+
+  defp review_scroll_to(term, review, scroll) do
+    scroll = scroll |> max(0) |> min(review_max_scroll(term, review))
+    assign(term, review: %{review | scroll: scroll})
+  end
+
+  defp review_select_sandbox(term, review, delta) do
+    count = length(review.sections)
+
+    if count == 0 do
+      term
+    else
+      selected =
+        cond do
+          delta < 0 and review.selected <= 0 -> count - 1
+          delta > 0 and review.selected >= count - 1 -> 0
+          true -> review.selected + delta
+        end
+        |> max(0)
+        |> min(count - 1)
+
+      start =
+        case Enum.at(review.sections, selected) do
+          {_sandbox, line} -> line
+          nil -> 0
+        end
+
+      scroll = start |> max(0) |> min(review_max_scroll(term, review))
+      assign(term, review: %{review | selected: selected, scroll: scroll})
+    end
+  end
+
+  defp review_selected_sandbox(review) do
+    case Enum.at(review.sections, review.selected) do
+      {sandbox, _start} -> sandbox
+      nil -> nil
+    end
+  end
+
+  defp review_prompt_undo(term, review) do
+    case review_selected_sandbox(review) do
+      nil ->
+        assign(term, note: "· no sandbox selected")
+
+      %Review.Sandbox{checkpoint_count: 0, label: label} ->
+        assign(term, note: "· no checkpoint for #{label}")
+
+      %Review.Sandbox{} = sandbox ->
+        assign(term, review: %{review | confirm_undo: sandbox})
+    end
+  end
+
+  defp start_review_undo(term, review, %Review.Sandbox{} = sandbox) do
+    token = review.token
+    session_id = term.assigns.session_id
+    undo_runner = Map.get(term.assigns, :undo_runner) || (&Control.undo/2)
+    review_runner = Map.get(term.assigns, :review_runner) || (&Control.session_review/1)
+    review = %{review | confirm_undo: nil, undoing?: sandbox.id}
+    term = assign(term, review: review)
+
+    run_ui_task(term, {:review_undo, token, sandbox}, fn ->
+      undo_result = undo_runner.(session_id, repo: sandbox.id)
+
+      review_result =
+        case undo_result do
+          {:ok, _} -> review_runner.(session_id)
+          {:error, {:undo_partial, _}} -> review_runner.(session_id)
+          _ -> :skip
+        end
+
+      {undo_result, review_result}
+    end)
+  end
+
+  defp review_title(review) do
+    case review.snapshot do
+      %Review.Snapshot{} ->
+        label =
+          case review_selected_sandbox(review) do
+            %Review.Sandbox{label: label} -> label
+            nil -> nil
+          end
+
+        count = length(review.sections)
+
+        selected =
+          if is_binary(label) and count > 0,
+            do: "#{review.selected + 1}/#{count} #{label}",
+            else: nil
+
+        ["Review", review.snapshot.workspace_name, selected]
+        |> Enum.reject(&(&1 in [nil, ""]))
+        |> Enum.join(" · ")
+
+      _ ->
+        "Review"
+    end
+  end
+
+  defp review_layout(%Review.Snapshot{} = snapshot) do
+    total = length(snapshot.sandboxes)
+    changed = Enum.count(snapshot.sandboxes, &(&1.error == nil and &1.changed_files > 0))
+    checkpoints = Enum.reduce(snapshot.sandboxes, 0, &(&1.checkpoint_count + &2))
+
+    header = [
+      "workspace: #{snapshot.workspace_name || "-"}",
+      "root: #{snapshot.workspace_root || "-"}",
+      "sandboxes: #{total} · changed: #{changed} · checkpoints: #{checkpoints}",
+      ""
+    ]
+
+    if total == 0 do
+      %{lines: header ++ ["(no sandboxes in this session)"], sections: []}
+    else
+      {blocks, sections, _offset} =
+        snapshot.sandboxes
+        |> Enum.with_index()
+        |> Enum.reduce({[], [], length(header)}, fn {sandbox, index}, {lines, sections, offset} ->
+          block = review_sandbox_lines(sandbox, index, total)
+          {lines ++ block ++ [""], sections ++ [{sandbox, offset}], offset + length(block) + 1}
+        end)
+
+      %{lines: header ++ blocks, sections: sections}
+    end
+  end
+
+  defp review_sandbox_lines(%Review.Sandbox{} = sandbox, index, total) do
+    branch = sandbox.branch || sandbox.ref || sandbox.base || "-"
+    mode = if sandbox.read_only, do: "read-only", else: "read-write"
+    role = if sandbox.role in [nil, ""], do: "", else: " · role #{sandbox.role}"
+
+    header = [
+      "== #{index + 1}/#{total} · #{sandbox.label} ==",
+      "  #{sandbox.ownership || "owned"} · #{mode} · branch #{branch}#{role}",
+      "  checkpoints: #{sandbox.checkpoint_count}#{last_checkpoint_suffix(sandbox.last_checkpoint_at)}"
+    ]
+
+    body =
+      cond do
+        is_binary(sandbox.error) ->
+          ["  error: #{sandbox.error}"]
+
+        true ->
+          [
+            "  changes: #{sandbox.changed_files} file(s), +#{sandbox.insertions} / -#{sandbox.deletions}"
+          ] ++
+            review_changes_lines(sandbox) ++ review_diff_lines(sandbox.diff)
+      end
+
+    header ++ body
+  end
+
+  defp last_checkpoint_suffix(nil), do: ""
+
+  defp last_checkpoint_suffix(ms) when is_integer(ms) do
+    case DateTime.from_unix(ms, :millisecond) do
+      {:ok, dt} -> " (last #{Calendar.strftime(dt, "%Y-%m-%d %H:%M:%S")})"
+      _ -> " (last #{ms})"
+    end
+  end
+
+  defp last_checkpoint_suffix(_), do: ""
+
+  defp review_changes_lines(%Review.Sandbox{changes: []}), do: ["  working tree clean"]
+
+  defp review_changes_lines(%Review.Sandbox{changes: changes}) do
+    ["  files:"] ++ Enum.map(changes, &review_change_line/1)
+  end
+
+  defp review_change_line(%Review.Change{} = change) do
+    status = String.pad_trailing(change.status, 2)
+
+    path =
+      if is_binary(change.old_path) and change.old_path != "",
+        do: "#{change.old_path} -> #{change.path}",
+        else: change.path
+
+    "    #{status} #{path}"
+  end
+
+  defp review_diff_lines(diff) when diff in [nil, ""],
+    do: ["  diff: (no tracked changes; untracked files are listed above)"]
+
+  defp review_diff_lines(diff) do
+    lines =
+      diff
+      |> String.trim_trailing("\n")
+      |> String.split("\n")
+
+    if lines == [""] do
+      ["  diff: (no tracked changes; untracked files are listed above)"]
+    else
+      ["  diff:"] ++ lines
+    end
+  end
+
+  defp review_status_line(review, start, shown, total) do
+    count = length(review.sections)
+
+    selected =
+      case review_selected_sandbox(review) do
+        %Review.Sandbox{label: label} -> "#{review.selected + 1}/#{count} #{label}"
+        nil -> "0/0"
+      end
+
+    range =
+      if total == 0,
+        do: "0/0",
+        else: "#{start + 1}-#{min(start + shown, total)}/#{total}"
+
+    refreshing = if Map.get(review, :loading?, false), do: " · refreshing…", else: ""
+    "#{selected} · lines #{range}#{refreshing}"
+  end
+
+  defp review_error_lines(error) when is_binary(error), do: ["error: #{error}"]
+  defp review_error_lines(other), do: ["error: #{error_text(other)}"]
+
   defp workspace_context_resolver(term) do
     Map.get(term.assigns, :workspace_context_resolver) ||
       (&Control.resolve_workspace_context/1)
@@ -2714,6 +3200,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp ui_task_result(term, {:workspace_create, token, request}, result),
     do: apply_workspace_create_result(term, token, request, result)
+
+  defp ui_task_result(term, {:review_load, token}, result),
+    do: apply_review_result(term, token, result)
+
+  defp ui_task_result(term, {:review_undo, token, sandbox}, result),
+    do: apply_review_undo_result(term, token, sandbox, result)
 
   defp ui_task_result(term, _kind, _result), do: term
 
@@ -4395,6 +4887,7 @@ defmodule CodingAgent.UI.BreezeTui do
         transition_prompt: nil,
         handoff_artifact: nil,
         handoff_editing: nil,
+        review: nil,
         history: recall_from_state(state),
         history_index: nil,
         history_draft: nil,
@@ -4459,6 +4952,7 @@ defmodule CodingAgent.UI.BreezeTui do
       file_popup: nil,
       command_popup: nil,
       palette: nil,
+      review: nil,
       menu_pending?: false,
       menu_popup: nil,
       note: nil,
@@ -4475,6 +4969,7 @@ defmodule CodingAgent.UI.BreezeTui do
     term
     |> assign(
       palette: nil,
+      review: nil,
       command_popup: nil,
       menu_pending?: false,
       menu_popup: nil,
@@ -4529,7 +5024,8 @@ defmodule CodingAgent.UI.BreezeTui do
   # on the next render. Modal overlays keep owning their own keys.
   defp composer_fallback_input(term, action, event) do
     cond do
-      term.assigns.overlay_lines != nil or term.assigns.handoff_artifact != nil ->
+      term.assigns.overlay_lines != nil or term.assigns.handoff_artifact != nil or
+          term.assigns.review != nil ->
         term
 
       action == :insert_newline ->
@@ -4648,7 +5144,7 @@ defmodule CodingAgent.UI.BreezeTui do
     term.assigns.file_popup != nil or term.assigns.command_popup != nil or
       term.assigns.palette != nil or term.assigns.question_prompt != nil or
       pause_dialog?(term) or term.assigns.overlay_lines != nil or
-      term.assigns.menu_popup != nil
+      term.assigns.review != nil or term.assigns.menu_popup != nil
   end
 
   defp menu_pending_input(term, %{"key" => key}) do
@@ -5438,6 +5934,12 @@ defmodule CodingAgent.UI.BreezeTui do
   defp ui_task_failed(term, {:workspace_create, token, request}, reason),
     do: workspace_create_failed(term, token, request, reason)
 
+  defp ui_task_failed(term, {:review_load, token}, reason),
+    do: apply_review_result(term, token, {:error, reason})
+
+  defp ui_task_failed(term, {:review_undo, token, sandbox}, reason),
+    do: apply_review_undo_result(term, token, sandbox, {{:error, reason}, :skip})
+
   defp ui_task_failed(term, :inventory, reason) do
     warning = "workspace inventory failed: #{error_text(reason)}"
     term = assign(term, inventory_entries: [], inventory_warning: warning)
@@ -5542,7 +6044,8 @@ defmodule CodingAgent.UI.BreezeTui do
         term.assigns.doom_prompt != nil or term.assigns.question_prompt != nil or
         term.assigns.palette != nil or term.assigns.file_popup != nil or
         Map.get(term.assigns, :command_popup) != nil or
-        Map.get(term.assigns, :menu_popup) != nil or term.assigns.overlay_lines != nil ->
+        Map.get(term.assigns, :menu_popup) != nil or term.assigns.overlay_lines != nil or
+          Map.get(term.assigns, :review) != nil ->
         focus_overlay(term)
 
       true ->
@@ -5867,7 +6370,7 @@ defmodule CodingAgent.UI.BreezeTui do
       assigns.pending != [] or assigns.budget_prompt != nil or assigns.doom_prompt != nil or
         assigns.question_prompt != nil or assigns.palette != nil or assigns.file_popup != nil or
         Map.get(assigns, :command_popup) != nil or Map.get(assigns, :overlay_lines) != nil or
-          Map.get(assigns, :menu_popup) != nil ->
+        Map.get(assigns, :menu_popup) != nil or Map.get(assigns, :review) != nil ->
         "overlay"
 
       true ->
@@ -5924,7 +6427,8 @@ defmodule CodingAgent.UI.BreezeTui do
           "project: #{summary.project || "-"}",
           "root: #{summary.workspace_root || "-"}",
           "session: #{summary.id}",
-          "bindings: #{length(bindings)} (#{if current, do: current.binding_id, else: "-"})"
+          "bindings: #{length(bindings)} (#{if current, do: current.binding_id, else: "-"})",
+          "review: /review  (diffs · checkpoints · per-sandbox undo)"
         ]
 
         sandbox_lines =
@@ -6326,6 +6830,7 @@ defmodule CodingAgent.UI.BreezeTui do
       assigns.budget_prompt != nil -> :budget
       assigns.doom_prompt != nil -> :doom
       assigns.question_prompt != nil -> :question
+      Map.get(assigns, :review) != nil -> :review
       Map.get(assigns, :overlay_lines) != nil -> :text_overlay
       true -> nil
     end
@@ -6346,6 +6851,8 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_title(%{overlay: :palette, palette: palette}), do: palette.title
   defp overlay_title(%{overlay: :menu, menu_popup: popup}), do: popup.title
+
+  defp overlay_title(%{overlay: :review, review: review}), do: review_title(review)
 
   defp overlay_title(%{overlay: :text_overlay, overlay_title_override: title}),
     do: title || "info"
@@ -6404,6 +6911,30 @@ defmodule CodingAgent.UI.BreezeTui do
          %{overlay: :palette, palette: %{kind: :workspace_create} = palette} = assigns
        ) do
     workspace_create_lines(palette, assigns)
+  end
+
+  defp overlay_lines(%{overlay: :review, review: review} = assigns) do
+    cond do
+      review == nil ->
+        []
+
+      is_nil(review.snapshot) and Map.get(review, :loading?, false) ->
+        ["loading review…"]
+
+      is_nil(review.snapshot) and review.error != nil ->
+        review_error_lines(review.error)
+
+      is_nil(review.snapshot) ->
+        ["(no review data)"]
+
+      true ->
+        lines = review.lines
+        total = length(lines)
+        visible = review_visible_lines(assigns)
+        start = review.scroll |> max(0) |> min(max(total - visible, 0))
+        window = Enum.slice(lines, start, visible)
+        [review_status_line(review, start, length(window), total) | window]
+    end
   end
 
   defp overlay_lines(%{overlay: :palette, palette: palette} = assigns) do
@@ -6763,6 +7294,21 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_hint(%{overlay: :palette}), do: "↑/↓ select · Enter choose · Esc close"
   defp overlay_hint(%{overlay: :menu}), do: ""
+
+  defp overlay_hint(%{overlay: :review, review: %{undoing?: id}}) when is_binary(id),
+    do: "undoing…"
+
+  defp overlay_hint(%{overlay: :review, review: %{confirm_undo: %Review.Sandbox{label: label}}}),
+    do: "undo last checkpoint for #{label}? y confirm · n cancel"
+
+  defp overlay_hint(%{overlay: :review, review: %{loading?: true, snapshot: nil}}),
+    do: "loading review…"
+
+  defp overlay_hint(%{overlay: :review, review: %{loading?: true}}),
+    do: "refreshing review…"
+
+  defp overlay_hint(%{overlay: :review}),
+    do: "[ ] sandbox · ↑/↓ PgUp/PgDn scroll · u undo · r refresh · Esc close"
 
   defp overlay_hint(%{overlay: :text_overlay, overlay_title_override: "stats" <> _}),
     do: "y copy · Esc close"

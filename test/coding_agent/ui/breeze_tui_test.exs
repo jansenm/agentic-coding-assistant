@@ -7,7 +7,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
   alias CodingAgent.Core.{Session, Workspace}
   alias CodingAgent.Core.Session.{State, Store}
-  alias CodingAgent.Core.Workspace.Sandbox
+  alias CodingAgent.Core.Workspace.{Review, Sandbox}
   alias CodingAgent.UI.{BreezeTui, Tabs}
 
   defp start_breeze(opts \\ []) do
@@ -3774,6 +3774,233 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     # Esc goes back to member selection
     assert {:noreply, "overlay", _} = Breeze.Test.input(session, "Escape")
     assert Breeze.Test.metadata(session).assigns.palette.stage == :members
+  end
+
+  defp review_snapshot(opts \\ []) do
+    alpha_checkpoints = Keyword.get(opts, :alpha_checkpoints, 1)
+    beta_checkpoints = Keyword.get(opts, :beta_checkpoints, 2)
+    diff_lines = Keyword.get(opts, :diff_lines, ["@@ -1,2 +1,2 @@", "-one", "+two"])
+
+    %Review.Snapshot{
+      session_id: "review-session",
+      workspace_name: "review@topic",
+      project: "review",
+      topic: "topic",
+      workspace_root: "/tmp/review",
+      generated_at: 1_760_000_200_000,
+      sandboxes: [
+        %Review.Sandbox{
+          id: "alpha",
+          label: "alpha",
+          repo: "alpha",
+          root: "/tmp/review/alpha",
+          branch: "feature/alpha",
+          ownership: "owned",
+          read_only: false,
+          policy_short: "rw",
+          checkpoint_count: alpha_checkpoints,
+          last_checkpoint_at: if(alpha_checkpoints > 0, do: 1_760_000_000_000),
+          changes: [
+            %Review.Change{path: "a.txt", status: "M", unstaged?: true},
+            %Review.Change{path: "new.txt", status: "??", untracked?: true}
+          ],
+          changed_files: 2,
+          insertions: 1,
+          deletions: 1,
+          diff: Enum.join(diff_lines, "\n")
+        },
+        %Review.Sandbox{
+          id: "beta",
+          label: "beta",
+          repo: "beta",
+          root: "/tmp/review/beta",
+          branch: "main",
+          ownership: "owned",
+          read_only: false,
+          policy_short: "rw",
+          checkpoint_count: beta_checkpoints,
+          last_checkpoint_at: if(beta_checkpoints > 0, do: 1_760_000_100_000),
+          changes: [],
+          changed_files: 0,
+          insertions: 0,
+          deletions: 0,
+          diff: ""
+        }
+      ]
+    }
+  end
+
+  defp open_review!(session) do
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/review")
+
+    assert {:noreply, "overlay", _} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             review = Breeze.Test.metadata(session).assigns.review
+             review != nil and review.loading? == false and review.snapshot != nil
+           end)
+  end
+
+  test "/review shows per-sandbox diffs and checkpoints grouped and navigable" do
+    snapshot = review_snapshot()
+
+    {session, _sid} =
+      start_breeze(review_runner: fn _session_id -> {:ok, snapshot} end)
+
+    open_review!(session)
+    review = Breeze.Test.metadata(session).assigns.review
+
+    assert length(review.sections) == 2
+    all_text = Enum.join(review.lines, "\n")
+    assert all_text =~ "workspace: review@topic"
+    assert all_text =~ "== 1/2 · alpha =="
+    assert all_text =~ "branch feature/alpha"
+    assert all_text =~ "checkpoints: 1"
+    assert all_text =~ "changes: 2 file(s), +1 / -1"
+    assert all_text =~ "a.txt"
+    assert all_text =~ "new.txt"
+    assert all_text =~ "+two"
+    assert all_text =~ "== 2/2 · beta =="
+    assert all_text =~ "working tree clean"
+    assert all_text =~ "checkpoints: 2"
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Review · review@topic · 1/2 alpha"
+    assert text =~ "1/2 alpha · lines"
+    assert text =~ "changes: 2 file(s), +1 / -1"
+    assert text =~ "a.txt"
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "]")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.review.selected == 1
+    assert meta.review.scroll > 0
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Review · review@topic · 2/2 beta"
+    assert text =~ "2/2 beta · lines"
+    assert text =~ "== 2/2 · beta =="
+    assert text =~ "working tree clean"
+    assert text =~ "checkpoints: 2"
+
+    # wrapping to the previous/first section
+    assert {:noreply, _, _} = Breeze.Test.input(session, "]")
+    assert Breeze.Test.metadata(session).assigns.review.selected == 0
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "Escape")
+    assert Breeze.Test.metadata(session).assigns.review == nil
+  end
+
+  test "/review scrolls long diffs by line and page" do
+    diff_lines =
+      ["@@ -1,80 +1,80 @@"] ++ Enum.map(1..80, fn i -> "+line #{i}" end)
+
+    snapshot = review_snapshot(diff_lines: diff_lines)
+
+    {session, _sid} =
+      start_breeze(review_runner: fn _session_id -> {:ok, snapshot} end)
+
+    open_review!(session)
+    assert Breeze.Test.metadata(session).assigns.review.scroll == 0
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "PageDown")
+    scrolled = Breeze.Test.metadata(session).assigns.review.scroll
+    assert scrolled > 0
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "PageUp")
+    assert Breeze.Test.metadata(session).assigns.review.scroll == 0
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "ArrowDown")
+    assert Breeze.Test.metadata(session).assigns.review.scroll == 1
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "End")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.review.scroll > 1
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "Home")
+    assert Breeze.Test.metadata(session).assigns.review.scroll == 0
+  end
+
+  test "/review prompts and undoes the selected sandbox checkpoint" do
+    parent = self()
+    {:ok, counter} = Agent.start_link(fn -> 1 end)
+
+    review_runner = fn _session_id ->
+      count = Agent.get(counter, & &1)
+      {:ok, review_snapshot(alpha_checkpoints: count)}
+    end
+
+    undo_runner = fn session_id, opts ->
+      send(parent, {:undo_call, session_id, opts})
+
+      case Keyword.get(opts, :repo) do
+        "alpha" ->
+          Agent.update(counter, fn count -> max(count - 1, 0) end)
+          {:ok, 0}
+
+        _ ->
+          {:ok, 1}
+      end
+    end
+
+    {session, sid} =
+      start_breeze(review_runner: review_runner, undo_runner: undo_runner)
+
+    open_review!(session)
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "u")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.review.confirm_undo.label == "alpha"
+
+    assert Breeze.Test.render_text!(session) =~
+             "undo last checkpoint for alpha? y confirm · n cancel"
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "n")
+    assert Breeze.Test.metadata(session).assigns.review.confirm_undo == nil
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "u")
+    assert {:noreply, _, _} = Breeze.Test.input(session, "y")
+
+    assert wait_until(fn ->
+             meta = Breeze.Test.metadata(session).assigns
+
+             meta.review.undoing? == nil and
+               hd(meta.review.snapshot.sandboxes).checkpoint_count == 0
+           end)
+
+    assert_receive {:undo_call, ^sid, [repo: "alpha"]}
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.note =~ "undid last checkpoint for alpha"
+    assert Breeze.Test.render_text!(session) =~ "checkpoints: 0"
+
+    # a sandbox with no checkpoint at all reports it instead of prompting
+    assert {:noreply, _, _} = Breeze.Test.input(session, "u")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.note =~ "no checkpoint for alpha"
+    assert meta.review.confirm_undo == nil
+  end
+
+  test "/review reports load errors and closes with Esc" do
+    {session, _sid} =
+      start_breeze(review_runner: fn _session_id -> {:error, :denied} end)
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/review")
+
+    assert {:noreply, "overlay", _} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             review = Breeze.Test.metadata(session).assigns.review
+             review != nil and review.loading? == false
+           end)
+
+    assert Breeze.Test.metadata(session).assigns.review.error == :denied
+    assert Breeze.Test.render_text!(session) =~ "error: :denied"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    assert Breeze.Test.metadata(session).assigns.review == nil
   end
 
   defp flush_terminal do
