@@ -70,8 +70,13 @@ defmodule CodingAgent.UI.CommandsTest do
     # by SUMMARY substring — "switch session" is in the summary, not the name
     assert "sessions" in Enum.map(Commands.filter("switch session"), & &1.name)
     # the two combine: `mod` prefix-matches `model` AND matches `catalog`'s
-    # summary ("refresh the model catalog")
-    assert Enum.map(Commands.filter("mod"), & &1.name) == ["model", "catalog"]
+    # summary ("refresh the model catalog"); results are alphabetical
+    assert Enum.map(Commands.filter("mod"), & &1.name) == ["catalog", "model"]
+
+    # empty query lists every command alphabetically for the `/` palette
+    assert Enum.map(Commands.filter(""), & &1.name) ==
+             Enum.sort(Enum.map(Commands.all(), & &1.name))
+
     # the first token narrows; the rest is treated as the argument
     assert Enum.map(Commands.filter("model qw"), & &1.name) == ["model"]
   end

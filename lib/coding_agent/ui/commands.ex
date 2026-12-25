@@ -254,18 +254,21 @@ defmodule CodingAgent.UI.Commands do
   def resolve(name) when is_binary(name), do: Enum.find(all(), &(&1.name == name))
 
   @doc """
-  Commands whose name or summary contains `query` (case-insensitive). The
-  empty query lists everything. Only the first token is matched by NAME,
-  so ``/model qw`` still offers ``model`` (the rest is its argument).
+  Commands whose name or summary contains `query` (case-insensitive),
+  sorted alphabetically by name for the `/` palette. The empty query lists
+  everything. Only the first token is matched by NAME, so ``/model qw``
+  still offers ``model`` (the rest is its argument).
   """
   @spec filter(String.t()) :: [t()]
   def filter(query) do
     q = query |> String.trim() |> String.downcase()
     name_token = q |> String.split(" ", parts: 2) |> hd()
 
-    Enum.filter(all(), fn c ->
+    all()
+    |> Enum.filter(fn c ->
       q == "" or String.starts_with?(c.name, name_token) or String.contains?(c.summary, q)
     end)
+    |> Enum.sort_by(& &1.name)
   end
 
   @doc """
