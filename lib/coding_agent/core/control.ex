@@ -58,6 +58,12 @@ defmodule CodingAgent.Core.Control do
   def list_gitspace_projects(opts \\ []) when is_list(opts),
     do: Creation.list_projects(opts)
 
+  @doc "List Gitspace workspaces for the creation source picker."
+  @spec list_gitspace_workspaces(keyword()) ::
+          {:ok, [Creation.Source.t()]} | {:error, Creation.Error.t()}
+  def list_gitspace_workspaces(opts \\ []) when is_list(opts),
+    do: Creation.list_workspaces(opts)
+
   @doc "The `gitspace workspace new` command line for a creation spec."
   @spec workspace_creation_command(Creation.spec() | map() | keyword(), keyword()) ::
           {:ok, [String.t()]} | {:error, Creation.Error.t()}

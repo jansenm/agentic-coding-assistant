@@ -46,8 +46,8 @@ defmodule CodingAgent.Core.WorkspaceCreationTest do
              "gitspace workspace new app@feature-x --own api --own web --base main --branch feature/x --json"
   end
 
-  test "from ref starts every owned member at that branch/ref" do
-    spec = Map.put(@creation_spec, :from, "feature/workspace-integration")
+  test "from workspace maps to the Gitspace --from flag" do
+    spec = Map.put(@creation_spec, :from, "app@existing")
 
     assert {:ok, args} =
              Creation.command(%{spec | base: nil}, dry_run: true)
@@ -57,16 +57,68 @@ defmodule CodingAgent.Core.WorkspaceCreationTest do
              "new",
              "app@feature-x",
              "--own",
-             "api@feature/workspace-integration",
+             "api",
              "--own",
-             "web@feature/workspace-integration",
+             "web",
+             "--from",
+             "app@existing",
              "--branch",
              "feature/x",
              "--dry-run",
              "--json"
            ]
 
-    assert Creation.command_line(%{spec | base: nil}) =~ "--own api@feature/workspace-integration"
+    assert Creation.command_line(%{spec | base: nil}) =~ "--from app@existing"
+  end
+
+  test "lists Gitspace workspaces with their member branches" do
+    runner = fn args, _env, _cwd ->
+      assert args == ["workspace", "ls", "--json", "--all"]
+
+      {:ok,
+       %{
+         "schema_version" => 1,
+         "ok" => true,
+         "data" => %{
+           "workspaces" => [
+             %{
+               "name" => "app@existing",
+               "project" => "app",
+               "topic" => "existing",
+               "path" => "/projects/app/existing",
+               "labels" => ["jira"],
+               "member_details" => [
+                 %{
+                   "name" => "api",
+                   "repo" => "api",
+                   "ownership" => "owned",
+                   "branch" => "feature/api",
+                   "path" => "/projects/app/existing/api"
+                 },
+                 %{
+                   "name" => "web",
+                   "repo" => "web",
+                   "ownership" => "owned",
+                   "branch" => "feature/web",
+                   "path" => "/projects/app/existing/web"
+                 }
+               ]
+             }
+           ]
+         }
+       }}
+    end
+
+    assert {:ok, [%Creation.Source{} = workspace]} =
+             Control.list_gitspace_workspaces(runner: runner, cwd: "/work")
+
+    assert workspace.name == "app@existing"
+    assert workspace.project == "app"
+    assert workspace.topic == "existing"
+    assert workspace.labels == ["jira"]
+
+    assert Enum.map(workspace.members, &{&1.name, &1.branch}) ==
+             [{"api", "feature/api"}, {"web", "feature/web"}]
   end
 
   test "rejects incomplete creation specs with readable errors" do

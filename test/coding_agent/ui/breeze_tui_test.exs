@@ -85,6 +85,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     dry_run? = "--dry-run" in args
     branch = List.first(creation_arg_values(args, "--branch")) || "feature/#{topic}"
     base = List.first(creation_arg_values(args, "--base"))
+    from = List.first(creation_arg_values(args, "--from"))
     root = root || "/projects/#{project}/#{topic}"
 
     members =
@@ -120,11 +121,20 @@ defmodule CodingAgent.UI.BreezeTuiTest do
         "marker_path" => Path.join(root, ".gitspace.json"),
         "created" => true,
         "dry_run" => dry_run?,
+        "from" => from,
         "base" => base,
         "labels" => [],
         "description" => nil,
         "members" => members
       }
+    }
+  end
+
+  defp creation_workspaces_payload(workspaces) do
+    %{
+      "schema_version" => 1,
+      "ok" => true,
+      "data" => %{"workspaces" => workspaces}
     }
   end
 
@@ -4099,6 +4109,34 @@ defmodule CodingAgent.UI.BreezeTuiTest do
       ["project", "ls", "--json"], _env, _cwd ->
         {:ok, creation_project_payload(project, ["api", "web"])}
 
+      ["workspace", "ls", "--json", "--all"], _env, _cwd ->
+        {:ok,
+         creation_workspaces_payload([
+           %{
+             "name" => "#{project}@existing",
+             "project" => project,
+             "topic" => "existing",
+             "path" => "/projects/#{project}/existing",
+             "members" => 2,
+             "member_details" => [
+               %{
+                 "name" => "api",
+                 "repo" => "api",
+                 "ownership" => "owned",
+                 "branch" => "feature/from",
+                 "path" => "/projects/#{project}/existing/api"
+               },
+               %{
+                 "name" => "web",
+                 "repo" => "web",
+                 "ownership" => "owned",
+                 "branch" => "feature/from",
+                 "path" => "/projects/#{project}/existing/web"
+               }
+             ]
+           }
+         ])}
+
       ["workspace", "new" | _] = args, _env, _cwd ->
         send(parent, {:creation_args, args})
         {:ok, creation_result_payload(args)}
@@ -4131,16 +4169,31 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert {:noreply, "overlay", true} = type(session, topic)
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
-    assert Breeze.Test.metadata(session).assigns.palette.field == :from
-
-    assert {:noreply, "overlay", true} = type(session, "feature/from")
-    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     assert Breeze.Test.metadata(session).assigns.palette.field == :branch
 
     assert {:noreply, "overlay", true} = type(session, "feature/x")
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+
+             palette.stage == :sources and palette.loading? == false and
+               palette.workspaces != []
+           end)
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "New workspace · source · #{project}"
+    assert text =~ "(project default)"
+    assert text =~ "#{project}@existing"
+    assert text =~ "feature/from"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "ArrowDown")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.source_index == 1
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     meta = Breeze.Test.metadata(session).assigns
     assert meta.palette.stage == :members
+    assert meta.palette.from_workspace == "#{project}@existing"
     assert MapSet.size(meta.palette.selected_members) == 2
 
     # toggle the first member off; only the second stays selected
@@ -4154,19 +4207,22 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert_receive {:creation_args, preview_args}
     assert "--dry-run" in preview_args
-    assert creation_arg_values(preview_args, "--own") == ["web@feature/from"]
+    assert creation_arg_values(preview_args, "--own") == ["web"]
+    assert creation_arg_values(preview_args, "--from") == ["#{project}@existing"]
     assert creation_arg_values(preview_args, "--base") == []
     assert creation_arg_values(preview_args, "--branch") == ["feature/x"]
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert {:ok, preview} = meta.palette.preview
+    assert preview.from == "#{project}@existing"
+    assert hd(preview.members).branch == "feature/x"
 
     text = Breeze.Test.render_text!(session)
     assert text =~ "would create workspace #{project}@#{topic}"
     assert text =~ "command: gitspace workspace new"
     assert text =~ "#{project}@#{topic}"
-    assert text =~ "web@feature/from"
-    assert text =~ "--own"
-    assert text =~ "branch=feature/x"
-    assert text =~ "from=feature/from"
-    assert text =~ "web (web, owned)"
+    assert text =~ "--from"
+    assert text =~ "from: #{project}@existing"
 
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
 
@@ -4179,7 +4235,8 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert_receive {:creation_args, create_args}
     refute "--dry-run" in create_args
-    assert creation_arg_values(create_args, "--own") == ["web@feature/from"]
+    assert creation_arg_values(create_args, "--own") == ["web"]
+    assert creation_arg_values(create_args, "--from") == ["#{project}@existing"]
     assert Enum.any?(entries(session), &(&1[:text] =~ "created workspace #{project}@#{topic}"))
   end
 
@@ -4198,6 +4255,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     runner = fn
       ["project", "ls", "--json"], _env, _cwd ->
         {:ok, creation_project_payload(project, ["api", "web"])}
+
+      ["workspace", "ls", "--json", "--all"], _env, _cwd ->
+        {:ok, creation_workspaces_payload([])}
 
       ["workspace", "new" | _] = args, _env, _cwd ->
         {:ok, creation_result_payload(args, root)}
@@ -4229,8 +4289,16 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} = type(session, topic)
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.stage == :sources and palette.loading? == false
+           end)
+
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
-    assert Breeze.Test.metadata(session).assigns.palette.stage == :members
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.stage == :members
+    assert meta.palette.from_workspace == nil
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
 
     assert wait_until(fn ->
@@ -4338,7 +4406,8 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert MapSet.new(meta.palette.project.repos) == MapSet.new(["api", "web"])
     text = Breeze.Test.render_text!(session)
     assert text =~ "New workspace · details · #{project}"
-    assert text =~ "default main"
+    assert text =~ "next: choose start source"
+    assert text =~ "project default (main)"
   end
 
   test "workspace creation validates members and shows preview errors without confirming" do
@@ -4349,6 +4418,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     runner = fn
       ["project", "ls", "--json"], _env, _cwd ->
         {:ok, creation_project_payload(project, ["api"])}
+
+      ["workspace", "ls", "--json", "--all"], _env, _cwd ->
+        {:ok, creation_workspaces_payload([])}
 
       ["workspace", "new" | _] = args, _env, _cwd ->
         send(parent, {:creation_args, args})
@@ -4382,6 +4454,12 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} = type(session, "topic")
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.stage == :sources and palette.loading? == false
+           end)
+
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     meta = Breeze.Test.metadata(session).assigns
     assert meta.palette.stage == :members

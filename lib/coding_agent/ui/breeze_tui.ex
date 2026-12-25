@@ -2049,8 +2049,12 @@ defmodule CodingAgent.UI.BreezeTui do
       preset_project: Keyword.get(opts, :preset_project),
       token: token,
       awaiting: request,
-      fields: %{topic: "", from: "", branch: ""},
+      fields: %{topic: "", branch: ""},
       field: :topic,
+      from_workspace: nil,
+      workspaces: [],
+      source_index: 0,
+      sources_error: nil,
       member_index: 0,
       selected_members: MapSet.new(),
       spec: nil,
@@ -2225,8 +2229,12 @@ defmodule CodingAgent.UI.BreezeTui do
       palette
       | stage: :details,
         project: project,
-        fields: %{topic: "", from: "", branch: ""},
+        fields: %{topic: "", branch: ""},
         field: :topic,
+        from_workspace: nil,
+        workspaces: [],
+        source_index: 0,
+        sources_error: nil,
         member_index: 0,
         selected_members: MapSet.new(project.repos),
         loading?: false,
@@ -2259,6 +2267,57 @@ defmodule CodingAgent.UI.BreezeTui do
         create_error: nil,
         error: nil
     }
+  end
+
+  defp apply_workspace_sources_result(term, token, request, result) do
+    case workspace_wizard(term, token, request) do
+      %{stage: :sources} = palette ->
+        case result do
+          {:ok, workspaces} when is_list(workspaces) ->
+            palette = %{
+              palette
+              | loading?: false,
+                awaiting: nil,
+                workspaces: workspaces,
+                source_index: 0,
+                sources_error: nil
+            }
+
+            assign(term, palette: palette)
+
+          {:error, error} ->
+            palette = %{palette | loading?: false, awaiting: nil, sources_error: error}
+            assign(term, palette: palette)
+
+          other ->
+            error = %Workspace.Creation.Error{
+              code: "error",
+              message: "gitspace returned an invalid workspace list: #{error_text(other)}"
+            }
+
+            assign(term,
+              palette: %{palette | loading?: false, awaiting: nil, sources_error: error}
+            )
+        end
+
+      _ ->
+        term
+    end
+  end
+
+  defp workspace_sources_failed(term, token, request, reason) do
+    case workspace_wizard(term, token, request) do
+      %{stage: :sources} = palette ->
+        error = %Workspace.Creation.Error{
+          code: "error",
+          message: "loading Gitspace topics failed: #{error_text(reason)}"
+        }
+
+        assign(term, palette: %{palette | loading?: false, awaiting: nil, sources_error: error})
+
+      _ ->
+        term
+    end
   end
 
   defp apply_workspace_preview_result(term, token, request, result) do
@@ -2400,6 +2459,7 @@ defmodule CodingAgent.UI.BreezeTui do
     case palette.stage do
       :projects -> workspace_projects_input(term, palette, key, event)
       :details -> workspace_details_input(term, palette, key, event)
+      :sources -> workspace_sources_input(term, palette, key)
       :members -> workspace_members_input(term, palette, key)
       :preview -> workspace_preview_input(term, palette, key)
       :creating -> term
@@ -2485,8 +2545,7 @@ defmodule CodingAgent.UI.BreezeTui do
         palette =
           case field do
             :topic -> back_to_workspace_projects(palette)
-            :from -> %{palette | field: :topic, error: nil}
-            :branch -> %{palette | field: :from, error: nil}
+            :branch -> %{palette | field: :topic, error: nil}
           end
 
         assign(term, palette: palette)
@@ -2518,11 +2577,8 @@ defmodule CodingAgent.UI.BreezeTui do
           error = %Workspace.Creation.Error{code: "usage", message: "topic is required"}
           assign(term, palette: %{palette | error: error})
         else
-          assign(term, palette: %{palette | field: :from, error: nil})
+          assign(term, palette: %{palette | field: :branch, error: nil})
         end
-
-      :from ->
-        assign(term, palette: %{palette | field: :branch, error: nil})
 
       :branch ->
         if palette.project.repos == [] do
@@ -2533,9 +2589,118 @@ defmodule CodingAgent.UI.BreezeTui do
 
           assign(term, palette: %{palette | error: error})
         else
-          assign(term, palette: %{palette | stage: :members, member_index: 0, error: nil})
+          start_workspace_sources(term, palette)
         end
     end
+  end
+
+  defp start_workspace_sources(term, palette) do
+    request = make_ref()
+    runner = Map.get(term.assigns, :workspace_creation_runner)
+    opts = workspace_creation_opts(term, runner)
+
+    palette = %{
+      palette
+      | stage: :sources,
+        loading?: true,
+        awaiting: request,
+        sources_error: nil,
+        source_index: 0
+    }
+
+    term = assign(term, palette: palette)
+
+    run_ui_task(term, {:workspace_sources, palette.token, request}, fn ->
+      Control.list_gitspace_workspaces(opts)
+    end)
+  end
+
+  defp workspace_sources_input(term, palette, key) do
+    items = workspace_source_items(palette)
+
+    cond do
+      Map.get(palette, :loading?, false) ->
+        if key == "Escape", do: workspace_sources_back(term, palette), else: term
+
+      key == "Escape" ->
+        workspace_sources_back(term, palette)
+
+      key in ["r", "R"] and palette.sources_error != nil ->
+        start_workspace_sources(term, %{palette | sources_error: nil})
+
+      palette.sources_error == nil and key in ["ArrowUp", "ArrowDown"] ->
+        delta = if key == "ArrowUp", do: -1, else: 1
+        idx = palette.source_index + delta
+        idx = idx |> max(0) |> min(max(length(items) - 1, 0))
+        assign(term, palette: %{palette | source_index: idx})
+
+      palette.sources_error == nil and key == "Enter" ->
+        case Enum.at(items, palette.source_index) do
+          %{value: from} ->
+            palette = %{
+              palette
+              | from_workspace: from,
+                stage: :members,
+                member_index: 0,
+                error: nil
+            }
+
+            assign(term, palette: palette)
+
+          _ ->
+            term
+        end
+
+      true ->
+        term
+    end
+  end
+
+  defp workspace_sources_back(term, palette) do
+    assign(term,
+      palette: %{
+        palette
+        | stage: :details,
+          field: :branch,
+          loading?: false,
+          awaiting: nil,
+          sources_error: nil
+      }
+    )
+  end
+
+  defp workspace_source_items(palette) do
+    default_ref = (palette.project && palette.project.default_ref) || "repo default"
+
+    default = %{
+      value: nil,
+      label: "(project default)",
+      detail: "all members start at #{default_ref}"
+    }
+
+    workspaces =
+      palette.workspaces
+      |> Enum.filter(fn workspace ->
+        workspace.project in [nil, palette.project.name]
+      end)
+      |> Enum.map(fn workspace ->
+        detail =
+          case workspace.members do
+            [] ->
+              "no member details"
+
+            members ->
+              Enum.map_join(members, ", ", fn member ->
+                label = member.name || member.repo || "?"
+                branch = member.branch || if(member.detached, do: "detached", else: "-")
+                "#{label}@#{branch}"
+              end)
+          end
+
+        %{value: workspace.name, label: workspace.name, detail: detail}
+      end)
+
+    [default | workspaces]
   end
 
   defp workspace_members_input(term, palette, key) do
@@ -2544,7 +2709,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
     cond do
       key == "Escape" ->
-        assign(term, palette: %{palette | stage: :details, field: :branch, error: nil})
+        assign(term, palette: %{palette | stage: :sources, error: nil})
 
       key in ["ArrowUp", "ArrowDown"] ->
         idx =
@@ -2592,7 +2757,7 @@ defmodule CodingAgent.UI.BreezeTui do
     %{
       project: palette.project.name,
       topic: String.trim(Map.get(palette.fields, :topic, "")),
-      from: trim_or_nil(Map.get(palette.fields, :from, "")),
+      from: palette.from_workspace,
       branch: trim_or_nil(Map.get(palette.fields, :branch, "")),
       members: Enum.filter(palette.project.repos, &MapSet.member?(palette.selected_members, &1))
     }
@@ -2701,6 +2866,7 @@ defmodule CodingAgent.UI.BreezeTui do
     case palette.stage do
       :projects -> "New workspace · project"
       :details -> "New workspace · details · #{palette.project && palette.project.name}"
+      :sources -> "New workspace · source · #{palette.project && palette.project.name}"
       :members -> "New workspace · members · #{palette.project && palette.project.name}"
       :preview -> "New workspace · preview · #{workspace_create_name(palette)}"
       :creating -> "New workspace · creating · #{workspace_create_name(palette)}"
@@ -2751,6 +2917,22 @@ defmodule CodingAgent.UI.BreezeTui do
           %{key: "Esc", label: "back"}
         ]
 
+      :sources ->
+        cond do
+          Map.get(palette, :loading?, false) ->
+            [%{key: "Esc", label: "back"}]
+
+          palette.sources_error != nil ->
+            [%{key: "r", label: "retry"}, %{key: "Esc", label: "back"}]
+
+          true ->
+            [
+              %{key: "↑/↓", label: "select topic"},
+              %{key: "Enter", label: "next"},
+              %{key: "Esc", label: "back"}
+            ]
+        end
+
       :members ->
         [
           %{key: "↑/↓", label: "member"},
@@ -2785,6 +2967,7 @@ defmodule CodingAgent.UI.BreezeTui do
     case palette.stage do
       :projects -> workspace_project_stage_lines(palette, assigns)
       :details -> workspace_details_stage_lines(palette)
+      :sources -> workspace_sources_stage_lines(palette, assigns)
       :members -> workspace_members_stage_lines(palette, assigns)
       :preview -> workspace_preview_stage_lines(palette, assigns)
       :creating -> workspace_preview_stage_lines(palette, assigns)
@@ -2864,8 +3047,15 @@ defmodule CodingAgent.UI.BreezeTui do
       ]),
       Dialog.blank(),
       field_line.(:topic, "topic", "  (required)"),
-      field_line.(:from, "from", "  (optional start ref; default #{default_base})"),
-      field_line.(:branch, "branch", default_branch)
+      field_line.(:branch, "branch", default_branch),
+      Dialog.blank(),
+      Dialog.line([
+        Dialog.span("  ", nil),
+        Dialog.span(
+          "next: choose start source — project default (#{default_base}) or another topic",
+          "text-muted"
+        )
+      ])
     ]
 
     missing =
@@ -2879,6 +3069,55 @@ defmodule CodingAgent.UI.BreezeTui do
         ]
 
     lines ++ missing ++ creation_error_block(palette.error)
+  end
+
+  defp workspace_sources_stage_lines(palette, assigns) do
+    header = [
+      Dialog.line([
+        Dialog.span("workspace ", "text-primary"),
+        Dialog.span(workspace_create_name(palette), "bold text")
+      ]),
+      Dialog.line([
+        Dialog.span("source  ", "text-primary"),
+        Dialog.span("choose the topic to fork from", "text-muted")
+      ]),
+      Dialog.blank()
+    ]
+
+    cond do
+      Map.get(palette, :loading?, false) ->
+        header ++ [Dialog.plain("loading topics…")]
+
+      palette.sources_error != nil ->
+        header ++ creation_error_lines(palette.sources_error)
+
+      true ->
+        items = workspace_source_items(palette)
+        available = max(overlay_list_rows(assigns, length(header)), 1)
+        start = list_window_start(palette.source_index, length(items), available)
+
+        rows =
+          items
+          |> Enum.with_index()
+          |> Enum.slice(start, available)
+          |> Enum.map(fn {item, i} ->
+            selected? = i == palette.source_index
+
+            Dialog.line([
+              Dialog.span(
+                if(selected?, do: "› ", else: "  "),
+                if(selected?, do: "text-accent bold", else: "text-muted")
+              ),
+              Dialog.span(
+                item.label,
+                if(selected?, do: "bold text-primary", else: "text-primary")
+              ),
+              Dialog.span("  " <> item.detail, "text-muted")
+            ])
+          end)
+
+        header ++ rows
+    end
   end
 
   defp workspace_members_stage_lines(palette, assigns) do
@@ -3051,6 +3290,15 @@ defmodule CodingAgent.UI.BreezeTui do
           Dialog.span(result.marker_path || "-", "text-muted")
         ])
       ] ++
+        if(is_binary(result.from) and result.from != "",
+          do: [
+            Dialog.line([
+              Dialog.span("from: ", "text-primary"),
+              Dialog.span(result.from, "text")
+            ])
+          ],
+          else: []
+        ) ++
         if(result.base,
           do: [
             Dialog.line([Dialog.span("base: ", "text-primary"), Dialog.span(result.base, "text")])
@@ -3881,6 +4129,9 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp ui_task_result(term, {:workspace_projects, token, request}, result),
     do: apply_workspace_projects_result(term, token, request, result)
+
+  defp ui_task_result(term, {:workspace_sources, token, request}, result),
+    do: apply_workspace_sources_result(term, token, request, result)
 
   defp ui_task_result(term, {:workspace_preview, token, request}, result),
     do: apply_workspace_preview_result(term, token, request, result)
@@ -7065,6 +7316,9 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp ui_task_failed(term, {:workspace_projects, token, request}, reason),
     do: workspace_projects_failed(term, token, request, reason)
+
+  defp ui_task_failed(term, {:workspace_sources, token, request}, reason),
+    do: workspace_sources_failed(term, token, request, reason)
 
   defp ui_task_failed(term, {:workspace_preview, token, request}, reason),
     do: workspace_preview_failed(term, token, request, reason)

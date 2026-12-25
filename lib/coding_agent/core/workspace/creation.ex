@@ -73,6 +73,26 @@ defmodule CodingAgent.Core.Workspace.Creation do
               path: nil
   end
 
+  defmodule Source do
+    @moduledoc "One Gitspace source workspace row for the creation picker."
+
+    @type t :: %__MODULE__{
+            name: String.t() | nil,
+            project: String.t() | nil,
+            topic: String.t() | nil,
+            path: String.t() | nil,
+            labels: [String.t()],
+            members: [Member.t()]
+          }
+
+    defstruct name: nil,
+              project: nil,
+              topic: nil,
+              path: nil,
+              labels: [],
+              members: []
+  end
+
   defmodule Result do
     @moduledoc "A `workspace new` result (dry-run or real)."
 
@@ -84,6 +104,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
             marker_path: String.t() | nil,
             created: boolean(),
             dry_run: boolean(),
+            from: String.t() | nil,
             base: String.t() | nil,
             labels: [String.t()],
             description: String.t() | nil,
@@ -98,6 +119,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
               marker_path: nil,
               created: false,
               dry_run: false,
+              from: nil,
               base: nil,
               labels: [],
               description: nil,
@@ -131,6 +153,28 @@ defmodule CodingAgent.Core.Workspace.Creation do
           optional(:branch) => String.t() | nil,
           optional(:members) => [String.t()]
         }
+
+  @doc """
+  Lists Gitspace workspaces for the creation source picker via
+  `gitspace workspace ls --json --all`.
+  """
+  @spec list_workspaces(keyword()) :: {:ok, [Source.t()]} | {:error, Error.t()}
+  def list_workspaces(opts \\ []) when is_list(opts) do
+    case run_command(["workspace", "ls", "--json", "--all"], opts) do
+      {:ok, %{"workspaces" => workspaces}} when is_list(workspaces) ->
+        {:ok, workspaces |> Enum.filter(&is_map/1) |> Enum.map(&normalize_workspace/1)}
+
+      {:ok, %{workspaces: workspaces}} when is_list(workspaces) ->
+        {:ok, workspaces |> Enum.filter(&is_map/1) |> Enum.map(&normalize_workspace/1)}
+
+      {:ok, payload} ->
+        {:error,
+         error("error", "gitspace returned an unexpected workspace list", details: payload)}
+
+      {:error, reason} ->
+        {:error, normalize_error(reason)}
+    end
+  end
 
   @doc """
   Lists Gitspace projects (with their member repositories) via
@@ -167,10 +211,8 @@ defmodule CodingAgent.Core.Workspace.Creation do
     with :ok <- validate_spec(spec) do
       args =
         ["workspace", "new", "#{spec.project}@#{spec.topic}"] ++
-          Enum.flat_map(spec.members, fn member ->
-            own = if spec.from, do: "#{member}@#{spec.from}", else: member
-            ["--own", own]
-          end) ++
+          Enum.flat_map(spec.members, &["--own", &1]) ++
+          optional_flag("--from", spec.from) ++
           optional_flag("--base", spec.base) ++
           optional_flag("--branch", spec.branch) ++
           if(Keyword.get(opts, :dry_run, false), do: ["--dry-run"], else: []) ++
@@ -492,7 +534,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
         {:error, error("usage", "select at least one member repository")}
 
       invalid_value?(from) ->
-        {:error, error("usage", "from ref contains invalid whitespace")}
+        {:error, error("usage", "from workspace contains invalid whitespace")}
 
       invalid_value?(base) ->
         {:error, error("usage", "base ref contains invalid whitespace")}
@@ -553,6 +595,38 @@ defmodule CodingAgent.Core.Workspace.Creation do
 
   defp normalize_project(_), do: %Project{}
 
+  defp normalize_workspace(workspace) when is_map(workspace) do
+    name = fetch(workspace, :name)
+    {split_project, split_topic} = split_name(name)
+
+    members =
+      workspace
+      |> fetch(:member_details)
+      |> List.wrap()
+      |> Enum.filter(&is_map/1)
+      |> Enum.map(&normalize_member/1)
+
+    %Source{
+      name: name,
+      project: fetch(workspace, :project) || split_project,
+      topic: fetch(workspace, :topic) || split_topic,
+      path: fetch(workspace, :path),
+      labels: normalize_labels(fetch(workspace, :labels)),
+      members: members
+    }
+  end
+
+  defp normalize_workspace(_), do: %Source{}
+
+  defp split_name(name) when is_binary(name) do
+    case String.split(name, "@", parts: 2) do
+      [project, topic] when project != "" and topic != "" -> {project, topic}
+      _ -> {nil, name}
+    end
+  end
+
+  defp split_name(_), do: {nil, nil}
+
   defp normalize_result(data) when is_map(data) do
     failures =
       (fetch(data, :failures) || [])
@@ -567,6 +641,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
       marker_path: fetch(data, :marker_path),
       created: fetch(data, :created) == true,
       dry_run: fetch(data, :dry_run) == true,
+      from: fetch(data, :from),
       base: fetch(data, :base),
       labels: normalize_labels(fetch(data, :labels)),
       description: fetch(data, :description),
@@ -591,7 +666,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
       branch: fetch(member, :branch),
       detached: fetch(member, :detached) == true,
       ref: fetch(member, :ref),
-      head: fetch(member, :head),
+      head: fetch(member, :head) || fetch(member, :head_sha),
       role: fetch(member, :role),
       action: fetch(member, :action),
       path: fetch(member, :path)
