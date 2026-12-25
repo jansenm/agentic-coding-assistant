@@ -1539,9 +1539,14 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     open.()
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "D")
-    assert {:delete_many, bulk_ids} = Breeze.Test.metadata(session).assigns.palette.op
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.op == nil
+    assert {:sessions_delete_many, bulk_ids} = meta.confirm.action
     assert Enum.sort(bulk_ids) == Enum.sort([id1, id2])
-    assert Breeze.Test.render_text!(session) =~ "delete 2 visible session(s)? (y confirms)"
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Delete sessions?"
+    assert text =~ "Delete 2 visible session(s)?"
+    assert text =~ id1
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "y")
 
     assert wait_until(fn ->
@@ -1597,6 +1602,46 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     Breeze.Test.input(session, "Escape")
   end
 
+  test "confirm modal cancels with Escape and returns input to the session picker" do
+    {session, _sid} = start_breeze()
+    meta = Breeze.Test.metadata(session).assigns
+    root = meta.workspace_root
+    workspace = Workspace.from_root(root)
+    sandbox = Sandbox.from_root(root)
+    suffix = System.unique_integer([:positive])
+    id = save_session!("picker-cancel-#{suffix}", workspace, [sandbox], "cancel:model")
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/sessions")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :sessions and Enum.any?(palette.items, &(&1.value == id))
+           end)
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "/")
+    assert {:noreply, "overlay", true} = type(session, id)
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "d")
+
+    assert Breeze.Test.metadata(session).assigns.confirm.action == {:session_delete, id}
+    assert Breeze.Test.render_text!(session) =~ "Delete session #{id}?"
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Escape")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.confirm == nil
+    assert meta.palette.kind == :sessions
+    assert {:ok, _} = Store.resolve_id(id)
+    refute Breeze.Test.render_text!(session) =~ "Delete session?"
+
+    # The picker still owns input after the modal closes.
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "/")
+    assert Breeze.Test.metadata(session).assigns.palette.op == {:filter, ""}
+  end
+
   test "session picker prune only considers the visible filtered set" do
     {session, _sid} = start_breeze()
     meta = Breeze.Test.metadata(session).assigns
@@ -1647,8 +1692,11 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "7")
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
 
-    assert Breeze.Test.metadata(session).assigns.palette.op ==
-             {:prune_confirm, [old_id], "older than 7d"}
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.op == nil
+    assert {:sessions_prune, [prune_id], "older than 7d"} = meta.confirm.action
+    assert prune_id == old_id
+    assert Breeze.Test.render_text!(session) =~ "Delete 1 session(s) older than 7d?"
 
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "y")
 
@@ -1757,10 +1805,15 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "E")
     assert wait_until(fn -> File.exists?(Path.join(root, "#{renamed}.json")) end)
 
-    # delete with y confirmation
+    # delete with a root-level confirmation modal
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "d")
-    assert Breeze.Test.metadata(session).assigns.palette.op == {:delete, renamed}
-    assert Breeze.Test.render_text!(session) =~ "y confirms"
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.palette.op == nil
+    assert meta.confirm.action == {:session_delete, renamed}
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "Delete session?"
+    assert text =~ "Delete session #{renamed}?"
+    assert text =~ "y delete"
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "y")
 
     assert wait_until(fn ->

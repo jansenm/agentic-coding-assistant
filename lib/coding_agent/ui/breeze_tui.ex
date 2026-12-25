@@ -168,6 +168,7 @@ defmodule CodingAgent.UI.BreezeTui do
       review: nil,
       review_runner: Keyword.get(opts, :review_runner),
       undo_runner: Keyword.get(opts, :undo_runner),
+      confirm: nil,
       inventory_entries: nil,
       inventory_warning: nil,
       transition_prompt: nil,
@@ -274,6 +275,7 @@ defmodule CodingAgent.UI.BreezeTui do
     transcript_height = max(screen_height - header_height - deck_height, 1)
 
     assigns = Map.put(assigns, :overlay, overlay(assigns))
+    confirm_modal = confirm_modal_view(assigns, screen_width, screen_height)
     overlay_hint_text = fit_overlay_text(overlay_hint(assigns), assigns)
     overlay_width = overlay_text_width(assigns)
 
@@ -351,6 +353,7 @@ defmodule CodingAgent.UI.BreezeTui do
         overlay_title: fit_overlay_text(overlay_title(assigns), assigns),
         overlay_lines: overlay_content_lines,
         overlay_footer_lines: overlay_footer_lines,
+        confirm_modal: confirm_modal,
         overlay_hint: overlay_hint_text,
         overlay_body_height:
           max(
@@ -503,6 +506,24 @@ defmodule CodingAgent.UI.BreezeTui do
           </box>
         </box>
       </box>
+      <.modal
+        :if={@confirm_modal != nil}
+        id="confirm_modal"
+        width={@confirm_modal.width}
+        height={@confirm_modal.height}
+        dim
+        br-change="confirm_modal_close"
+      >
+        <:title>{@confirm_modal.title}</:title>
+        <box class="width-full height-full padding-left-2 padding-right-2 padding-top-2">
+          <box
+            :for={line <- @confirm_modal.lines}
+            class={"inline width-full height-1 overflow-hidden #{Map.get(line, :class) || ""}"}
+          >
+            <box :for={span <- line.spans} class={span.class || ""}>{span.text}</box>
+          </box>
+        </box>
+      </.modal>
     </box>
     """
   end
@@ -594,6 +615,9 @@ defmodule CodingAgent.UI.BreezeTui do
     key = Map.get(event, "key")
 
     cond do
+      term.assigns.confirm != nil ->
+        {:noreply, confirm_input(term, event)}
+
       term.assigns.file_popup != nil ->
         {:noreply, file_popup_key(term, event)}
 
@@ -639,6 +663,10 @@ defmodule CodingAgent.UI.BreezeTui do
       true ->
         keymap_input(term, event)
     end
+  end
+
+  def handle_event("confirm_modal_close", _event, term) do
+    {:noreply, close_confirm(term)}
   end
 
   def handle_event(_, _, term), do: {:noreply, term}
@@ -2743,6 +2771,119 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp map_get(_, _), do: nil
 
+  # -- Root-level confirmation modal ------------------------------------------
+
+  defp open_confirm(term, attrs) do
+    confirm = %{
+      title: Keyword.fetch!(attrs, :title),
+      message: Keyword.fetch!(attrs, :message),
+      details: Keyword.get(attrs, :details, []),
+      action: Keyword.fetch!(attrs, :action),
+      confirm_label: Keyword.get(attrs, :confirm_label, "confirm")
+    }
+
+    assign(term, confirm: confirm)
+  end
+
+  defp close_confirm(term) do
+    term
+    |> assign(confirm: nil)
+    |> focus_for_dialogs()
+  end
+
+  defp confirm_input(term, %{"key" => key}) do
+    confirm = term.assigns.confirm
+
+    cond do
+      key in ["y", "Y"] ->
+        term = close_confirm(term)
+        confirm_accept(term, confirm.action)
+
+      key in ["n", "N", "Escape"] ->
+        close_confirm(term)
+
+      true ->
+        term
+    end
+  end
+
+  defp confirm_input(term, _event), do: term
+
+  defp confirm_accept(term, {:session_delete, id}) do
+    case term.assigns.palette do
+      %{kind: :sessions} = palette -> confirm_session_delete(term, palette, id)
+      _ -> term
+    end
+  end
+
+  defp confirm_accept(term, {:sessions_delete_many, ids}) do
+    case term.assigns.palette do
+      %{kind: :sessions} = palette -> confirm_session_delete_many(term, palette, ids)
+      _ -> term
+    end
+  end
+
+  defp confirm_accept(term, {:sessions_prune, ids, why}) do
+    case term.assigns.palette do
+      %{kind: :sessions} = palette -> confirm_session_prune(term, palette, ids, why)
+      _ -> term
+    end
+  end
+
+  defp confirm_accept(term, _action), do: term
+
+  defp confirm_modal_view(assigns, screen_width, _screen_height) do
+    case Map.get(assigns, :confirm) do
+      nil ->
+        nil
+
+      confirm ->
+        width = screen_width |> Kernel.-(8) |> max(28) |> min(64)
+        inner = max(width - 4, 10)
+
+        message_lines =
+          confirm.message
+          |> wrap_text_to_width(inner)
+          |> Enum.map(&Dialog.line([Dialog.span(&1, "text")]))
+
+        detail_lines =
+          confirm.details
+          |> Dialog.normalize_lines()
+          |> Enum.map(&Dialog.fit_line(&1, inner))
+
+        keybindings = [
+          %{key: "y", label: confirm.confirm_label || "confirm"},
+          %{key: "n/Esc", label: "cancel"}
+        ]
+
+        key_lines = Dialog.keybinding_lines(keybindings, inner)
+
+        lines =
+          message_lines ++
+            if(detail_lines == [], do: [], else: [Dialog.blank() | detail_lines]) ++
+            [Dialog.blank() | key_lines]
+
+        %{
+          width: width,
+          height: length(lines) + 4,
+          title: confirm.title,
+          lines: lines
+        }
+    end
+  end
+
+  defp wrap_text_to_width(text, width) do
+    text
+    |> to_string()
+    |> String.split("\n")
+    |> Enum.flat_map(fn line ->
+      case String.split(line, ~r/\s+/, trim: true) do
+        [] -> [""]
+        words -> wrap_words(words, max(width, 5))
+      end
+    end)
+  end
+
   # -- Per-sandbox review / diff / checkpoints --------------------------------
 
   defp open_review(term) do
@@ -4121,8 +4262,17 @@ defmodule CodingAgent.UI.BreezeTui do
 
       key == "d" ->
         case selected_session(palette) do
-          nil -> term
-          s -> assign(term, palette: %{palette | op: {:delete, s.id}})
+          nil ->
+            term
+
+          s ->
+            open_confirm(term,
+              title: "Delete session?",
+              message: "Delete session #{s.id}?",
+              details: session_confirm_details(palette, [s.id]),
+              confirm_label: "delete",
+              action: {:session_delete, s.id}
+            )
         end
 
       key == "D" ->
@@ -4132,7 +4282,13 @@ defmodule CodingAgent.UI.BreezeTui do
         if ids == [] do
           term
         else
-          assign(term, palette: %{palette | op: {:delete_many, ids}})
+          open_confirm(term,
+            title: "Delete sessions?",
+            message: "Delete #{length(ids)} visible session(s)?",
+            details: session_confirm_details(palette, ids),
+            confirm_label: "delete all",
+            action: {:sessions_delete_many, ids}
+          )
         end
 
       key == "r" ->
@@ -4295,6 +4451,31 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
+  defp session_confirm_details(palette, ids) do
+    items = Map.new(palette.items, &{&1.value, &1})
+
+    lines =
+      ids
+      |> Enum.take(5)
+      |> Enum.map(fn id ->
+        case Map.get(items, id) do
+          %{label: label, detail: detail} when is_binary(detail) and detail != "" ->
+            "#{label}  ·  #{detail}"
+
+          %{label: label} ->
+            label
+
+          _ ->
+            to_string(id)
+        end
+      end)
+
+    case length(ids) - 5 do
+      more when more > 0 -> lines ++ ["… and #{more} more"]
+      _ -> lines
+    end
+  end
+
   defp backspace_key?(key), do: key in ["Backspace", "\x7f", "\b", "Delete"]
 
   defp commit_session_rename(term, palette, id, buf) do
@@ -4399,8 +4580,14 @@ defmodule CodingAgent.UI.BreezeTui do
           |> assign(palette: %{palette | op: nil})
           |> append_entry(%{role: :info, text: "· nothing older than #{days}d"})
         else
-          assign(term,
-            palette: %{palette | op: {:prune_confirm, ids, "older than #{days}d"}}
+          term
+          |> assign(palette: %{palette | op: nil})
+          |> open_confirm(
+            title: "Prune sessions?",
+            message: "Delete #{length(ids)} session(s) older than #{days}d?",
+            details: session_confirm_details(palette, ids),
+            confirm_label: "prune",
+            action: {:sessions_prune, ids, "older than #{days}d"}
           )
         end
 
@@ -4413,8 +4600,14 @@ defmodule CodingAgent.UI.BreezeTui do
           |> assign(palette: %{palette | op: nil})
           |> append_entry(%{role: :info, text: "· nothing larger than #{mb} MB"})
         else
-          assign(term,
-            palette: %{palette | op: {:prune_confirm, ids, "larger than #{mb} MB"}}
+          term
+          |> assign(palette: %{palette | op: nil})
+          |> open_confirm(
+            title: "Prune sessions?",
+            message: "Delete #{length(ids)} session(s) larger than #{mb} MB?",
+            details: session_confirm_details(palette, ids),
+            confirm_label: "prune",
+            action: {:sessions_prune, ids, "larger than #{mb} MB"}
           )
         end
 
@@ -4929,6 +5122,7 @@ defmodule CodingAgent.UI.BreezeTui do
         handoff_artifact: nil,
         handoff_editing: nil,
         review: nil,
+        confirm: nil,
         history: recall_from_state(state),
         history_index: nil,
         history_draft: nil,
@@ -4994,6 +5188,7 @@ defmodule CodingAgent.UI.BreezeTui do
       command_popup: nil,
       palette: nil,
       review: nil,
+      confirm: nil,
       menu_pending?: false,
       menu_popup: nil,
       note: nil,
@@ -5011,6 +5206,7 @@ defmodule CodingAgent.UI.BreezeTui do
     |> assign(
       palette: nil,
       review: nil,
+      confirm: nil,
       command_popup: nil,
       menu_pending?: false,
       menu_popup: nil,
