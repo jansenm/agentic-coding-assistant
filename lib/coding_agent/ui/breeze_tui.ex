@@ -4190,7 +4190,7 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp open_command_popup(term) do
-    popup = %{query: "", matches: Commands.all(), index: 0}
+    popup = %{query: "", matches: Commands.filter(""), index: 0}
 
     term
     |> assign(composer: "", command_popup: popup)

@@ -582,6 +582,12 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert meta.composer == ""
     assert meta.command_popup.query == ""
     assert length(meta.command_popup.matches) == length(CodingAgent.UI.Commands.all())
+
+    assert Enum.map(meta.command_popup.matches, & &1.name) ==
+             CodingAgent.UI.Commands.all()
+             |> Enum.map(& &1.name)
+             |> Enum.sort()
+
     assert Breeze.Test.render_text!(session) =~ "Commands  /"
 
     assert {:noreply, "overlay", true} = type(session, "stat")
