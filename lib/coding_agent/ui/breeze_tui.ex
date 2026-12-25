@@ -2496,36 +2496,66 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp workspace_create_hint(palette) do
+  defp workspace_create_keybindings(palette) do
     case palette.stage do
       :projects ->
         cond do
-          Map.get(palette, :loading?, false) -> "loading Gitspace projects… · Esc cancel"
-          palette.op != nil -> "type to filter · Enter apply · Esc clear"
-          palette.error != nil -> "r retry · Esc close"
-          true -> "↑/↓ select project · Enter next · / filter · Esc cancel"
+          Map.get(palette, :loading?, false) ->
+            [%{key: "Esc", label: "cancel"}]
+
+          palette.op != nil ->
+            [
+              %{key: "type", label: "filter text"},
+              %{key: "Enter", label: "apply"},
+              %{key: "Esc", label: "clear"}
+            ]
+
+          palette.error != nil ->
+            [%{key: "r", label: "retry"}, %{key: "Esc", label: "close"}]
+
+          true ->
+            [
+              %{key: "↑/↓", label: "select project"},
+              %{key: "Enter", label: "next"},
+              %{key: "/", label: "filter"},
+              %{key: "Esc", label: "cancel"}
+            ]
         end
 
       :details ->
-        "type value · Enter/Tab next · Esc back"
+        [
+          %{key: "type", label: "value"},
+          %{key: "Enter/Tab", label: "next"},
+          %{key: "Esc", label: "back"}
+        ]
 
       :members ->
-        "↑/↓ member · space toggle · a all · Enter preview · Esc back"
+        [
+          %{key: "↑/↓", label: "member"},
+          %{key: "space", label: "toggle"},
+          %{key: "a", label: "all"},
+          %{key: "Enter", label: "preview"},
+          %{key: "Esc", label: "back"}
+        ]
 
       :preview ->
         cond do
           Map.get(palette, :loading?, false) ->
-            "planning workspace… · Esc back"
+            [%{key: "Esc", label: "back"}]
 
           match?({:ok, _}, palette.preview) and palette.create_error == nil ->
-            "Enter create · e back · Esc back"
+            [
+              %{key: "Enter", label: "create"},
+              %{key: "e", label: "back"},
+              %{key: "Esc", label: "back"}
+            ]
 
           true ->
-            "e edit · Esc back"
+            [%{key: "e", label: "edit"}, %{key: "Esc", label: "back"}]
         end
 
       :creating ->
-        "creating workspace…"
+        []
     end
   end
 
@@ -2542,7 +2572,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp workspace_project_stage_lines(palette, assigns) do
     cond do
       Map.get(palette, :loading?, false) ->
-        ["loading Gitspace projects…"]
+        [Dialog.plain("loading Gitspace projects…")]
 
       palette.error != nil and palette.projects == [] ->
         creation_error_lines(palette.error)
@@ -2550,14 +2580,26 @@ defmodule CodingAgent.UI.BreezeTui do
       true ->
         header =
           case palette.op do
-            {:filter, buf} -> ["filter: #{buf}"]
-            _ -> []
+            {:filter, buf} ->
+              [
+                Dialog.line([
+                  Dialog.span("filter: ", "text-accent bold"),
+                  Dialog.span(buf, "text")
+                ])
+              ]
+
+            _ ->
+              []
           end
 
         header =
           header ++
-            if(palette.error == nil, do: [], else: ["" | creation_error_lines(palette.error)])
+            if(palette.error == nil,
+              do: [],
+              else: [Dialog.blank() | creation_error_lines(palette.error)]
+            )
 
+        header = header ++ if(header == [], do: [], else: [Dialog.blank()])
         available = overlay_list_rows(assigns, length(header))
         compact? = Map.get(assigns, :mode) == :inline
         header ++ palette_item_lines(palette.items, palette.index, available, compact?)
@@ -2567,26 +2609,52 @@ defmodule CodingAgent.UI.BreezeTui do
   defp workspace_details_stage_lines(palette) do
     project = palette.project
     fields = palette.fields
-    marker = fn field -> if palette.field == field, do: "›", else: " " end
+
+    field_line = fn field, label, hint ->
+      active? = palette.field == field
+
+      Dialog.line([
+        Dialog.span(
+          if(active?, do: "› ", else: "  "),
+          if(active?, do: "text-accent bold", else: "text-muted")
+        ),
+        Dialog.span(String.pad_trailing(label, 8), "text-primary"),
+        Dialog.span(Map.get(fields, field, ""), if(active?, do: "bold text", else: "text")),
+        Dialog.span(hint, "text-muted")
+      ])
+    end
 
     default_base = project.default_ref || "repo default"
 
     default_branch =
       if is_binary(project.branch_template) and project.branch_template != "",
-        do: "template #{project.branch_template}",
-        else: "derived from topic"
+        do: "  (optional, template #{project.branch_template})",
+        else: "  (optional, derived from topic)"
 
     lines = [
-      "project: #{project.name} · #{length(project.repos)} repo(s): #{Enum.join(project.repos, ", ")}",
-      "#{marker.(:topic)} topic: #{Map.get(fields, :topic, "")}",
-      "#{marker.(:base)} base: #{Map.get(fields, :base, "")}  (optional, default #{default_base})",
-      "#{marker.(:branch)} branch: #{Map.get(fields, :branch, "")}  (optional, #{default_branch})"
+      Dialog.line([
+        Dialog.span(String.pad_trailing("project", 8), "text-primary"),
+        Dialog.span("#{project.name} · #{length(project.repos)} repo(s)", "bold text")
+      ]),
+      Dialog.line([
+        Dialog.span(String.pad_trailing("", 8), "text-muted"),
+        Dialog.span(Enum.join(project.repos, ", "), "text-muted")
+      ]),
+      Dialog.blank(),
+      field_line.(:topic, "topic", "  (required)"),
+      field_line.(:base, "base", "  (optional, default #{default_base})"),
+      field_line.(:branch, "branch", default_branch)
     ]
 
     missing =
       if project.missing_repos == [],
         do: [],
-        else: ["missing repos: #{Enum.join(project.missing_repos, ", ")}"]
+        else: [
+          Dialog.line([
+            Dialog.span("missing repos: ", "text-warning"),
+            Dialog.span(Enum.join(project.missing_repos, ", "), "text-muted")
+          ])
+        ]
 
     lines ++ missing ++ creation_error_block(palette.error)
   end
@@ -2596,8 +2664,20 @@ defmodule CodingAgent.UI.BreezeTui do
     selected = palette.selected_members
 
     header = [
-      "project: #{palette.project.name} · topic: #{String.trim(Map.get(palette.fields, :topic, ""))}",
-      "#{MapSet.size(selected)} of #{length(repos)} member(s) selected"
+      Dialog.line([
+        Dialog.span("project ", "text-primary"),
+        Dialog.span(
+          "#{palette.project.name}@#{String.trim(Map.get(palette.fields, :topic, ""))}",
+          "bold text"
+        )
+      ]),
+      Dialog.line([
+        Dialog.span(
+          "#{MapSet.size(selected)} of #{length(repos)} member(s) selected",
+          "text-muted"
+        )
+      ]),
+      Dialog.blank()
     ]
 
     available = max(overlay_list_rows(assigns, length(header) + 1), 1)
@@ -2605,15 +2685,26 @@ defmodule CodingAgent.UI.BreezeTui do
 
     item_lines =
       if repos == [] do
-        ["(no repositories)"]
+        [Dialog.plain("(no repositories)")]
       else
         repos
         |> Enum.with_index()
         |> Enum.slice(start, available)
         |> Enum.map(fn {repo, i} ->
-          marker = if i == palette.member_index, do: "›", else: " "
-          check = if MapSet.member?(selected, repo), do: "[x]", else: "[ ]"
-          "#{marker} #{check} #{repo}"
+          selected? = i == palette.member_index
+          checked? = MapSet.member?(selected, repo)
+
+          Dialog.line([
+            Dialog.span(
+              if(selected?, do: "› ", else: "  "),
+              if(selected?, do: "text-accent bold", else: "text-muted")
+            ),
+            Dialog.span(
+              if(checked?, do: "[x] ", else: "[ ] "),
+              if(checked?, do: "text-success", else: "text-muted")
+            ),
+            Dialog.span(repo, if(selected?, do: "bold text-primary", else: "text-primary"))
+          ])
         end)
       end
 
@@ -2624,16 +2715,26 @@ defmodule CodingAgent.UI.BreezeTui do
     width = max(overlay_text_width(assigns) - 1, 20)
 
     header =
-      ["workspace: #{workspace_create_name(palette)}"] ++
+      [
+        Dialog.line([
+          Dialog.span("workspace ", "text-primary"),
+          Dialog.span(workspace_create_name(palette), "bold text")
+        ])
+      ] ++
         wrapped_command_lines(palette.command_line || "gitspace workspace new", width)
 
     preview_lines =
       if palette.stage == :creating or Map.get(palette, :loading?, false) do
         [
-          if(palette.stage == :creating,
-            do: "creating workspace…",
-            else: "planning workspace (gitspace --dry-run)…"
-          )
+          Dialog.line([
+            Dialog.span(
+              if(palette.stage == :creating,
+                do: "creating workspace…",
+                else: "planning workspace (gitspace --dry-run)…"
+              ),
+              "text-warning"
+            )
+          ])
         ]
       else
         case palette.preview do
@@ -2641,13 +2742,13 @@ defmodule CodingAgent.UI.BreezeTui do
             workspace_result_lines(result)
 
           {:error, {:partial, result, error}} ->
-            workspace_result_lines(result) ++ ["" | creation_error_lines(error)]
+            workspace_result_lines(result) ++ [Dialog.blank() | creation_error_lines(error)]
 
           {:error, error} ->
             creation_error_lines(error)
 
           nil ->
-            ["(no preview)"]
+            [Dialog.plain("(no preview)")]
 
           other ->
             creation_error_lines(other)
@@ -2660,17 +2761,14 @@ defmodule CodingAgent.UI.BreezeTui do
           []
 
         {:partial, result, error} ->
-          [
-            ""
-            | ["create incomplete:"] ++
-                workspace_result_lines(result) ++ creation_error_lines(error)
-          ]
+          [Dialog.blank(), Dialog.line([Dialog.span("create incomplete:", "bold text-warning")])] ++
+            workspace_result_lines(result) ++ creation_error_lines(error)
 
         error ->
-          ["" | creation_error_lines(error)]
+          [Dialog.blank() | creation_error_lines(error)]
       end
 
-    header ++ [""] ++ preview_lines ++ create_error_lines
+    header ++ [Dialog.blank()] ++ preview_lines ++ create_error_lines
   end
 
   defp wrapped_command_lines(command, width) do
@@ -2715,21 +2813,54 @@ defmodule CodingAgent.UI.BreezeTui do
 
     fields =
       [
-        "plan: #{action} workspace #{result.workspace || "(unnamed)"}",
-        "path: #{result.path || "-"}",
-        "marker: #{result.marker_path || "-"}"
+        Dialog.line([
+          Dialog.span("plan: ", "text-primary"),
+          Dialog.span(
+            "#{action} workspace #{result.workspace || "(unnamed)"}",
+            "bold text-primary"
+          )
+        ]),
+        Dialog.line([
+          Dialog.span("path: ", "text-primary"),
+          Dialog.span(result.path || "-", "text")
+        ]),
+        Dialog.line([
+          Dialog.span("marker: ", "text-primary"),
+          Dialog.span(result.marker_path || "-", "text-muted")
+        ])
       ] ++
-        if(result.base, do: ["base: #{result.base}"], else: []) ++
-        if(result.description, do: ["description: #{result.description}"], else: []) ++
-        if(result.labels != [], do: ["labels: #{Enum.join(result.labels, ", ")}"], else: [])
+        if(result.base,
+          do: [
+            Dialog.line([Dialog.span("base: ", "text-primary"), Dialog.span(result.base, "text")])
+          ],
+          else: []
+        ) ++
+        if(result.description,
+          do: [
+            Dialog.line([
+              Dialog.span("description: ", "text-primary"),
+              Dialog.span(result.description, "text")
+            ])
+          ],
+          else: []
+        ) ++
+        if(result.labels != [],
+          do: [
+            Dialog.line([
+              Dialog.span("labels: ", "text-primary"),
+              Dialog.span(Enum.join(result.labels, ", "), "text")
+            ])
+          ],
+          else: []
+        )
 
     members =
       case result.members do
         [] ->
-          ["members: (none)"]
+          [Dialog.plain("members: (none)")]
 
         members ->
-          ["members:"] ++
+          [Dialog.line([Dialog.span("members:", "text-primary")])] ++
             Enum.map(members, fn member ->
               branch =
                 cond do
@@ -2740,8 +2871,14 @@ defmodule CodingAgent.UI.BreezeTui do
 
               role = if member.role in [nil, ""], do: "", else: " role=#{member.role}"
 
-              "  · #{member.name || member.repo} (#{member.repo}, #{member.ownership}) " <>
-                "#{branch}#{role} action=#{member.action} → #{member.path || "-"}"
+              Dialog.line([
+                Dialog.span("  · ", "text-muted"),
+                Dialog.span("#{member.name || member.repo} ", "bold text-primary"),
+                Dialog.span(
+                  "(#{member.repo}, #{member.ownership}) #{branch}#{role} action=#{member.action} → #{member.path || "-"}",
+                  "text-muted"
+                )
+              ])
             end)
       end
 
@@ -2751,22 +2888,43 @@ defmodule CodingAgent.UI.BreezeTui do
   defp creation_error_block(nil), do: []
 
   defp creation_error_block(error) do
-    ["" | creation_error_lines(error)]
+    [Dialog.blank() | creation_error_lines(error)]
   end
 
   defp creation_error_lines(%Workspace.Creation.Error{} = error) do
     creation_error_lines(error.message, error.hint, error.details)
   end
 
-  defp creation_error_lines(message) when is_binary(message), do: ["error: #{message}"]
+  defp creation_error_lines(message) when is_binary(message) do
+    [Dialog.line([Dialog.span("error: ", "bold text-error"), Dialog.span(message, "text-error")])]
+  end
 
   defp creation_error_lines(other) do
-    ["error: #{error_text(other)}"]
+    [
+      Dialog.line([
+        Dialog.span("error: ", "bold text-error"),
+        Dialog.span(error_text(other), "text-error")
+      ])
+    ]
   end
 
   defp creation_error_lines(message, hint, details) do
-    base = ["error: #{message}"]
-    base = if is_binary(hint) and hint != "", do: base ++ ["hint: #{hint}"], else: base
+    base = [
+      Dialog.line([Dialog.span("error: ", "bold text-error"), Dialog.span(message, "text-error")])
+    ]
+
+    base =
+      if is_binary(hint) and hint != "" do
+        base ++
+          [
+            Dialog.line([
+              Dialog.span("hint: ", "text-warning"),
+              Dialog.span(hint, "text-warning")
+            ])
+          ]
+      else
+        base
+      end
 
     failures =
       details
@@ -2781,7 +2939,11 @@ defmodule CodingAgent.UI.BreezeTui do
             do: " (hint: #{failure_hint})",
             else: ""
 
-        "  · #{repo}: #{reason}#{suffix}"
+        Dialog.line([
+          Dialog.span("  · ", "text-error"),
+          Dialog.span("#{repo}: ", "bold text-error"),
+          Dialog.span("#{reason}#{suffix}", "text-muted")
+        ])
       end)
 
     base ++ failures
@@ -7655,6 +7817,12 @@ defmodule CodingAgent.UI.BreezeTui do
     footer_for_mode(assigns, session_picker_keybindings(palette))
   end
 
+  defp overlay_footer(
+         %{overlay: :palette, palette: %{kind: :workspace_create} = palette} = assigns
+       ) do
+    footer_for_mode(assigns, workspace_create_keybindings(palette))
+  end
+
   defp overlay_footer(%{overlay: :palette, palette: %{op: {:filter, _}, kind: kind}} = assigns)
        when kind in [:projects, :workspaces, :transfer, :handoffs, :handoff_target] do
     footer_for_mode(assigns, [
@@ -7824,10 +7992,6 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay_hint(%{overlay: :commands}), do: ""
   defp overlay_hint(%{overlay: :files}), do: ""
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions}}), do: ""
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :workspace_create} = palette}),
-    do: workspace_create_hint(palette)
-
   defp overlay_hint(%{overlay: :palette}), do: ""
   defp overlay_hint(%{overlay: :menu}), do: ""
 
