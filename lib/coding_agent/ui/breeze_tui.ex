@@ -7329,8 +7329,15 @@ defmodule CodingAgent.UI.BreezeTui do
         |> Enum.with_index()
         |> Enum.slice(start, visible)
         |> Enum.map(fn {path, i} ->
-          marker = if i == popup.index, do: "›", else: " "
-          "#{marker} #{path}"
+          selected? = i == popup.index
+
+          Dialog.line([
+            Dialog.span(
+              if(selected?, do: "› ", else: "  "),
+              if(selected?, do: "text-accent bold", else: "text-muted")
+            ),
+            Dialog.span(path, if(selected?, do: "bold text-primary", else: "text-primary"))
+          ])
         end)
     end
   end
@@ -7349,8 +7356,20 @@ defmodule CodingAgent.UI.BreezeTui do
       |> Enum.with_index()
       |> Enum.slice(start, visible)
       |> Enum.map(fn {command, i} ->
-        marker = if i == index, do: "›", else: " "
-        "#{marker}#{command.usage}  —  #{command.summary}"
+        selected? = i == index
+
+        Dialog.line([
+          Dialog.span(
+            if(selected?, do: "› ", else: "  "),
+            if(selected?, do: "text-accent bold", else: "text-muted")
+          ),
+          Dialog.span(
+            command.usage,
+            if(selected?, do: "bold text-accent", else: "text-accent")
+          ),
+          Dialog.span("  —  ", "text-muted"),
+          Dialog.span(command.summary, "text-muted")
+        ])
       end)
     end
   end
@@ -7396,11 +7415,19 @@ defmodule CodingAgent.UI.BreezeTui do
 
     header =
       case prompt do
-        nil -> Map.get(palette, :header_lines, [])
-        prompt -> [prompt]
+        nil ->
+          palette
+          |> Map.get(:header_lines, [])
+          |> Enum.reject(&(&1 in [nil, ""]))
+          |> Dialog.normalize_lines()
+          |> then(fn lines ->
+            if lines == [], do: [], else: lines ++ [Dialog.blank(), Dialog.blank()]
+          end)
+
+        prompt ->
+          [Dialog.line([Dialog.span(prompt, "text-accent bold")])]
       end
 
-    header = header |> Enum.reject(&(&1 in [nil, ""]))
     available = overlay_list_rows(assigns, length(header))
     compact? = Map.get(assigns, :mode) == :inline
     header ++ palette_item_lines(items, index, available, compact?)
@@ -7554,7 +7581,9 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp approval_target_lines(_args, _sandboxes), do: []
 
-  defp palette_item_lines([], _index, _available, _compact?), do: ["(no entries)"]
+  defp palette_item_lines([], _index, _available, _compact?) do
+    [Dialog.line([Dialog.span("(no entries)", "text-muted")])]
+  end
 
   defp palette_item_lines(items, index, available, compact?) do
     multi? =
@@ -7568,14 +7597,26 @@ defmodule CodingAgent.UI.BreezeTui do
     |> Enum.with_index()
     |> Enum.slice(start, visible)
     |> Enum.flat_map(fn {item, i} ->
-      marker = if i == index, do: "›", else: " "
-      label = "#{marker} #{Map.get(item, :label, "")}"
+      selected? = i == index
+
+      label_line =
+        Dialog.line([
+          Dialog.span(
+            if(selected?, do: "› ", else: "  "),
+            if(selected?, do: "text-accent bold", else: "text-muted")
+          ),
+          Dialog.span(
+            to_string(Map.get(item, :label, "")),
+            if(selected?, do: "bold text-primary", else: "text-primary")
+          )
+        ])
+
       detail = Map.get(item, :detail)
 
       if compact? or detail in [nil, ""] do
-        [label]
+        [label_line]
       else
-        [label, "  #{detail}"]
+        [label_line, Dialog.line([Dialog.span("    " <> to_string(detail), "text-muted")])]
       end
     end)
   end
@@ -7611,10 +7652,99 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_footer(%{overlay: :palette, palette: %{kind: :sessions} = palette} = assigns) do
-    if Map.get(assigns, :mode) == :inline, do: [], else: session_picker_keybindings(palette)
+    footer_for_mode(assigns, session_picker_keybindings(palette))
+  end
+
+  defp overlay_footer(%{overlay: :palette, palette: %{op: {:filter, _}, kind: kind}} = assigns)
+       when kind in [:projects, :workspaces, :transfer, :handoffs, :handoff_target] do
+    footer_for_mode(assigns, [
+      %{key: "type", label: "filter text"},
+      %{key: "Enter", label: "apply"},
+      %{key: "Esc", label: "clear"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :palette, palette: %{kind: :projects}} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "↑/↓", label: "select"},
+      %{key: "Enter", label: "workspaces"},
+      %{key: "c", label: "create workspace"},
+      %{key: "/", label: "filter"},
+      %{key: "Esc", label: "close"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :palette, palette: %{kind: :workspaces}} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "↑/↓", label: "select"},
+      %{key: "Enter", label: "sessions"},
+      %{key: "n", label: "new session"},
+      %{key: "c", label: "create"},
+      %{key: "/", label: "filter"},
+      %{key: "Esc", label: "close"}
+    ])
+  end
+
+  defp overlay_footer(
+         %{overlay: :palette, palette: %{kind: :transfer, operation: operation}} = assigns
+       ) do
+    footer_for_mode(assigns, [
+      %{key: "↑/↓", label: "select target"},
+      %{key: "Enter", label: Atom.to_string(operation)},
+      %{key: "/", label: "filter"},
+      %{key: "Esc", label: "close"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :palette, palette: %{kind: :handoffs}} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "↑/↓", label: "select"},
+      %{key: "Enter", label: "open"},
+      %{key: "/", label: "filter"},
+      %{key: "Esc", label: "close"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :palette, palette: %{kind: :handoff_target}} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "↑/↓", label: "select target"},
+      %{key: "Enter", label: "deliver"},
+      %{key: "/", label: "filter"},
+      %{key: "Esc", label: "close"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :files} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "type", label: "filter"},
+      %{key: "↑/↓", label: "select"},
+      %{key: "Enter", label: "insert"},
+      %{key: "Esc", label: "close"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :commands} = assigns) do
+    footer_for_mode(assigns, [
+      %{key: "type", label: "filter"},
+      %{key: "↑/↓", label: "select"},
+      %{key: "Enter", label: "run"},
+      %{key: "Esc", label: "restore text"}
+    ])
+  end
+
+  defp overlay_footer(%{overlay: :palette, palette: %{kind: kind}} = assigns)
+       when kind in [:agents, :models, :subagents] do
+    footer_for_mode(assigns, [
+      %{key: "↑/↓", label: "select"},
+      %{key: "Enter", label: "choose"},
+      %{key: "Esc", label: "close"}
+    ])
   end
 
   defp overlay_footer(_assigns), do: []
+
+  defp footer_for_mode(%{mode: :inline}, _keybindings), do: []
+  defp footer_for_mode(_assigns, keybindings), do: keybindings
 
   defp panel_transcript_height(assigns) do
     screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
@@ -7691,52 +7821,14 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp palette_prompt(_), do: nil
 
-  defp overlay_hint(%{overlay: :commands}),
-    do: "type to filter · ↑/↓ select · Enter run · Esc restore text"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:filter, _}}}),
-    do: "type to filter · Enter apply · Esc clear"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:rename, _, _}}}),
-    do: "type new id · Enter rename · Esc cancel"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions, op: {:search, _}}}),
-    do: "type to search · Enter apply · Esc clear"
-
+  defp overlay_hint(%{overlay: :commands}), do: ""
+  defp overlay_hint(%{overlay: :files}), do: ""
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :sessions}}), do: ""
-
-  defp overlay_hint(%{
-         overlay: :palette,
-         palette: %{kind: kind, op: {:filter, _}}
-       })
-       when kind in [:projects, :workspaces, :transfer, :handoffs, :handoff_target],
-       do: "type to filter · Enter apply · Esc clear"
 
   defp overlay_hint(%{overlay: :palette, palette: %{kind: :workspace_create} = palette}),
     do: workspace_create_hint(palette)
 
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :projects}}),
-    do: "↑/↓ select · Enter workspaces · c create workspace · / filter · Esc close"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :workspaces}}),
-    do: "↑/↓ select · Enter sessions · n new session · c create · / filter · Esc close"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :transfer, operation: :fork}}),
-    do: "↑/↓ select target · Enter fork · / filter · Esc close"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :transfer, operation: :move}}),
-    do: "↑/↓ select target · Enter move · / filter · Esc close"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :handoffs}}),
-    do: "↑/↓ select · Enter open · / filter · Esc close"
-
-  defp overlay_hint(%{overlay: :palette, palette: %{kind: :handoff_target}}),
-    do: "↑/↓ select target · Enter deliver · / filter · Esc close"
-
-  defp overlay_hint(%{overlay: :files}),
-    do: "type to filter · ↑/↓ select · Enter insert · Esc close"
-
-  defp overlay_hint(%{overlay: :palette}), do: "↑/↓ select · Enter choose · Esc close"
+  defp overlay_hint(%{overlay: :palette}), do: ""
   defp overlay_hint(%{overlay: :menu}), do: ""
 
   defp overlay_hint(%{overlay: :review, review: %{undoing?: id}}) when is_binary(id),
