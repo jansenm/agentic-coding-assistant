@@ -15,12 +15,14 @@ defmodule CodingAgent.UI.Breeze.Dialog do
   Plain strings still normalize to a muted line, so unmigrated overlays
   keep working. The shortcut rows mirror `Breeze.Blocks.keybinding_bar`:
   the key is `text-accent bold`, the label follows with a space, and items
-  are separated by two spaces.
+  are separated by a muted middle dot (` · `).
   """
 
   @key_class "text-accent bold"
   @label_class "text"
   @muted_class "text-muted"
+  @separator " · "
+  @separator_width 3
 
   @type span :: %{text: String.t(), class: String.t() | nil}
   @type line :: %{spans: [span()], class: String.t() | nil}
@@ -120,7 +122,7 @@ defmodule CodingAgent.UI.Breeze.Dialog do
       spans =
         row
         |> Enum.map(& &1.spans)
-        |> Enum.intersperse([span("  ", @label_class)])
+        |> Enum.intersperse([span(@separator, @muted_class)])
         |> List.flatten()
 
       line(spans)
@@ -155,7 +157,8 @@ defmodule CodingAgent.UI.Breeze.Dialog do
   defp chunk_rows(items, width) do
     {rows, current, _used} =
       Enum.reduce(items, {[], [], 0}, fn item, {rows, current, used} ->
-        needed = if current == [], do: item.width, else: used + 2 + item.width
+        needed =
+          if current == [], do: item.width, else: used + @separator_width + item.width
 
         if current != [] and needed > width do
           {[current | rows], [item], item.width}

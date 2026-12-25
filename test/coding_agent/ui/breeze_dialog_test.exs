@@ -35,17 +35,18 @@ defmodule CodingAgent.UI.BreezeDialogTest do
     ]
 
     [single] = Dialog.keybinding_lines(keybindings, 80)
-    assert Dialog.line_text(single) == "Enter resume  d delete  Esc close"
+    assert Dialog.line_text(single) == "Enter resume · d delete · Esc close"
     assert Enum.at(single.spans, 0) == %{text: "Enter", class: "text-accent bold"}
+    assert Enum.any?(single.spans, &(&1 == %{text: " · ", class: "text-muted"}))
 
     rows = Dialog.keybinding_lines(keybindings, 20)
     assert length(rows) == 2
-    assert Enum.map(rows, &Dialog.line_text/1) == ["Enter resume", "d delete  Esc close"]
+    assert Enum.map(rows, &Dialog.line_text/1) == ["Enter resume", "d delete · Esc close"]
 
     footer = Dialog.footer_lines(keybindings, 80)
     assert length(footer) == 2
     assert hd(footer).spans == []
-    assert Dialog.line_text(List.last(footer)) == "Enter resume  d delete  Esc close"
+    assert Dialog.line_text(List.last(footer)) == "Enter resume · d delete · Esc close"
   end
 
   test "empty keybindings produce no footer" do
