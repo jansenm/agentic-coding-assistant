@@ -51,7 +51,7 @@ by ``test/coding_agent/ui/commands_test.exs`` and
    * - ``/workspace-new``
      - Create a Gitspace workspace: pick a project, topic and optional branch
        name, choose a source topic to fork from (project default or another
-       workspace, passed to Gitspace as ``--from <workspace>``), choose member
+       workspace topic, passed to Gitspace as ``--from <topic>``), choose member
        repositories, review the dry-run plan and the exact
        ``gitspace workspace new`` command, then confirm.
      -

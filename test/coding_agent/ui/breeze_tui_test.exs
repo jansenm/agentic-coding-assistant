@@ -121,7 +121,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
         "marker_path" => Path.join(root, ".gitspace.json"),
         "created" => true,
         "dry_run" => dry_run?,
-        "from" => from,
+        "from" => if(is_binary(from), do: "#{project}@#{from}", else: nil),
         "base" => base,
         "labels" => [],
         "description" => nil,
@@ -4193,7 +4193,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     meta = Breeze.Test.metadata(session).assigns
     assert meta.palette.stage == :members
-    assert meta.palette.from_workspace == "#{project}@existing"
+    assert meta.palette.from_topic == "existing"
     assert MapSet.size(meta.palette.selected_members) == 2
 
     # toggle the first member off; only the second stays selected
@@ -4208,7 +4208,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert_receive {:creation_args, preview_args}
     assert "--dry-run" in preview_args
     assert creation_arg_values(preview_args, "--own") == ["web"]
-    assert creation_arg_values(preview_args, "--from") == ["#{project}@existing"]
+    assert creation_arg_values(preview_args, "--from") == ["existing"]
     assert creation_arg_values(preview_args, "--base") == []
     assert creation_arg_values(preview_args, "--branch") == ["feature/x"]
 
@@ -4236,7 +4236,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert_receive {:creation_args, create_args}
     refute "--dry-run" in create_args
     assert creation_arg_values(create_args, "--own") == ["web"]
-    assert creation_arg_values(create_args, "--from") == ["#{project}@existing"]
+    assert creation_arg_values(create_args, "--from") == ["existing"]
     assert Enum.any?(entries(session), &(&1[:text] =~ "created workspace #{project}@#{topic}"))
   end
 
@@ -4298,7 +4298,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     meta = Breeze.Test.metadata(session).assigns
     assert meta.palette.stage == :members
-    assert meta.palette.from_workspace == nil
+    assert meta.palette.from_topic == nil
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
 
     assert wait_until(fn ->

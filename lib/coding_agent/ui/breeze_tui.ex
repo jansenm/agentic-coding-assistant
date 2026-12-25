@@ -2051,7 +2051,7 @@ defmodule CodingAgent.UI.BreezeTui do
       awaiting: request,
       fields: %{topic: "", branch: ""},
       field: :topic,
-      from_workspace: nil,
+      from_topic: nil,
       workspaces: [],
       source_index: 0,
       sources_error: nil,
@@ -2231,7 +2231,7 @@ defmodule CodingAgent.UI.BreezeTui do
         project: project,
         fields: %{topic: "", branch: ""},
         field: :topic,
-        from_workspace: nil,
+        from_topic: nil,
         workspaces: [],
         source_index: 0,
         sources_error: nil,
@@ -2639,7 +2639,7 @@ defmodule CodingAgent.UI.BreezeTui do
           %{value: from} ->
             palette = %{
               palette
-              | from_workspace: from,
+              | from_topic: from,
                 stage: :members,
                 member_index: 0,
                 error: nil
@@ -2697,7 +2697,7 @@ defmodule CodingAgent.UI.BreezeTui do
               end)
           end
 
-        %{value: workspace.name, label: workspace.name, detail: detail}
+        %{value: workspace.topic || workspace.name, label: workspace.name, detail: detail}
       end)
 
     [default | workspaces]
@@ -2757,7 +2757,7 @@ defmodule CodingAgent.UI.BreezeTui do
     %{
       project: palette.project.name,
       topic: String.trim(Map.get(palette.fields, :topic, "")),
-      from: palette.from_workspace,
+      from: palette.from_topic,
       branch: trim_or_nil(Map.get(palette.fields, :branch, "")),
       members: Enum.filter(palette.project.repos, &MapSet.member?(palette.selected_members, &1))
     }
