@@ -6566,7 +6566,16 @@ defmodule CodingAgent.UI.BreezeTui do
         end
 
       true ->
-        {:noreply, term}
+        case menu_letter(key) do
+          nil ->
+            {:noreply, term}
+
+          letter ->
+            case Menu.resolve(popup, letter) do
+              nil -> {:noreply, term}
+              item -> run_menu_item(term, item)
+            end
+        end
     end
   end
 

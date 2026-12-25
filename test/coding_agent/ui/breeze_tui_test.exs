@@ -1430,6 +1430,27 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.metadata(session).assigns.menu_pending? == false
   end
 
+  test "Ctrl-X popup accepts assigned fast-path letters" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, %{"key" => "x", "ctrlKey" => true})
+    {ref, _timer} = Breeze.Test.metadata(session).assigns.menu_timer
+    assert {:noreply, _} = Breeze.Test.info(session, {:__menu_timeout__, ref})
+    assert Breeze.Test.metadata(session).assigns.menu_popup != nil
+
+    # an unassigned letter leaves the popup open
+    assert {:noreply, _, _} = Breeze.Test.input(session, "z")
+    assert Breeze.Test.metadata(session).assigns.menu_popup != nil
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "p")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.menu_popup == nil
+    assert meta.menu_pending? == false
+    assert meta.sidebar_visible? == false
+    assert Breeze.Test.focused(session) == "composer"
+  end
+
   test "palettes render in the transcript area with width-fitted text" do
     {session, _sid} = start_breeze()
     Breeze.Test.render_text!(session)
