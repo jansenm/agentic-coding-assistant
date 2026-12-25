@@ -126,6 +126,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
   @type spec :: %{
           required(:project) => String.t(),
           required(:topic) => String.t(),
+          optional(:from) => String.t() | nil,
           optional(:base) => String.t() | nil,
           optional(:branch) => String.t() | nil,
           optional(:members) => [String.t()]
@@ -166,7 +167,10 @@ defmodule CodingAgent.Core.Workspace.Creation do
     with :ok <- validate_spec(spec) do
       args =
         ["workspace", "new", "#{spec.project}@#{spec.topic}"] ++
-          Enum.flat_map(spec.members, &["--own", &1]) ++
+          Enum.flat_map(spec.members, fn member ->
+            own = if spec.from, do: "#{member}@#{spec.from}", else: member
+            ["--own", own]
+          end) ++
           optional_flag("--base", spec.base) ++
           optional_flag("--branch", spec.branch) ++
           if(Keyword.get(opts, :dry_run, false), do: ["--dry-run"], else: []) ++
@@ -450,6 +454,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
   defp normalize_spec(spec) when is_map(spec) do
     project = spec |> fetch(:project) |> trim_nil()
     topic = spec |> fetch(:topic) |> trim_nil()
+    from = spec |> fetch(:from) |> trim_nil()
     base = spec |> fetch(:base) |> trim_nil()
     branch = spec |> fetch(:branch) |> trim_nil()
 
@@ -461,10 +466,11 @@ defmodule CodingAgent.Core.Workspace.Creation do
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
-    %{project: project, topic: topic, base: base, branch: branch, members: members}
+    %{project: project, topic: topic, from: from, base: base, branch: branch, members: members}
   end
 
-  defp normalize_spec(_), do: %{project: nil, topic: nil, base: nil, branch: nil, members: []}
+  defp normalize_spec(_),
+    do: %{project: nil, topic: nil, from: nil, base: nil, branch: nil, members: []}
 
   defp validate_spec(%{project: project}) when project in [nil, ""],
     do: {:error, error("usage", "project is required")}
@@ -480,10 +486,13 @@ defmodule CodingAgent.Core.Workspace.Creation do
     end
   end
 
-  defp validate_values(%{base: base, branch: branch, members: members}) do
+  defp validate_values(%{from: from, base: base, branch: branch, members: members}) do
     cond do
       members == [] ->
         {:error, error("usage", "select at least one member repository")}
+
+      invalid_value?(from) ->
+        {:error, error("usage", "from ref contains invalid whitespace")}
 
       invalid_value?(base) ->
         {:error, error("usage", "base ref contains invalid whitespace")}

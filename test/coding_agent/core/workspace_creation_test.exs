@@ -46,6 +46,29 @@ defmodule CodingAgent.Core.WorkspaceCreationTest do
              "gitspace workspace new app@feature-x --own api --own web --base main --branch feature/x --json"
   end
 
+  test "from ref starts every owned member at that branch/ref" do
+    spec = Map.put(@creation_spec, :from, "feature/workspace-integration")
+
+    assert {:ok, args} =
+             Creation.command(%{spec | base: nil}, dry_run: true)
+
+    assert args == [
+             "workspace",
+             "new",
+             "app@feature-x",
+             "--own",
+             "api@feature/workspace-integration",
+             "--own",
+             "web@feature/workspace-integration",
+             "--branch",
+             "feature/x",
+             "--dry-run",
+             "--json"
+           ]
+
+    assert Creation.command_line(%{spec | base: nil}) =~ "--own api@feature/workspace-integration"
+  end
+
   test "rejects incomplete creation specs with readable errors" do
     assert {:error, %Error{code: "usage", message: "topic is required"}} =
              Creation.command(%{project: "app", topic: " ", members: ["api"]})

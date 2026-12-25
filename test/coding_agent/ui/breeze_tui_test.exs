@@ -90,14 +90,20 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     members =
       args
       |> creation_arg_values("--own")
-      |> Enum.map(fn repo ->
+      |> Enum.map(fn own ->
+        {repo, from} =
+          case String.split(own, "@", parts: 2) do
+            [repo, ref] -> {repo, ref}
+            [repo] -> {repo, nil}
+          end
+
         %{
           "repo" => repo,
           "remote" => "example.test/#{repo}",
           "name" => repo,
           "ownership" => "owned",
           "branch" => branch,
-          "ref" => branch,
+          "ref" => from || branch,
           "action" => if(dry_run?, do: "create", else: "created"),
           "path" => Path.join(root, repo)
         }
@@ -4125,9 +4131,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert {:noreply, "overlay", true} = type(session, topic)
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
-    assert Breeze.Test.metadata(session).assigns.palette.field == :base
+    assert Breeze.Test.metadata(session).assigns.palette.field == :from
 
-    assert {:noreply, "overlay", true} = type(session, "main")
+    assert {:noreply, "overlay", true} = type(session, "feature/from")
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
     assert Breeze.Test.metadata(session).assigns.palette.field == :branch
 
@@ -4148,16 +4154,18 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert_receive {:creation_args, preview_args}
     assert "--dry-run" in preview_args
-    assert creation_arg_values(preview_args, "--own") == ["web"]
-    assert creation_arg_values(preview_args, "--base") == ["main"]
+    assert creation_arg_values(preview_args, "--own") == ["web@feature/from"]
+    assert creation_arg_values(preview_args, "--base") == []
     assert creation_arg_values(preview_args, "--branch") == ["feature/x"]
 
     text = Breeze.Test.render_text!(session)
     assert text =~ "would create workspace #{project}@#{topic}"
     assert text =~ "command: gitspace workspace new"
     assert text =~ "#{project}@#{topic}"
-    assert text =~ "--own web"
+    assert text =~ "web@feature/from"
+    assert text =~ "--own"
     assert text =~ "branch=feature/x"
+    assert text =~ "from=feature/from"
     assert text =~ "web (web, owned)"
 
     assert {:noreply, "overlay", true} = Breeze.Test.input(session, "Enter")
@@ -4171,7 +4179,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert_receive {:creation_args, create_args}
     refute "--dry-run" in create_args
-    assert creation_arg_values(create_args, "--own") == ["web"]
+    assert creation_arg_values(create_args, "--own") == ["web@feature/from"]
     assert Enum.any?(entries(session), &(&1[:text] =~ "created workspace #{project}@#{topic}"))
   end
 

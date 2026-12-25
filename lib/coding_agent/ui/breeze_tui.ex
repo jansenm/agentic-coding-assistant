@@ -2049,7 +2049,7 @@ defmodule CodingAgent.UI.BreezeTui do
       preset_project: Keyword.get(opts, :preset_project),
       token: token,
       awaiting: request,
-      fields: %{topic: "", base: "", branch: ""},
+      fields: %{topic: "", from: "", branch: ""},
       field: :topic,
       member_index: 0,
       selected_members: MapSet.new(),
@@ -2225,7 +2225,7 @@ defmodule CodingAgent.UI.BreezeTui do
       palette
       | stage: :details,
         project: project,
-        fields: %{topic: "", base: "", branch: ""},
+        fields: %{topic: "", from: "", branch: ""},
         field: :topic,
         member_index: 0,
         selected_members: MapSet.new(project.repos),
@@ -2485,8 +2485,8 @@ defmodule CodingAgent.UI.BreezeTui do
         palette =
           case field do
             :topic -> back_to_workspace_projects(palette)
-            :base -> %{palette | field: :topic, error: nil}
-            :branch -> %{palette | field: :base, error: nil}
+            :from -> %{palette | field: :topic, error: nil}
+            :branch -> %{palette | field: :from, error: nil}
           end
 
         assign(term, palette: palette)
@@ -2518,10 +2518,10 @@ defmodule CodingAgent.UI.BreezeTui do
           error = %Workspace.Creation.Error{code: "usage", message: "topic is required"}
           assign(term, palette: %{palette | error: error})
         else
-          assign(term, palette: %{palette | field: :base, error: nil})
+          assign(term, palette: %{palette | field: :from, error: nil})
         end
 
-      :base ->
+      :from ->
         assign(term, palette: %{palette | field: :branch, error: nil})
 
       :branch ->
@@ -2592,7 +2592,7 @@ defmodule CodingAgent.UI.BreezeTui do
     %{
       project: palette.project.name,
       topic: String.trim(Map.get(palette.fields, :topic, "")),
-      base: trim_or_nil(Map.get(palette.fields, :base, "")),
+      from: trim_or_nil(Map.get(palette.fields, :from, "")),
       branch: trim_or_nil(Map.get(palette.fields, :branch, "")),
       members: Enum.filter(palette.project.repos, &MapSet.member?(palette.selected_members, &1))
     }
@@ -2864,7 +2864,7 @@ defmodule CodingAgent.UI.BreezeTui do
       ]),
       Dialog.blank(),
       field_line.(:topic, "topic", "  (required)"),
-      field_line.(:base, "base", "  (optional, default #{default_base})"),
+      field_line.(:from, "from", "  (optional start ref; default #{default_base})"),
       field_line.(:branch, "branch", default_branch)
     ]
 
@@ -3093,11 +3093,16 @@ defmodule CodingAgent.UI.BreezeTui do
 
               role = if member.role in [nil, ""], do: "", else: " role=#{member.role}"
 
+              from =
+                if is_binary(member.ref) and member.ref != "" and member.ref != member.branch,
+                  do: " from=#{member.ref}",
+                  else: ""
+
               Dialog.line([
                 Dialog.span("  · ", "text-muted"),
                 Dialog.span("#{member.name || member.repo} ", "bold text-primary"),
                 Dialog.span(
-                  "(#{member.repo}, #{member.ownership}) #{branch}#{role} action=#{member.action} → #{member.path || "-"}",
+                  "(#{member.repo}, #{member.ownership}) #{branch}#{from}#{role} action=#{member.action} → #{member.path || "-"}",
                   "text-muted"
                 )
               ])

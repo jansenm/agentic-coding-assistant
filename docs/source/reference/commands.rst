@@ -49,9 +49,10 @@ by ``test/coding_agent/ui/commands_test.exs`` and
        secrets or environment values are printed.
      -
    * - ``/workspace-new``
-     - Create a Gitspace workspace: pick a project, topic, optional base and
-       branch, choose member repositories, review the dry-run plan and the
-       exact ``gitspace workspace new`` command, then confirm.
+     - Create a Gitspace workspace: pick a project, topic, optional start
+       branch/ref (``from``, passed to Gitspace as ``--own <repo>@<ref>``)
+       and branch name, choose member repositories, review the dry-run plan
+       and the exact ``gitspace workspace new`` command, then confirm.
      -
    * - ``/model [name]``
      - Switch the model for the next turn. Without a name, opens the
