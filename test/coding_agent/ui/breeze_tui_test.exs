@@ -3963,6 +3963,35 @@ defmodule CodingAgent.UI.BreezeTuiTest do
            end)
   end
 
+  test "/about opens an environment overlay with the store and state paths" do
+    {session, _sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "/about")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_title_override == "about"
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "application"
+    assert text =~ "paths"
+    assert text =~ "store"
+    assert text =~ Store.path()
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "End")
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "environment"
+    assert text =~ "sandbox"
+    assert text =~ "catalog"
+
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Escape")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.overlay_lines == nil
+    assert meta.overlay_scroll == 0
+  end
+
   test "/review shows per-sandbox diffs and checkpoints grouped and navigable" do
     snapshot = review_snapshot()
 

@@ -28,7 +28,7 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.Workspace
   alias CodingAgent.Core.Workspace.Review
   alias CodingAgent.UI.Breeze.{ComposerImplicit, Dialog, Sidebar, Transcript}
-  alias CodingAgent.UI.{Commands, Display, Keymap, Menu, ProviderHealth, Stats, Tabs}
+  alias CodingAgent.UI.{About, Commands, Display, Keymap, Menu, ProviderHealth, Stats, Tabs}
 
   # Esc confirmation windows: a lone Esc never stops or quits, a second
   # Esc within the window does.
@@ -128,6 +128,7 @@ defmodule CodingAgent.UI.BreezeTui do
       tabs: Tabs.new(),
       child_emitted: %{},
       overlay_lines: nil,
+      overlay_scroll: 0,
       overlay_title_override: nil,
       overlay_copy: nil,
       menu_pending?: false,
@@ -274,21 +275,41 @@ defmodule CodingAgent.UI.BreezeTui do
     header_height = if header_visible?, do: 1, else: 0
     transcript_height = max(screen_height - header_height - deck_height, 1)
 
-    assigns = Map.put(assigns, :overlay, overlay(assigns))
+    overlay = overlay(assigns)
+    assigns = Map.put(assigns, :overlay, overlay)
     confirm_modal = confirm_modal_view(assigns, screen_width, screen_height)
     overlay_hint_text = fit_overlay_text(overlay_hint(assigns), assigns)
     overlay_width = overlay_text_width(assigns)
-
-    overlay_content_lines =
-      (Map.get(assigns, :overlay_lines) || overlay_lines(assigns))
-      |> Dialog.normalize_lines()
-      |> Enum.map(&Dialog.fit_line(&1, overlay_width))
 
     overlay_footer_lines =
       assigns
       |> overlay_footer()
       |> Dialog.footer_lines(overlay_width)
       |> Enum.map(&Dialog.fit_line(&1, overlay_width))
+
+    overlay_body_height =
+      max(
+        transcript_height - 5 - if(overlay_hint_text == "", do: 0, else: 1) -
+          length(overlay_footer_lines),
+        1
+      )
+
+    overlay_content_lines =
+      (Map.get(assigns, :overlay_lines) || overlay_lines(assigns))
+      |> Dialog.normalize_lines()
+      |> Enum.map(&Dialog.fit_line(&1, overlay_width))
+
+    overlay_content_lines =
+      if overlay == :text_overlay do
+        start =
+          Map.get(assigns, :overlay_scroll, 0)
+          |> max(0)
+          |> min(max(length(overlay_content_lines) - overlay_body_height, 0))
+
+        Enum.slice(overlay_content_lines, start, overlay_body_height)
+      else
+        overlay_content_lines
+      end
 
     assigns =
       assign(assigns, %{
@@ -355,12 +376,7 @@ defmodule CodingAgent.UI.BreezeTui do
         overlay_footer_lines: overlay_footer_lines,
         confirm_modal: confirm_modal,
         overlay_hint: overlay_hint_text,
-        overlay_body_height:
-          max(
-            transcript_height - 5 - if(overlay_hint_text == "", do: 0, else: 1) -
-              length(overlay_footer_lines),
-            1
-          ),
+        overlay_body_height: overlay_body_height,
         overlay_in_transcript?: assigns.mode == :panel and assigns.overlay != nil,
         deck_overlay?: assigns.overlay != nil and assigns.mode != :panel
       })
@@ -656,6 +672,10 @@ defmodule CodingAgent.UI.BreezeTui do
       key in ["y", "Y"] and stats_overlay?(term.assigns) and
           is_binary(Map.get(term.assigns, :overlay_copy)) ->
         {:noreply, copy_stats(term)}
+
+      term.assigns.overlay_lines != nil and
+          key in ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"] ->
+        {:noreply, scroll_text_overlay(term, key)}
 
       key == "Escape" and term.assigns.overlay_lines != nil ->
         {:noreply, close_overlay(term)}
@@ -1509,6 +1529,18 @@ defmodule CodingAgent.UI.BreezeTui do
 
     term
     |> assign(overlay_lines: lines, overlay_title_override: "workspace")
+    |> focus_overlay()
+  end
+
+  defp run_command(term, %{action: :show_about}, _args) do
+    lines =
+      About.lines(
+        workspace: term.assigns.workspace,
+        workspace_root: term.assigns.workspace_root
+      )
+
+    term
+    |> assign(overlay_lines: lines, overlay_scroll: 0, overlay_title_override: "about")
     |> focus_overlay()
   end
 
@@ -5333,6 +5365,7 @@ defmodule CodingAgent.UI.BreezeTui do
       menu_popup: nil,
       note: nil,
       overlay_lines: nil,
+      overlay_scroll: 0,
       overlay_title_override: nil,
       overlay_copy: nil,
       transition_prompt: nil
@@ -5352,12 +5385,50 @@ defmodule CodingAgent.UI.BreezeTui do
       menu_popup: nil,
       note: nil,
       overlay_lines: nil,
+      overlay_scroll: 0,
       overlay_title_override: nil,
       overlay_copy: nil,
       transition_prompt: nil,
       handoff_artifact: nil
     )
     |> focus_composer()
+  end
+
+  defp scroll_text_overlay(term, key) do
+    total = length(term.assigns.overlay_lines || [])
+    visible = text_overlay_visible_rows(term.assigns)
+    max_scroll = max(total - visible, 0)
+    scroll = Map.get(term.assigns, :overlay_scroll, 0) || 0
+
+    next =
+      case key do
+        "ArrowUp" -> scroll - 1
+        "ArrowDown" -> scroll + 1
+        "PageUp" -> scroll - visible
+        "PageDown" -> scroll + visible
+        "Home" -> 0
+        "End" -> max_scroll
+      end
+
+    assign(term, overlay_scroll: next |> max(0) |> min(max_scroll))
+  end
+
+  defp text_overlay_visible_rows(assigns) do
+    case Map.get(assigns, :mode) do
+      :panel ->
+        hint_rows =
+          if fit_overlay_text(overlay_hint(assigns), assigns) == "", do: 0, else: 1
+
+        footer_rows = length(overlay_footer_rows(assigns))
+
+        max(
+          panel_transcript_height(assigns) - 5 - hint_rows - footer_rows,
+          1
+        )
+
+      _ ->
+        max(7 - length(overlay_footer_rows(assigns)), 1)
+    end
   end
 
   defp toggle_tool_output(term) do
@@ -7692,7 +7763,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp overlay_hint(%{overlay: :text_overlay, overlay_title_override: "handoff" <> _}),
     do: "e edit · r review · d deliver · Esc close"
 
-  defp overlay_hint(%{overlay: :text_overlay}), do: "Esc close"
+  defp overlay_hint(%{overlay: :text_overlay}), do: "↑/↓ PgUp/PgDn scroll · Esc close"
   defp overlay_hint(%{overlay: :approval}), do: "y approve · n reject · Esc reject"
   defp overlay_hint(%{overlay: :budget}), do: "y continue · n stop"
   defp overlay_hint(%{overlay: :doom}), do: "y continue · n reject"

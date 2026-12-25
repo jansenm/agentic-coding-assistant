@@ -37,6 +37,12 @@ by ``test/coding_agent/ui/commands_test.exs`` and
    * - ``/workspace``
      - Show the current workspace, bindings and sandbox/checkpoint context.
      -
+   * - ``/about``
+     - Show application and environment information: version/build,
+       runtime, session store and state paths, config paths, current
+       workspace, Gitspace, sandbox, model catalog and search tools. No
+       secrets or environment values are printed.
+     -
    * - ``/workspace-new``
      - Create a Gitspace workspace: pick a project, topic, optional base and
        branch, choose member repositories, review the dry-run plan and the

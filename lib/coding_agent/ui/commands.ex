@@ -53,6 +53,7 @@ defmodule CodingAgent.UI.Commands do
       cmd("projects", "browse projects and workspaces", "/projects", :show_projects),
       cmd("workspaces", "switch workspace", "/workspaces", :show_workspaces, key: "w"),
       cmd("workspace", "show workspace and sandbox context", "/workspace", :show_workspace),
+      cmd("about", "application, paths and environment information", "/about", :show_about),
       cmd(
         "workspace-new",
         "create a Gitspace workspace",

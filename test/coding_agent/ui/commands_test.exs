@@ -76,6 +76,7 @@ defmodule CodingAgent.UI.CommandsTest do
       :show_projects => :special,
       :show_workspaces => :menu,
       :show_workspace => :special,
+      :show_about => :special,
       :create_workspace => :special,
       :show_review => :special,
       :fork_session => :special,
