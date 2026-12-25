@@ -100,6 +100,52 @@ defmodule CodingAgent.Core.WorkspaceInventoryTest do
     assert Enum.any?(entries, &(&1.name == "fallback@topic" and &1.source == :current))
   end
 
+  test "can exclude session-index and current entries for the Gitspace workspace navigator" do
+    root = CodingAgent.TestScope.root!("inventory-gitspace-only")
+    root = CodingAgent.TestScope.declare_window!(root)
+
+    json = %{
+      "schema_version" => 1,
+      "ok" => true,
+      "data" => %{
+        "workspaces" => [
+          %{
+            "name" => "alpha@topic",
+            "project" => "alpha",
+            "topic" => "topic",
+            "path" => Path.join(root, "alpha-work"),
+            "members" => 1
+          }
+        ]
+      }
+    }
+
+    snapshot =
+      Inventory.snapshot(
+        gitspace_runner: fn _env, _cwd -> {:ok, json} end,
+        cwd: root,
+        current: Workspace.new(name: "current@topic", root: root),
+        include_sessions: false,
+        include_current: false
+      )
+
+    assert [%Inventory.Entry{name: "alpha@topic", source: :gitspace}] = snapshot.entries
+    assert snapshot.warning == nil
+
+    missing =
+      Inventory.snapshot(
+        gitspace_runner: fn _env, _cwd -> {:error, :gitspace_unavailable} end,
+        cwd: root,
+        current: Workspace.new(name: "current@topic", root: root),
+        include_sessions: false,
+        include_current: false
+      )
+
+    assert missing.entries == []
+    assert missing.warning =~ "no Gitspace workspaces"
+    refute missing.warning =~ "session workspaces"
+  end
+
   test "snapshot surfaces a warning when gitspace is unavailable" do
     root = CodingAgent.TestScope.root!("inventory-warning")
     root = CodingAgent.TestScope.declare_window!(root)

@@ -1777,13 +1777,13 @@ defmodule CodingAgent.UI.BreezeTui do
   defp open_project_palette(term), do: open_nav_loading(term, :projects, "Projects", :all)
 
   defp open_workspace_palette(term, :all) do
-    open_nav_loading(term, :workspaces, "Workspaces", :all)
+    open_nav_loading(term, :workspaces, "Workspaces (Gitspace)", :all)
   end
 
   defp open_workspace_palette(term, project) do
     entries = Map.get(term.assigns, :inventory_entries) || []
     warning = Map.get(term.assigns, :inventory_warning)
-    title = "Workspaces · #{project || "(no project)"}"
+    title = "Workspaces (Gitspace) · #{project || "(no project)"}"
     palette = new_nav_palette(:workspaces, title, project)
     palette = populate_nav_palette(palette, entries, warning)
     term |> assign(palette: palette) |> focus_overlay()
@@ -1806,9 +1806,16 @@ defmodule CodingAgent.UI.BreezeTui do
       Map.get(term.assigns, :inventory_runner) ||
         (&Control.list_workspace_inventory_snapshot/1)
 
+    runner_opts =
+      if kind in [:projects, :workspaces] do
+        [current: current, include_sessions: false, include_current: false]
+      else
+        [current: current]
+      end
+
     term
     |> assign(palette: palette)
-    |> run_ui_task(:inventory, fn -> runner.(current: current) end)
+    |> run_ui_task(:inventory, fn -> runner.(runner_opts) end)
     |> focus_overlay()
   end
 
@@ -3695,6 +3702,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp nav_base_items(%{kind: :projects}, entries) do
     entries
+    |> gitspace_workspaces()
     |> Enum.group_by(& &1.project)
     |> Enum.map(fn {project, workspaces} ->
       workspace_names = workspaces |> Enum.map(& &1.name) |> Enum.reject(&is_nil/1)
@@ -3710,6 +3718,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp nav_base_items(%{kind: :workspaces, project: project}, entries) do
     entries
+    |> gitspace_workspaces()
     |> filter_nav_project(project)
     |> workspace_nav_items()
   end
@@ -3732,6 +3741,9 @@ defmodule CodingAgent.UI.BreezeTui do
     |> filter_nav_project(project)
     |> workspace_nav_items()
   end
+
+  defp gitspace_workspaces(entries),
+    do: Enum.filter(entries, &(&1.source == :gitspace))
 
   defp filter_nav_project(entries, :all), do: entries
   defp filter_nav_project(entries, project), do: Enum.filter(entries, &(&1.project == project))
@@ -3763,6 +3775,7 @@ defmodule CodingAgent.UI.BreezeTui do
     parts =
       [
         entry.root,
+        if(entry.source != :gitspace, do: "session-only"),
         if(entry.member_count, do: "#{entry.member_count} member(s)"),
         if(entry.dirty > 0, do: "#{entry.dirty} dirty")
       ]
@@ -3865,6 +3878,9 @@ defmodule CodingAgent.UI.BreezeTui do
           if workspace == "", do: model, else: "#{model} · #{workspace}"
       end
 
+    workspace_root = Map.get(s, :workspace_root)
+    available? = session_root_available?(workspace_root)
+
     %{
       value: s.id,
       label: label,
@@ -3872,8 +3888,14 @@ defmodule CodingAgent.UI.BreezeTui do
       id: id,
       status: status,
       age: age,
-      size: size
+      size: size,
+      workspace_root: workspace_root,
+      available?: available?
     }
+  end
+
+  defp session_root_available?(root) do
+    is_binary(root) and root != "" and File.dir?(root)
   end
 
   defp session_palette_meta_line(palette) do
@@ -3970,13 +3992,26 @@ defmodule CodingAgent.UI.BreezeTui do
     |> Enum.slice(start, visible)
     |> Enum.flat_map(fn {item, i} ->
       selected? = i == index
+      available? = Map.get(item, :available?, true)
 
       marker =
-        if selected?,
-          do: Dialog.span("› ", "text-accent bold"),
-          else: Dialog.span("  ", "text-muted")
+        cond do
+          selected? and available? -> Dialog.span("› ", "text-accent bold")
+          selected? -> Dialog.span("› ", "text-muted")
+          true -> Dialog.span("  ", "text-muted")
+        end
 
-      id_class = if selected?, do: "bold text-primary", else: "text-primary"
+      id_class =
+        cond do
+          not available? -> "text-muted"
+          selected? -> "bold text-primary"
+          true -> "text-primary"
+        end
+
+      status_class =
+        if available?,
+          do: session_status_class(to_string(Map.get(item, :status, ""))),
+          else: "text-muted"
 
       first =
         Dialog.line([
@@ -3985,7 +4020,7 @@ defmodule CodingAgent.UI.BreezeTui do
           Dialog.span(" "),
           Dialog.span(
             String.pad_trailing(to_string(Map.get(item, :status, "")), 11),
-            session_status_class(to_string(Map.get(item, :status, "")))
+            status_class
           ),
           Dialog.span(String.pad_trailing(to_string(Map.get(item, :age, "")), 8), "text-muted"),
           Dialog.span(to_string(Map.get(item, :size, "")), "text-muted")
@@ -3993,11 +4028,22 @@ defmodule CodingAgent.UI.BreezeTui do
 
       detail = Map.get(item, :detail)
 
-      if compact? or detail in [nil, ""] do
-        [first]
-      else
-        [first, Dialog.line([Dialog.span("    " <> detail, "text-muted")])]
-      end
+      detail_line =
+        cond do
+          not available? ->
+            Dialog.line([
+              Dialog.span("    missing workspace root: ", "text-warning"),
+              Dialog.span(to_string(Map.get(item, :workspace_root) || "-"), "text-muted")
+            ])
+
+          compact? or detail in [nil, ""] ->
+            nil
+
+          true ->
+            Dialog.line([Dialog.span("    " <> detail, "text-muted")])
+        end
+
+      if detail_line == nil, do: [first], else: [first, detail_line]
     end)
   end
 
@@ -4658,6 +4704,16 @@ defmodule CodingAgent.UI.BreezeTui do
         case Enum.at(palette.items, Map.get(palette, :index, 0)) do
           nil ->
             term
+
+          %{value: value, available?: false} = item ->
+            root = to_string(Map.get(item, :workspace_root) || "-")
+
+            note =
+              "· session #{value} is unavailable: missing workspace root (#{root}) — d deletes it"
+
+            term
+            |> assign(note: note)
+            |> append_entry(%{role: :info, text: note})
 
           %{value: value} ->
             term = assign(term, palette: nil)

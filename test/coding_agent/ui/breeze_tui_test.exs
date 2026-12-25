@@ -40,14 +40,6 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     Breeze.Test.input(session, %{"key" => text, "__batched_printable__" => true})
   end
 
-  defp inventory_runner_without_gitspace do
-    fn opts ->
-      opts
-      |> Keyword.put(:gitspace_runner, fn _env, _cwd -> {:error, :gitspace_unavailable} end)
-      |> CodingAgent.Core.Control.list_workspace_inventory()
-    end
-  end
-
   defp workspace_context_resolver_without_gitspace do
     fn entry ->
       CodingAgent.Core.Control.resolve_workspace_context(entry,
@@ -3068,10 +3060,6 @@ defmodule CodingAgent.UI.BreezeTuiTest do
   end
 
   test "/projects and /workspaces navigate project -> workspace -> sessions" do
-    {session, _sid} = start_breeze(inventory_runner: inventory_runner_without_gitspace())
-    meta = Breeze.Test.metadata(session).assigns
-    root = meta.workspace_root
-
     suffix = System.unique_integer([:positive])
     project = "navproj#{suffix}"
     workspace_name = "#{project}@topic"
@@ -3091,6 +3079,19 @@ defmodule CodingAgent.UI.BreezeTuiTest do
         [demo_sandbox],
         "openai:gpt-4o"
       )
+
+    entry = %CodingAgent.Core.Workspace.Inventory.Entry{
+      name: workspace_name,
+      project: project,
+      topic: "topic",
+      root: demo_root,
+      member_count: 1,
+      source: :gitspace
+    }
+
+    {session, _sid} = start_breeze(inventory_runner: fn _opts -> [entry] end)
+    meta = Breeze.Test.metadata(session).assigns
+    root = meta.workspace_root
 
     Breeze.Test.render_text!(session)
     assert {:noreply, "composer", true} = type(session, "/projects")
@@ -3140,14 +3141,6 @@ defmodule CodingAgent.UI.BreezeTuiTest do
   end
 
   test "workspace palette n starts a fresh session in the selected workspace" do
-    {session, sid} =
-      start_breeze(
-        inventory_runner: inventory_runner_without_gitspace(),
-        workspace_context_resolver: workspace_context_resolver_without_gitspace()
-      )
-
-    Breeze.Test.render_text!(session)
-
     target_root = CodingAgent.TestScope.root!("breeze-nav-new")
     target_root = CodingAgent.TestScope.declare_window!(target_root)
     File.mkdir_p!(target_root)
@@ -3166,6 +3159,23 @@ defmodule CodingAgent.UI.BreezeTuiTest do
       [target_sandbox],
       "openai:gpt-4o"
     )
+
+    entry = %CodingAgent.Core.Workspace.Inventory.Entry{
+      name: "#{project}@topic",
+      project: project,
+      topic: "topic",
+      root: target_root,
+      member_count: 1,
+      source: :gitspace
+    }
+
+    {session, sid} =
+      start_breeze(
+        inventory_runner: fn _opts -> [entry] end,
+        workspace_context_resolver: workspace_context_resolver_without_gitspace()
+      )
+
+    Breeze.Test.render_text!(session)
 
     assert {:noreply, "composer", true} = type(session, "/workspaces")
 
@@ -3256,6 +3266,123 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert meta.palette == nil
     assert meta.session_id == sid
     assert Enum.any?(meta.entries, &(&1[:text] =~ "noroot@topic has no root path"))
+  end
+
+  test "/workspaces lists only Gitspace workspaces, not session-only roots" do
+    suffix = System.unique_integer([:positive])
+    project = "gitspaceonly#{suffix}"
+    gitspace_root = CodingAgent.TestScope.root!("breeze-gitspace-only")
+    gitspace_root = CodingAgent.TestScope.declare_window!(gitspace_root)
+
+    gitspace_entry = %CodingAgent.Core.Workspace.Inventory.Entry{
+      name: "#{project}@topic",
+      project: project,
+      topic: "topic",
+      root: gitspace_root,
+      member_count: 1,
+      source: :gitspace
+    }
+
+    stale_root = Path.join(System.tmp_dir!(), "removed-workspace-#{suffix}")
+
+    session_entry = %CodingAgent.Core.Workspace.Inventory.Entry{
+      name: "agentic-coding-assistant",
+      project: "legacyproj#{suffix}",
+      topic: nil,
+      root: stale_root,
+      source: :sessions
+    }
+
+    parent = self()
+
+    runner = fn opts ->
+      send(parent, {:inventory_opts, opts})
+      [gitspace_entry, session_entry]
+    end
+
+    {session, _sid} = start_breeze(inventory_runner: runner)
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/workspaces")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    assert_receive {:inventory_opts, opts}
+    assert opts[:include_sessions] == false
+    assert opts[:include_current] == false
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :workspaces and palette.loading? == false and palette.items != []
+           end)
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert Enum.map(meta.palette.items, & &1.value) == [gitspace_entry]
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "#{project}@topic"
+    refute text =~ stale_root
+    refute text =~ "agentic-coding-assistant"
+  end
+
+  test "sessions with a missing workspace root are greyed out and cannot be resumed" do
+    {session, sid} = start_breeze()
+    meta = Breeze.Test.metadata(session).assigns
+    root = meta.workspace_root
+    suffix = System.unique_integer([:positive])
+
+    old_root = CodingAgent.TestScope.root!("picker-missing-root")
+
+    old_workspace =
+      Workspace.new(name: "old@topic", project: "old", topic: "topic", root: old_root)
+
+    old_sandbox = Sandbox.from_root(old_root, repo: "old")
+    id = save_session!("picker-missing-#{suffix}", old_workspace, [old_sandbox], "old:model")
+    File.rm_rf!(old_root)
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = type(session, "/sessions")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    # the old session lives under another (now removed) workspace root
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "a")
+
+    assert wait_until(fn ->
+             palette = Breeze.Test.metadata(session).assigns.palette
+             palette.kind == :sessions and Enum.any?(palette.items, &(&1.value == id))
+           end)
+
+    meta = Breeze.Test.metadata(session).assigns
+    item = Enum.find(meta.palette.items, &(&1.value == id))
+    assert item.available? == false
+
+    assert item.workspace_root == old_root
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "missing workspace root"
+
+    # Enter refuses to resume; the picker stays open and explains why.
+    assert {:noreply, "overlay", _} = Breeze.Test.input(session, "/")
+    assert {:noreply, "overlay", _} = type(session, id)
+    # the first Enter applies the filter, the second tries to resume
+    assert {:noreply, "overlay", _} = Breeze.Test.input(session, "Enter")
+    assert {:noreply, "overlay", _} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.session_id == sid
+    assert meta.palette.kind == :sessions
+    assert meta.note =~ "unavailable: missing workspace root"
+    assert Enum.any?(meta.entries, &(&1[:text] =~ "unavailable: missing workspace root"))
+
+    # It can still be deleted through the normal confirm modal.
+    assert {:noreply, "overlay", _} = Breeze.Test.input(session, "d")
+    assert Breeze.Test.metadata(session).assigns.confirm.action == {:session_delete, id}
+    assert {:noreply, "overlay", _} = Breeze.Test.input(session, "y")
+
+    assert wait_until(fn ->
+             Store.resolve_id(id) == {:error, :enoent}
+           end)
+
+    assert is_binary(root)
   end
 
   test "fork palette forks into a same-project workspace and leaves the source intact" do

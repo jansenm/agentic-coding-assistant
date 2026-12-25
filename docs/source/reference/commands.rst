@@ -26,13 +26,17 @@ by ``test/coding_agent/ui/commands_test.exs`` and
      - Start a fresh session for this directory.
      -
    * - ``/sessions``
-     - Switch to another session.
+     - Switch to another Coding-Agent session. Sessions whose workspace
+       root is missing are shown greyed out and cannot be resumed (they
+       can still be deleted).
      - ``ctrl-x s``
    * - ``/projects``
-     - Browse projects and their workspaces.
+     - Browse Gitspace projects and their workspaces.
      -
    * - ``/workspaces``
-     - Switch workspace and browse its sessions.
+     - Browse Gitspace workspaces and their sessions. Session-only roots
+       are not listed here; use ``/sessions`` for sessions across all
+       workspaces.
      - ``ctrl-x w``
    * - ``/workspace``
      - Show the current workspace, bindings and sandbox/checkpoint context.

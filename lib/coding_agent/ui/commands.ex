@@ -50,8 +50,14 @@ defmodule CodingAgent.UI.Commands do
       cmd("help", "show all commands", "/help", :help, key: "h"),
       cmd("new", "start a fresh session", "/new", :new_session),
       cmd("sessions", "switch session", "/sessions", :switch_session, key: "s"),
-      cmd("projects", "browse projects and workspaces", "/projects", :show_projects),
-      cmd("workspaces", "switch workspace", "/workspaces", :show_workspaces, key: "w"),
+      cmd("projects", "browse Gitspace projects and workspaces", "/projects", :show_projects),
+      cmd(
+        "workspaces",
+        "browse Gitspace workspaces and their sessions",
+        "/workspaces",
+        :show_workspaces,
+        key: "w"
+      ),
       cmd("workspace", "show workspace and sandbox context", "/workspace", :show_workspace),
       cmd("about", "application, paths and environment information", "/about", :show_about),
       cmd(

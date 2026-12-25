@@ -52,6 +52,12 @@ defmodule CodingAgent.Core.Workspace.Inventory do
   @doc """
   Lists known workspaces, Gitspace first then session-index-only entries and
   an optional `:current` workspace. Sorted by project and name.
+
+  Options:
+    * `:include_sessions` — include session-index-only roots (default true;
+      the workspace navigator passes false to keep Workspaces and Sessions
+      separate);
+    * `:include_current` — include the `:current` workspace (default true).
   """
   @spec list(keyword()) :: [Entry.t()]
   def list(opts \\ []), do: snapshot(opts).entries
@@ -59,13 +65,15 @@ defmodule CodingAgent.Core.Workspace.Inventory do
   @doc """
   Like `list/1`, but carries a user-visible warning when the optional
   Gitspace inventory probe fails or times out (the session-index entries are
-  still returned).
+  still returned unless `include_sessions: false`).
   """
   @spec snapshot(keyword()) :: snapshot()
   def snapshot(opts \\ []) do
     {gitspace, warning} = gitspace_entries(opts)
-    sessions = session_entries()
-    current = current_entries(Keyword.get(opts, :current))
+    include_sessions? = Keyword.get(opts, :include_sessions, true)
+    include_current? = Keyword.get(opts, :include_current, true)
+    sessions = if include_sessions?, do: session_entries(), else: []
+    current = if include_current?, do: current_entries(Keyword.get(opts, :current)), else: []
 
     entries =
       (gitspace ++ sessions ++ current)
@@ -78,8 +86,14 @@ defmodule CodingAgent.Core.Workspace.Inventory do
         {to_string(entry.project || ""), to_string(entry.name || entry.root || "")}
       end)
 
-    %{entries: entries, warning: warning}
+    %{entries: entries, warning: warning_for_mode(warning, include_sessions?)}
   end
+
+  defp warning_for_mode(warning, false) when is_binary(warning) do
+    String.replace(warning, "showing session workspaces only", "no Gitspace workspaces")
+  end
+
+  defp warning_for_mode(warning, _include_sessions?), do: warning
 
   @doc "The default Gitspace CLI runner for `workspace ls --json --all`."
   @spec default_gitspace_runner(map(), String.t(), pos_integer()) ::
