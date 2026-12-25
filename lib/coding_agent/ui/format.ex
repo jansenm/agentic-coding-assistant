@@ -82,4 +82,77 @@ defmodule CodingAgent.UI.Format do
   def effort_name(nil), do: "default"
   def effort_name(effort) when is_atom(effort), do: Atom.to_string(effort)
   def effort_name(effort), do: to_string(effort)
+
+  @doc """
+  A compact, home-relative path for narrow columns.
+
+  Replaces `$HOME` with `~`; when that still does not fit in `width`, keeps
+  the trailing path components (with as much of the parent component as
+  fits) behind a single `…`. The full path stays available in detail
+  views.
+  """
+  @spec short_path(String.t() | nil, pos_integer(), String.t() | nil) :: String.t()
+  def short_path(path, width, home \\ nil)
+
+  def short_path(nil, _width, _home), do: "-"
+
+  def short_path(path, width, home)
+      when is_binary(path) and is_integer(width) and width > 1 do
+    home = home || System.get_env("HOME")
+
+    display =
+      cond do
+        is_binary(home) and home != "" and path == home ->
+          "~"
+
+        is_binary(home) and home != "" and String.starts_with?(path, home <> "/") ->
+          "~" <> String.replace_prefix(path, home, "")
+
+        true ->
+          path
+      end
+
+    if BackBreeze.Utils.string_length(display) <= width do
+      display
+    else
+      compact_path(display, width)
+    end
+  end
+
+  defp compact_path(display, width) do
+    parts = String.split(display, "/", trim: true)
+
+    case Enum.reverse(parts) do
+      [] ->
+        "…"
+
+      [base | parents] ->
+        cond do
+          String.length(base) <= width - 2 ->
+            keep_parent_suffix(base, parents, width)
+
+          String.length(base) <= width ->
+            base
+
+          true ->
+            "…" <> take_tail(base, width - 1)
+        end
+    end
+  end
+
+  defp keep_parent_suffix(base, [parent | _], width) when is_binary(parent) do
+    # "…" + some tail of the parent + "/" + base
+    room = width - String.length(base) - 2
+
+    if room > 0 do
+      "…" <> take_tail(parent, room) <> "/" <> base
+    else
+      base
+    end
+  end
+
+  defp keep_parent_suffix(base, [], _width), do: base
+
+  defp take_tail(_text, count) when count <= 0, do: ""
+  defp take_tail(text, count), do: text |> String.graphemes() |> Enum.take(-count) |> Enum.join()
 end

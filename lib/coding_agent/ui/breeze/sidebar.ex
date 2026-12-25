@@ -28,6 +28,7 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   @row_labels [
     "project",
     "topic",
+    "cwd",
     "sandbox",
     "sandboxes",
     "session",
@@ -53,6 +54,10 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
 
   @type t :: %__MODULE__{
           workspace: String.t() | nil,
+          workspace_kind: :gitspace | :directory | nil,
+          workspace_project: String.t() | nil,
+          workspace_topic: String.t() | nil,
+          workspace_root: String.t() | nil,
           sandbox: String.t() | nil,
           sandboxes: [map()],
           session_id: String.t(),
@@ -75,6 +80,10 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
         }
 
   defstruct workspace: nil,
+            workspace_kind: nil,
+            workspace_project: nil,
+            workspace_topic: nil,
+            workspace_root: nil,
             sandbox: nil,
             sandboxes: [],
             session_id: "",
@@ -184,17 +193,38 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   defp content_width(panel), do: max(panel.width - 2, 8)
 
   defp identity(panel, width) do
-    {project, topic} = split_workspace(panel.workspace)
-    topic_rows = if is_binary(topic), do: row_lines("topic", topic, width), else: []
-
     sandbox = sandbox_rows(panel, width)
 
-    row_lines("project", project, width) ++
-      topic_rows ++
+    workspace_context_rows(panel, width) ++
       sandbox ++
       row_lines("session", String.slice(to_string(panel.session_id), 0, 22), width) ++
       agent_rows(panel.running_agent, panel.next_agent, panel.busy?, width) ++
       model_rows(panel.model, width)
+  end
+
+  defp workspace_context_rows(%{workspace_kind: :directory} = panel, width) do
+    root = panel.workspace_root || panel.workspace
+    available = max(width - @label_width - 1, 8)
+    row_lines("cwd", Format.short_path(root, available), width)
+  end
+
+  defp workspace_context_rows(panel, width) do
+    cond do
+      is_binary(panel.workspace_project) or is_binary(panel.workspace_topic) ->
+        project_rows = row_lines("project", panel.workspace_project, width)
+
+        topic_rows =
+          if is_binary(panel.workspace_topic),
+            do: row_lines("topic", panel.workspace_topic, width),
+            else: []
+
+        project_rows ++ topic_rows
+
+      true ->
+        {project, topic} = split_workspace(panel.workspace)
+        topic_rows = if is_binary(topic), do: row_lines("topic", topic, width), else: []
+        row_lines("project", project, width) ++ topic_rows
+    end
   end
 
   defp sandbox_rows(%{sandboxes: [_ | _] = sandboxes}, width) when length(sandboxes) > 1 do

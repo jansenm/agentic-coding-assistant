@@ -28,7 +28,18 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.Workspace
   alias CodingAgent.Core.Workspace.Review
   alias CodingAgent.UI.Breeze.{ComposerImplicit, Dialog, Sidebar, Transcript}
-  alias CodingAgent.UI.{About, Commands, Display, Keymap, Menu, ProviderHealth, Stats, Tabs}
+
+  alias CodingAgent.UI.{
+    About,
+    Commands,
+    Display,
+    Format,
+    Keymap,
+    Menu,
+    ProviderHealth,
+    Stats,
+    Tabs
+  }
 
   # Esc confirmation windows: a lone Esc never stops or quits, a second
   # Esc within the window does.
@@ -93,6 +104,9 @@ defmodule CodingAgent.UI.BreezeTui do
       title: Map.get(state, :title) || workspace,
       workspace: workspace,
       workspace_root: workspace_root(state),
+      workspace_kind: workspace_kind(state),
+      workspace_project: workspace_project(state),
+      workspace_topic: workspace_topic(state),
       sandbox_label: active_sandbox_label(state),
       sandboxes: sandbox_summaries(state),
       model: Map.get(state, :model),
@@ -973,18 +987,36 @@ defmodule CodingAgent.UI.BreezeTui do
     label = Map.get(meta, :active_sandbox) || term.assigns.sandbox_label
     note = "· moved to #{Map.get(meta, :workspace) || root}"
 
-    sandboxes =
+    {workspace, workspace_kind, workspace_project, workspace_topic, sandboxes} =
       case Session.state(term.assigns.session_id) do
-        {:ok, state} -> sandbox_summaries(state)
-        _ -> term.assigns.sandboxes
+        {:ok, state} ->
+          {
+            workspace_name(state),
+            workspace_kind(state),
+            workspace_project(state),
+            workspace_topic(state),
+            sandbox_summaries(state)
+          }
+
+        _ ->
+          {
+            Map.get(meta, :workspace) || term.assigns.workspace,
+            term.assigns.workspace_kind,
+            term.assigns.workspace_project,
+            term.assigns.workspace_topic,
+            term.assigns.sandboxes
+          }
       end
 
     {:noreply,
      term
      |> touch()
      |> assign(
-       workspace: Map.get(meta, :workspace) || term.assigns.workspace,
+       workspace: workspace,
        workspace_root: root,
+       workspace_kind: workspace_kind,
+       workspace_project: workspace_project,
+       workspace_topic: workspace_topic,
        sandbox_label: label,
        sandboxes: sandboxes
      )
@@ -3874,8 +3906,23 @@ defmodule CodingAgent.UI.BreezeTui do
 
         _ ->
           model = Map.get(s, :model) || "-"
-          workspace = Map.get(s, :workspace_name) || Map.get(s, :workspace_root) || ""
-          if workspace == "", do: model, else: "#{model} · #{workspace}"
+          project = Map.get(s, :project)
+          workspace = Map.get(s, :workspace_name)
+          root = Map.get(s, :workspace_root)
+
+          cond do
+            is_binary(project) and project != "" and is_binary(workspace) and workspace != "" ->
+              "#{model} · #{workspace}"
+
+            is_binary(root) and root != "" ->
+              "#{model} · cwd: #{Format.short_path(root, 30)}"
+
+            is_binary(workspace) and workspace != "" ->
+              "#{model} · #{workspace}"
+
+            true ->
+              model
+          end
       end
 
     workspace_root = Map.get(s, :workspace_root)
@@ -4033,7 +4080,10 @@ defmodule CodingAgent.UI.BreezeTui do
           not available? ->
             Dialog.line([
               Dialog.span("    missing workspace root: ", "text-warning"),
-              Dialog.span(to_string(Map.get(item, :workspace_root) || "-"), "text-muted")
+              Dialog.span(
+                Format.short_path(Map.get(item, :workspace_root), 32),
+                "text-muted"
+              )
             ])
 
           compact? or detail in [nil, ""] ->
@@ -5556,6 +5606,9 @@ defmodule CodingAgent.UI.BreezeTui do
         title: Map.get(state, :title) || workspace_name(state),
         workspace: workspace_name(state),
         workspace_root: workspace_root(state),
+        workspace_kind: workspace_kind(state),
+        workspace_project: workspace_project(state),
+        workspace_topic: workspace_topic(state),
         sandbox_label: active_sandbox_label(state),
         sandboxes: sandbox_summaries(state),
         model: Map.get(state, :model),
@@ -7172,14 +7225,25 @@ defmodule CodingAgent.UI.BreezeTui do
         bindings = detail.bindings
         current = Enum.find(bindings, & &1.current?) || List.first(bindings)
 
-        header = [
-          "workspace: #{summary.workspace_name || term.assigns.workspace || "-"}",
-          "project: #{summary.project || "-"}",
-          "root: #{summary.workspace_root || "-"}",
-          "session: #{summary.id}",
-          "bindings: #{length(bindings)} (#{if current, do: current.binding_id, else: "-"})",
-          "review: /review  (diffs · checkpoints · per-sandbox undo)"
-        ]
+        header =
+          if Map.get(term.assigns, :workspace_kind) == :directory do
+            [
+              "context: plain directory (no Gitspace manifest)",
+              "cwd: #{summary.workspace_root || term.assigns.workspace_root || "-"}",
+              "session: #{summary.id}",
+              "bindings: #{length(bindings)} (#{if current, do: current.binding_id, else: "-"})",
+              "review: /review  (diffs · checkpoints · per-sandbox undo)"
+            ]
+          else
+            [
+              "workspace: #{summary.workspace_name || term.assigns.workspace || "-"}",
+              "project: #{summary.project || "-"}",
+              "root: #{summary.workspace_root || "-"}",
+              "session: #{summary.id}",
+              "bindings: #{length(bindings)} (#{if current, do: current.binding_id, else: "-"})",
+              "review: /review  (diffs · checkpoints · per-sandbox undo)"
+            ]
+          end
 
         sandbox_lines =
           case current do
@@ -7213,11 +7277,25 @@ defmodule CodingAgent.UI.BreezeTui do
             "  · #{sandbox[:repo] || sandbox[:id]} · #{sandbox[:policy_short] || "-"}"
           end)
 
-        [
-          "workspace: #{term.assigns.workspace || "-"}",
-          "root: #{term.assigns.workspace_root || "-"}",
-          "session: #{term.assigns.session_id}"
-        ] ++ sandbox_lines
+        directory? = Map.get(term.assigns, :workspace_kind) == :directory
+
+        context_lines =
+          if directory? do
+            [
+              "context: plain directory (no Gitspace manifest)",
+              "cwd: #{term.assigns.workspace_root || "-"}"
+            ]
+          else
+            [
+              "workspace: #{term.assigns.workspace || "-"}",
+              "root: #{term.assigns.workspace_root || "-"}"
+            ]
+          end
+
+        context_lines ++
+          [
+            "session: #{term.assigns.session_id}"
+          ] ++ sandbox_lines
     end
   end
 
@@ -7225,6 +7303,10 @@ defmodule CodingAgent.UI.BreezeTui do
     panel =
       Sidebar.new(
         workspace: assigns.workspace,
+        workspace_kind: Map.get(assigns, :workspace_kind),
+        workspace_project: Map.get(assigns, :workspace_project),
+        workspace_topic: Map.get(assigns, :workspace_topic),
+        workspace_root: Map.get(assigns, :workspace_root),
         sandbox: assigns.sandbox_label,
         sandboxes: Map.get(assigns, :sandboxes, []),
         session_id: assigns.session_id,
@@ -8322,6 +8404,31 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp workspace_root(state) do
     CodingAgent.Core.Session.State.workspace_root(state)
+  end
+
+  defp workspace_kind(state) do
+    case CodingAgent.Core.Session.State.workspace(state) do
+      %Workspace{project: project, topic: topic, gitspace?: gitspace?}
+      when is_binary(project) or is_binary(topic) or gitspace? == true ->
+        :gitspace
+
+      _ ->
+        :directory
+    end
+  end
+
+  defp workspace_project(state) do
+    case CodingAgent.Core.Session.State.workspace(state) do
+      %Workspace{project: project} -> project
+      _ -> nil
+    end
+  end
+
+  defp workspace_topic(state) do
+    case CodingAgent.Core.Session.State.workspace(state) do
+      %Workspace{topic: topic} -> topic
+      _ -> nil
+    end
   end
 
   defp active_sandbox_label(state) do

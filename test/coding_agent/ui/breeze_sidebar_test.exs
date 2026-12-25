@@ -7,6 +7,49 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
 
   alias CodingAgent.Core.Session.{Timing, Usage}
   alias CodingAgent.UI.Breeze.Sidebar
+  alias CodingAgent.UI.Format
+
+  test "short_path compacts long paths from the left while keeping the tail" do
+    assert Format.short_path("/home/u/work/demo", 80, "/home/u") == "~/work/demo"
+    assert Format.short_path("/home/u", 80, "/home/u") == "~"
+    assert Format.short_path(nil, 10, "/home/u") == "-"
+
+    short =
+      Format.short_path(
+        "/home/u/work/agent-workspace/workspace-integration/gitspace",
+        25,
+        "/home/u"
+      )
+
+    assert String.length(short) <= 25
+    assert String.starts_with?(short, "…")
+    assert String.ends_with?(short, "gitspace")
+  end
+
+  test "fallback directory sessions show cwd instead of a fake project/topic" do
+    panel =
+      Sidebar.new(
+        workspace: "gitspace",
+        workspace_kind: :directory,
+        workspace_root: "/tmp/agent-workspace/workspace-integration/gitspace",
+        session_id: "session-1",
+        next_agent: "build",
+        model: "openai:gpt-4o",
+        width: 38
+      )
+
+    lines = Sidebar.lines(panel)
+    text = Enum.join(lines, "\n")
+
+    assert hd(lines) =~ ~r/^cwd\s+/
+    refute text =~ ~r/^project\s/m
+    refute text =~ ~r/^topic\s/m
+    assert text =~ "gitspace"
+
+    assert Enum.all?(lines, fn line ->
+             BackBreeze.Utils.string_length(line) <= 36
+           end)
+  end
 
   test "orders identity, live blocks, figures and hints" do
     panel =

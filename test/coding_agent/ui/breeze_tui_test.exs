@@ -710,7 +710,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     text = Breeze.Test.render_text!(session)
     assert text =~ "first log line"
     assert text =~ "second log line"
-    assert text =~ ~r/project\s+breeze-tui/
+    assert text =~ ~r/cwd\s+.*breeze-tui/
 
     after_entries = Breeze.Test.element!(session, "transcript")
 
@@ -915,7 +915,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     {session, sid} = start_breeze()
     text = Breeze.Test.render_text!(session)
 
-    assert text =~ ~r/project\s+breeze-tui/
+    assert text =~ ~r/cwd\s+.*breeze-tui/
     assert text =~ ~r/session\s+#{Regex.escape(String.slice(sid, 0, 22))}/
     assert text =~ ~r/model\s+gpt-4o/
     assert text =~ ~r/provider\s+openai/
@@ -3795,6 +3795,23 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     text = Breeze.Test.render_text!(session)
     assert text =~ "Approval required"
     assert text =~ "target: beta @dev · read-only"
+  end
+
+  test "/workspace labels a plain-directory session with cwd context" do
+    {session, _sid} = start_breeze()
+    root = Breeze.Test.metadata(session).assigns.workspace_root
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, "composer", true} = type(session, "/workspace")
+
+    assert {:noreply, "overlay", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "context: plain directory (no Gitspace manifest)"
+    assert text =~ "cwd: "
+    assert text =~ root
+    refute text =~ "project:"
   end
 
   test "/workspace-new previews a dry-run plan with command and members, then creates" do
