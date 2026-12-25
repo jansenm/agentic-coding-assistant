@@ -267,6 +267,19 @@ built-in default. They are listed here so the surface is complete.
        are reserved for terminal scrollback in the default inline Breeze
        view (use the terminal's own scrollback keys, e.g. Shift+PageUp); the
        app does not consume them.
+   * - ``[commands]``
+     - table
+     - ``ctrl-x`` shortcut overrides: command name to a single ASCII letter
+       (case-insensitive), or ``""`` to remove the shortcut. Assigning a key
+       already used by another command's effective binding is rejected with a
+       warning; remove or reassign that command in the same file first. The
+       effective shortcuts appear in ``/help`` and the ``ctrl-x`` popup.
+       Example::
+
+           [commands]
+           new = "n"      # add a shortcut for /new
+           sidebar = ""   # remove ctrl-x p from /sidebar
+           about = "p"    # now free for /about
 
 ``permissions.toml`` keys
 -------------------------

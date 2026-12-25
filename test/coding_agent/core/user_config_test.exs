@@ -71,6 +71,18 @@ defmodule CodingAgent.Core.UserConfigTest do
     assert km.toggle_tool_output == [%{key: :ctrl_y, mod: :none}]
   end
 
+  test "ui.toml [commands] reaches command shortcut overrides" do
+    File.write!(Path.join(global_dir(), "ui.toml"), """
+    [commands]
+    new = "n"
+    about = ""
+    sidebar = "b"
+    """)
+
+    assert {%{"new" => "n", "about" => nil, "sidebar" => "b"}, []} =
+             CodingAgent.UI.Commands.load_overrides()
+  end
+
   test "credential: env wins over auth.toml; absent -> :none" do
     File.write!(Path.join(UserConfig.data_dir(), "auth.toml"), """
     [ollama]

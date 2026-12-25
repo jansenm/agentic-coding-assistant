@@ -142,4 +142,7 @@ Notes
 - ``ctrl-x`` enters the command menu: a following letter runs a keyed
   command directly; waiting about a second opens a navigable popup
   (``↑/↓``, ``enter``, ``escape``) listing every command alphabetically,
-  including commands without a single-letter shortcut.
+  including commands without a single-letter shortcut. Keyed letters also
+  work inside the popup. Shortcuts are configurable in ``ui.toml`` under
+  ``[commands]``: set a single letter to add/change one, or ``""`` to remove
+  it.

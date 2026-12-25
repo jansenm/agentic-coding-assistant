@@ -97,6 +97,65 @@ defmodule CodingAgent.UI.CommandsTest do
     assert keys == Enum.uniq(keys)
   end
 
+  describe "ctrl-x shortcut overrides" do
+    test "can assign, change and remove shortcuts" do
+      {commands, warnings} =
+        Commands.apply_key_overrides(%{
+          "new" => "n",
+          "about" => "p",
+          "sidebar" => "b"
+        })
+
+      assert warnings == []
+
+      keys = Map.new(commands, &{&1.name, &1.key})
+      assert keys["new"] == "n"
+      assert keys["about"] == "p"
+      assert keys["sidebar"] == "b"
+      assert keys["help"] == "h"
+
+      {commands, warnings} =
+        Commands.apply_key_overrides(%{"sidebar" => "", "about" => "p"})
+
+      assert warnings == []
+      keys = Map.new(commands, &{&1.name, &1.key})
+      assert keys["sidebar"] == nil
+      assert keys["about"] == "p"
+
+      menu = Menu.main_menu(%{"about" => "i"})
+      assert Enum.find(menu.items, &(&1.name == "about")).key == "i"
+
+      help =
+        Commands.help_lines(%{"about" => "i"})
+        |> CodingAgent.UI.Breeze.Dialog.normalize_lines()
+        |> Enum.map_join("\n", &CodingAgent.UI.Breeze.Dialog.line_text/1)
+
+      assert help =~ "/about"
+      assert help =~ "ctrl-x i"
+    end
+
+    test "rejects conflicting, duplicate and invalid overrides" do
+      {commands, warnings} = Commands.apply_key_overrides(%{"about" => "p"})
+      keys = Map.new(commands, &{&1.name, &1.key})
+      assert keys["about"] == nil
+      assert keys["sidebar"] == "p"
+      assert Enum.any?(warnings, &(&1 =~ "conflicts with sidebar"))
+
+      {commands, warnings} = Commands.apply_key_overrides(%{"new" => "z", "undo" => "z"})
+      keys = Map.new(commands, &{&1.name, &1.key})
+      assert keys["new"] == "z"
+      assert keys["undo"] == nil
+      assert Enum.any?(warnings, &(&1 =~ "duplicated"))
+
+      {commands, warnings} =
+        Commands.apply_key_overrides(%{"new" => "long", "nope" => "x"})
+
+      keys = Map.new(commands, &{&1.name, &1.key})
+      assert keys["new"] == nil
+      assert length(warnings) == 2
+    end
+  end
+
   test "every registry command action is owned by the TUI resolver" do
     # the TUI resolves each action through run_command_action/3; this
     # guards against a record whose action nothing handles

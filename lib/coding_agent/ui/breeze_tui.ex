@@ -65,6 +65,18 @@ defmodule CodingAgent.UI.BreezeTui do
     test_mode? = Keyword.get(opts, :test_mode, false) in [true, "true"]
     keymap = Keyword.get(opts, :keymap) || Keymap.load()
 
+    {command_keys, command_warnings} =
+      case Keyword.get(opts, :command_keys) do
+        %{} = overrides -> {overrides, []}
+        _ -> Commands.load_overrides()
+      end
+
+    command_note =
+      case command_warnings do
+        [] -> nil
+        warnings -> "· ui.toml [commands]: " <> Enum.join(warnings, "; ")
+      end
+
     {session_id, state, startup_picker_root} =
       case picker_start_root(opts, test_mode?) do
         {:ok, workspace_context, root} ->
@@ -119,6 +131,7 @@ defmodule CodingAgent.UI.BreezeTui do
       composer: "",
       keymap: keymap,
       send_spec: Keymap.spec(keymap, :send_input),
+      command_keys: command_keys,
       active_tool: nil,
       todos: Map.get(state, :todos, []),
       sidebar_visible?: Keyword.get(opts, :sidebar, true),
@@ -148,7 +161,7 @@ defmodule CodingAgent.UI.BreezeTui do
       menu_pending?: false,
       menu_timer: nil,
       menu_popup: nil,
-      note: nil,
+      note: command_note,
       tool_output_expanded?: false,
       debug_visible?: false,
       history: recall_from_state(state),
@@ -1184,7 +1197,7 @@ defmodule CodingAgent.UI.BreezeTui do
         menu_pending?: false,
         menu_timer: nil,
         note: nil,
-        menu_popup: menu_popup()
+        menu_popup: menu_popup(term.assigns.command_keys)
       )
       |> focus_overlay()
 
@@ -1575,7 +1588,10 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp run_command(term, %{action: :help}, _args) do
     term
-    |> assign(overlay_lines: Commands.help_lines(), overlay_title_override: "help")
+    |> assign(
+      overlay_lines: Commands.help_lines(term.assigns.command_keys),
+      overlay_title_override: "help"
+    )
     |> focus_overlay()
   end
 
@@ -4640,7 +4656,7 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp open_command_popup(term) do
-    popup = %{query: "", matches: Commands.filter(""), index: 0}
+    popup = %{query: "", matches: Commands.filter("", term.assigns.command_keys), index: 0}
 
     term
     |> assign(composer: "", command_popup: popup)
@@ -4679,7 +4695,14 @@ defmodule CodingAgent.UI.BreezeTui do
 
       backspace_key?(key) ->
         query = String.slice(popup.query, 0..-2//1)
-        popup = %{popup | query: query, matches: Commands.filter(query), index: 0}
+
+        popup = %{
+          popup
+          | query: query,
+            matches: Commands.filter(query, term.assigns.command_keys),
+            index: 0
+        }
+
         {:noreply, assign(term, command_popup: popup)}
 
       true ->
@@ -4689,7 +4712,14 @@ defmodule CodingAgent.UI.BreezeTui do
 
           text ->
             query = popup.query <> text
-            popup = %{popup | query: query, matches: Commands.filter(query), index: 0}
+
+            popup = %{
+              popup
+              | query: query,
+                matches: Commands.filter(query, term.assigns.command_keys),
+                index: 0
+            }
+
             {:noreply, assign(term, command_popup: popup)}
         end
     end
@@ -6534,7 +6564,7 @@ defmodule CodingAgent.UI.BreezeTui do
       {:noreply, term}
     else
       with letter when is_binary(letter) <- menu_letter(key),
-           %{} = item <- Menu.resolve(Menu.main_menu(), letter) do
+           %{} = item <- Menu.resolve(Menu.main_menu(term.assigns.command_keys), letter) do
         run_menu_item(term, item)
       else
         _ -> {:noreply, term}
@@ -6589,8 +6619,8 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp menu_letter(_key), do: nil
 
-  defp menu_popup do
-    menu = Menu.main_menu()
+  defp menu_popup(command_keys) do
+    menu = Menu.main_menu(command_keys)
     title = String.trim(menu.title) <> " · esc=cancel"
     %{id: menu.id, title: title, items: menu.items, index: 0}
   end

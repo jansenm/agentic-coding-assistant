@@ -96,7 +96,10 @@ every registry command alphabetically (keyed records first on the key
 column, unkeyed records still navigable with arrows/Enter); only the
 instant one-letter path requires a key. This keeps newer commands such
 as ``/workspace-new`` discoverable in the menu instead of silently
-missing.
+missing. Amendment 2026-12-25: fast-path letters are configurable through
+``ui.toml [commands]`` (a single letter adds/changes one, ``""`` removes
+it; colliding overrides are rejected with a warning), and assigned letters
+work inside the popup as well as during the prefix window.
 
 **5. The reference page is generated-checked against the registry.**
 ``docs/source/reference/commands.rst`` lists the commands; a drift test

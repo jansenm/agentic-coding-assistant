@@ -1451,6 +1451,33 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.focused(session) == "composer"
   end
 
+  test "configured ctrl-x shortcuts apply to the menu and removed keys are unbound" do
+    {session, _sid} =
+      start_breeze(command_keys: %{"about" => "i", "sidebar" => ""})
+
+    Breeze.Test.render_text!(session)
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, %{"key" => "x", "ctrlKey" => true})
+    {ref, _timer} = Breeze.Test.metadata(session).assigns.menu_timer
+    assert {:noreply, _} = Breeze.Test.info(session, {:__menu_timeout__, ref})
+
+    popup = Breeze.Test.metadata(session).assigns.menu_popup
+    keys = Map.new(popup.items, &{&1.name, &1.key})
+    assert keys["about"] == "i"
+    assert keys["sidebar"] == nil
+    assert keys["help"] == "h"
+
+    # removed sidebar key no longer triggers from the popup
+    assert {:noreply, _, _} = Breeze.Test.input(session, "p")
+    assert Breeze.Test.metadata(session).assigns.menu_popup != nil
+    assert Breeze.Test.metadata(session).assigns.sidebar_visible? == true
+
+    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "i")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.menu_popup == nil
+    assert meta.overlay_title_override == "about"
+  end
+
   test "palettes render in the transcript area with width-fitted text" do
     {session, _sid} = start_breeze()
     Breeze.Test.render_text!(session)

@@ -47,9 +47,9 @@ defmodule CodingAgent.UI.Menu do
   @popup_actions [:switch_session, :switch_model, :subagents]
 
   @doc "The command table, projected to menu items (ADR 034)."
-  @spec commands() :: [item()]
-  def commands do
-    Enum.map(Commands.menu_commands(), fn c ->
+  @spec commands(map()) :: [item()]
+  def commands(overrides \\ %{}) do
+    Enum.map(Commands.menu_commands(overrides), fn c ->
       %{
         action: c.action,
         name: c.name,
@@ -62,12 +62,12 @@ defmodule CodingAgent.UI.Menu do
   end
 
   @doc "The menu definition the prefix chord opens."
-  @spec main_menu() :: t()
-  def main_menu do
+  @spec main_menu(map()) :: t()
+  def main_menu(overrides \\ %{}) do
     %{
       id: :main,
       title: " commands  (arrows/enter=run, letter=fast path)",
-      items: Enum.filter(commands(), &(&1.menu == :main))
+      items: Enum.filter(commands(overrides), &(&1.menu == :main))
     }
   end
 

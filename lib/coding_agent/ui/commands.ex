@@ -58,9 +58,17 @@ defmodule CodingAgent.UI.Commands do
 
   @usage_width 18
 
-  @doc "Every command, in presentation order."
-  @spec all() :: [t()]
-  def all do
+  @doc """
+  Every command, in presentation order, with optional ctrl-x shortcut
+  overrides applied (`command name => single letter | ""`).
+  """
+  @spec all(map()) :: [t()]
+  def all(overrides \\ %{}) do
+    {commands, _warnings} = apply_key_overrides(overrides)
+    commands
+  end
+
+  defp default_commands do
     [
       cmd("help", "show all commands", "/help", :help, key: "h", category: "General"),
       cmd("new", "start a fresh session", "/new", :new_session, category: "Sessions"),
@@ -237,6 +245,142 @@ defmodule CodingAgent.UI.Commands do
     ]
   end
 
+  @doc """
+  Reads `ui.toml [commands]` shortcut overrides.
+
+  Returns `{overrides, warnings}` where `overrides` maps a command name to a
+  single lowercase letter or `nil` (empty string removes the shortcut).
+  Invalid entries are ignored with a warning.
+  """
+  @spec load_overrides() :: {%{optional(String.t()) => String.t() | nil}, [String.t()]}
+  def load_overrides do
+    raw =
+      case CodingAgent.Core.UserConfig.load_safe(nil) do
+        {:ok, cfg} -> Map.get(cfg.ui, "commands", %{})
+        {:error, _reason} -> %{}
+      end
+
+    if is_map(raw) do
+      validate_overrides(raw, default_commands())
+    else
+      {%{}, ["ui.toml [commands] must be a table"]}
+    end
+  end
+
+  @doc """
+  Applies shortcut overrides to the registry and returns `{commands, warnings}`.
+
+  Assigning/changing a key is rejected when it collides with another
+  command's effective key; remove or reassign the other command in the same
+  config first. Empty string removes a shortcut.
+  """
+  @spec apply_key_overrides(map()) :: {[t()], [String.t()]}
+  def apply_key_overrides(overrides) when is_map(overrides) do
+    commands = default_commands()
+    {explicit, warnings} = validate_overrides(overrides, commands)
+
+    # A key claimed by one explicit assignment conflicts if another command
+    # keeps the same key implicitly from its default.
+    {accepted, warnings} =
+      Enum.reduce(commands, {%{}, warnings}, fn command, {accepted, warns} ->
+        case Map.fetch(explicit, command.name) do
+          {:ok, nil} ->
+            {Map.put(accepted, command.name, nil), warns}
+
+          {:ok, key} when is_binary(key) ->
+            cond do
+              Enum.any?(accepted, fn {_name, other} -> other == key end) ->
+                {accepted,
+                 warns ++ ["shortcut #{inspect(key)} for #{command.name} is duplicated; ignored"]}
+
+              other_default_owner(commands, explicit, accepted, command.name, key) != nil ->
+                owner = other_default_owner(commands, explicit, accepted, command.name, key)
+
+                {accepted,
+                 warns ++
+                   [
+                     "shortcut #{inspect(key)} for #{command.name} conflicts with #{owner}; ignored"
+                   ]}
+
+              true ->
+                {Map.put(accepted, command.name, key), warns}
+            end
+
+          :error ->
+            {accepted, warns}
+        end
+      end)
+
+    effective =
+      Enum.map(commands, fn command ->
+        key =
+          cond do
+            Map.has_key?(accepted, command.name) -> Map.get(accepted, command.name)
+            true -> command.key
+          end
+
+        %{command | key: key}
+      end)
+
+    {effective, warnings}
+  end
+
+  defp validate_overrides(raw, commands) do
+    known = MapSet.new(commands, & &1.name)
+
+    Enum.reduce(raw, {%{}, []}, fn {raw_name, raw_value}, {acc, warnings} ->
+      name = to_string(raw_name)
+
+      cond do
+        not MapSet.member?(known, name) ->
+          {acc, warnings ++ ["unknown command #{inspect(name)} in [commands]"]}
+
+        is_nil(raw_value) ->
+          {Map.put(acc, name, nil), warnings}
+
+        is_binary(raw_value) ->
+          value = String.trim(raw_value)
+
+          cond do
+            value == "" ->
+              {Map.put(acc, name, nil), warnings}
+
+            Regex.match?(~r/^[A-Za-z]$/, value) ->
+              {Map.put(acc, name, String.downcase(value)), warnings}
+
+            true ->
+              {acc,
+               warnings ++ ["invalid shortcut #{inspect(raw_value)} for command #{name}; ignored"]}
+          end
+
+        true ->
+          {acc,
+           warnings ++ ["invalid shortcut #{inspect(raw_value)} for command #{name}; ignored"]}
+      end
+    end)
+  end
+
+  defp other_default_owner(commands, explicit, accepted, name, key) do
+    Enum.find_value(commands, fn other ->
+      cond do
+        other.name == name ->
+          nil
+
+        Map.has_key?(accepted, other.name) ->
+          nil
+
+        Map.has_key?(explicit, other.name) and Map.get(explicit, other.name) != key ->
+          nil
+
+        other.key == key ->
+          other.name
+
+        true ->
+          nil
+      end
+    end)
+  end
+
   defp cmd(name, summary, usage, action, opts) do
     %{
       name: name,
@@ -259,12 +403,12 @@ defmodule CodingAgent.UI.Commands do
   everything. Only the first token is matched by NAME, so ``/model qw``
   still offers ``model`` (the rest is its argument).
   """
-  @spec filter(String.t()) :: [t()]
-  def filter(query) do
+  @spec filter(String.t(), map()) :: [t()]
+  def filter(query, overrides \\ %{}) do
     q = query |> String.trim() |> String.downcase()
     name_token = q |> String.split(" ", parts: 2) |> hd()
 
-    all()
+    all(overrides)
     |> Enum.filter(fn c ->
       q == "" or String.starts_with?(c.name, name_token) or String.contains?(c.summary, q)
     end)
@@ -297,16 +441,16 @@ defmodule CodingAgent.UI.Commands do
   alphabetically by name. Records with a fast-path ``key`` stay reachable
   by letter; unkeyed records are navigable with arrows/Enter.
   """
-  @spec menu_commands() :: [t()]
-  def menu_commands, do: Enum.sort_by(all(), & &1.name)
+  @spec menu_commands(map()) :: [t()]
+  def menu_commands(overrides \\ %{}), do: Enum.sort_by(all(overrides), & &1.name)
 
   @doc """
   Commands grouped for ``/help``: registry order by category, sorted
   alphabetically inside each group.
   """
-  @spec categorized() :: [{String.t(), [t()]}]
-  def categorized do
-    grouped = Enum.group_by(all(), & &1.category)
+  @spec categorized(map()) :: [{String.t(), [t()]}]
+  def categorized(overrides \\ %{}) do
+    grouped = Enum.group_by(all(overrides), & &1.category)
 
     @category_order
     |> Enum.map(fn category ->
@@ -317,9 +461,9 @@ defmodule CodingAgent.UI.Commands do
   end
 
   @doc "The styled lines for ``/help``, grouped by category."
-  @spec help_lines() :: [Dialog.line()]
-  def help_lines do
-    categorized()
+  @spec help_lines(map()) :: [Dialog.line()]
+  def help_lines(overrides \\ %{}) do
+    categorized(overrides)
     |> Enum.with_index()
     |> Enum.flat_map(fn {{category, commands}, index} ->
       spacer = if index == 0, do: [], else: [Dialog.blank()]
