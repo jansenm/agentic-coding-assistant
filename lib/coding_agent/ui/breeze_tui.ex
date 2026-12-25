@@ -27,7 +27,7 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.Tools.{Escalation, ListFiles}
   alias CodingAgent.Core.Workspace
   alias CodingAgent.Core.Workspace.Review
-  alias CodingAgent.UI.Breeze.{ComposerImplicit, Sidebar, Transcript}
+  alias CodingAgent.UI.Breeze.{ComposerImplicit, Dialog, Sidebar, Transcript}
   alias CodingAgent.UI.{Commands, Display, Keymap, Menu, ProviderHealth, Stats, Tabs}
 
   # Esc confirmation windows: a lone Esc never stops or quits, a second
@@ -275,6 +275,18 @@ defmodule CodingAgent.UI.BreezeTui do
 
     assigns = Map.put(assigns, :overlay, overlay(assigns))
     overlay_hint_text = fit_overlay_text(overlay_hint(assigns), assigns)
+    overlay_width = overlay_text_width(assigns)
+
+    overlay_content_lines =
+      (Map.get(assigns, :overlay_lines) || overlay_lines(assigns))
+      |> Dialog.normalize_lines()
+      |> Enum.map(&Dialog.fit_line(&1, overlay_width))
+
+    overlay_footer_lines =
+      assigns
+      |> overlay_footer()
+      |> Dialog.footer_lines(overlay_width)
+      |> Enum.map(&Dialog.fit_line(&1, overlay_width))
 
     assigns =
       assign(assigns, %{
@@ -337,12 +349,15 @@ defmodule CodingAgent.UI.BreezeTui do
         stream_preview: stream_preview(assigns),
         debug_text: debug_text(assigns),
         overlay_title: fit_overlay_text(overlay_title(assigns), assigns),
-        overlay_lines:
-          (Map.get(assigns, :overlay_lines) || overlay_lines(assigns))
-          |> Enum.map(&fit_overlay_text(&1, assigns)),
+        overlay_lines: overlay_content_lines,
+        overlay_footer_lines: overlay_footer_lines,
         overlay_hint: overlay_hint_text,
         overlay_body_height:
-          max(transcript_height - 5 - if(overlay_hint_text == "", do: 0, else: 1), 1),
+          max(
+            transcript_height - 5 - if(overlay_hint_text == "", do: 0, else: 1) -
+              length(overlay_footer_lines),
+            1
+          ),
         overlay_in_transcript?: assigns.mode == :panel and assigns.overlay != nil,
         deck_overlay?: assigns.overlay != nil and assigns.mode != :panel
       })
@@ -374,8 +389,21 @@ defmodule CodingAgent.UI.BreezeTui do
                 id="overlay"
                 class={"width-full height-#{@overlay_body_height}"}
               >
-                <box :for={line <- @overlay_lines} class="width-full height-1 text-muted">{line}</box>
+                <box
+                  :for={line <- @overlay_lines}
+                  class={"inline width-full height-1 overflow-hidden #{Map.get(line, :class) || ""}"}
+                >
+                  <box :for={span <- line.spans} class={span.class || ""}>{span.text}</box>
+                </box>
               </.scroll>
+              <box :if={@overlay_footer_lines != []} class="width-full">
+                <box
+                  :for={line <- @overlay_footer_lines}
+                  class={"inline width-full height-1 overflow-hidden #{Map.get(line, :class) || ""}"}
+                >
+                  <box :for={span <- line.spans} class={span.class || ""}>{span.text}</box>
+                </box>
+              </box>
             </box>
             <.scroll
               :if={not @overlay_in_transcript?}
@@ -410,7 +438,20 @@ defmodule CodingAgent.UI.BreezeTui do
             >
               <box class="bold text-warning">{@overlay_title}</box>
               <box :if={@overlay_hint != ""} class="text-muted">{@overlay_hint}</box>
-              <box :for={line <- @overlay_lines} class="text-muted">{line}</box>
+              <box
+                :for={line <- @overlay_lines}
+                class={"inline width-full height-1 overflow-hidden #{Map.get(line, :class) || ""}"}
+              >
+                <box :for={span <- line.spans} class={span.class || ""}>{span.text}</box>
+              </box>
+              <box :if={@overlay_footer_lines != []} class="width-full">
+                <box
+                  :for={line <- @overlay_footer_lines}
+                  class={"inline width-full height-1 overflow-hidden #{Map.get(line, :class) || ""}"}
+                >
+                  <box :for={span <- line.spans} class={span.class || ""}>{span.text}</box>
+                </box>
+              </box>
             </box>
             <box class="inline width-full height-1 overflow-hidden">
               <box class={if @status == :interrupted or @status == :error do
@@ -7141,11 +7182,24 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_list_rows(assigns, reserved) do
+    footer_rows = length(overlay_footer_rows(assigns))
+
     case Map.get(assigns, :mode) do
-      :panel -> max(panel_transcript_height(assigns) - 6 - reserved, 1)
-      _ -> max(7 - reserved, 1)
+      :panel -> max(panel_transcript_height(assigns) - 6 - reserved - footer_rows, 1)
+      _ -> max(7 - reserved - footer_rows, 1)
     end
   end
+
+  defp overlay_footer_rows(assigns) do
+    width = overlay_text_width(assigns)
+
+    assigns
+    |> overlay_footer()
+    |> Dialog.footer_lines(width)
+    |> Enum.map(&Dialog.fit_line(&1, width))
+  end
+
+  defp overlay_footer(_assigns), do: []
 
   defp panel_transcript_height(assigns) do
     screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
