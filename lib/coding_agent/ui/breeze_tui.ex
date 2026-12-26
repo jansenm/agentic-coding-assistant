@@ -231,7 +231,11 @@ defmodule CodingAgent.UI.BreezeTui do
       end
     end
 
-    {:ok, maybe_check_provider_health(term)}
+    # A view can mount onto a session whose turn is already in flight (attach,
+    # resume, a tab switch): the status line then shows a spinner from the
+    # first frame, so the timer has to be armed here too — otherwise that
+    # glyph never moves.
+    {:ok, term |> ensure_spin_timer() |> maybe_check_provider_health()}
   end
 
   # Start a per-view Task.Supervisor linked to this view process. A link to
@@ -857,7 +861,8 @@ defmodule CodingAgent.UI.BreezeTui do
     {:noreply,
      term
      |> touch()
-     |> assign(active_tool: name, tool_started_at: now_ms())}
+     |> assign(active_tool: name, tool_started_at: now_ms())
+     |> ensure_spin_timer()}
   end
 
   def handle_info({:agent, {:tool_executed, name, content, _args}}, term) do
@@ -1005,13 +1010,13 @@ defmodule CodingAgent.UI.BreezeTui do
 
   def handle_info({:agent, {:status_changed, status}}, term) do
     term = assign(term, status: status)
-    term = if busy_status?(status), do: ensure_spin_timer(term), else: cancel_spin_timer(term)
+    term = if spinning?(term.assigns), do: ensure_spin_timer(term), else: cancel_spin_timer(term)
     {:noreply, term}
   end
 
   def handle_info({:agent, {:status_changed, status, _detail}}, term) do
     term = assign(term, status: status)
-    term = if busy_status?(status), do: ensure_spin_timer(term), else: cancel_spin_timer(term)
+    term = if spinning?(term.assigns), do: ensure_spin_timer(term), else: cancel_spin_timer(term)
     {:noreply, term}
   end
 
@@ -1175,7 +1180,7 @@ defmodule CodingAgent.UI.BreezeTui do
         spin_frame: rem(Map.get(term.assigns, :spin_frame, 0) + 1, length(@spinner_frames))
       )
 
-    term = if busy_status?(term.assigns.status), do: ensure_spin_timer(term), else: term
+    term = ensure_spin_timer(term)
     {:noreply, term}
   end
 
@@ -6238,6 +6243,7 @@ defmodule CodingAgent.UI.BreezeTui do
         term
       end
       |> focus_composer()
+      |> ensure_spin_timer()
 
     maybe_check_provider_health(term)
   end
@@ -6993,7 +6999,7 @@ defmodule CodingAgent.UI.BreezeTui do
       end)
 
     if term.assigns.test_mode? do
-      term |> assign(pending: [], status: :running) |> focus_composer()
+      term |> assign(pending: [], status: :running) |> ensure_spin_timer() |> focus_composer()
     else
       parent = self()
       session_id = term.assigns.session_id
@@ -7004,6 +7010,7 @@ defmodule CodingAgent.UI.BreezeTui do
         send(parent, {:__decided__, result})
       end)
       |> assign(pending: [], status: :running)
+      |> ensure_spin_timer()
       |> focus_composer()
     end
   end
@@ -7039,7 +7046,10 @@ defmodule CodingAgent.UI.BreezeTui do
         end)
       end
 
-    term |> assign(budget_prompt: nil, status: :running) |> focus_composer()
+    term
+    |> assign(budget_prompt: nil, status: :running)
+    |> ensure_spin_timer()
+    |> focus_composer()
   end
 
   defp budget_decision(term, _decision), do: term
@@ -7065,7 +7075,7 @@ defmodule CodingAgent.UI.BreezeTui do
         end)
       end
 
-    term |> assign(doom_prompt: nil, status: :running) |> focus_composer()
+    term |> assign(doom_prompt: nil, status: :running) |> ensure_spin_timer() |> focus_composer()
   end
 
   defp doom_decision(term, _decision), do: term
@@ -7252,6 +7262,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
     term
     |> assign(question_prompt: nil, question_state: nil, status: :running)
+    |> ensure_spin_timer()
     |> focus_composer()
   end
 
@@ -7642,6 +7653,16 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp busy_status?(status), do: status in [:running, :streaming, :interrupting]
 
+  # The status line draws a spinner whenever the session is busy OR a tool is
+  # running (`status_label/1` says "running <tool>" for both). The TIMER must
+  # follow the same predicate — it used to hang off `busy_status?/1` alone,
+  # so any path that reached a non-busy status while `active_tool` was set (a
+  # tab switch, an attach to a session whose turn was already in flight)
+  # painted one frozen glyph and never animated it.
+  defp spinning?(assigns) do
+    busy_status?(Map.get(assigns, :status)) or is_binary(Map.get(assigns, :active_tool))
+  end
+
   # One-shot timers. Four of them (the menu timeout, the spinner, the
   # coalesced stream render and the entry-cache refresh) keep a `{ref, timer}`
   # in an assign and differ only in the message, the delay and whether a timer
@@ -7683,7 +7704,7 @@ defmodule CodingAgent.UI.BreezeTui do
   defp cancel_stream_render(term), do: cancel_timer(term, :stream_render_timer)
 
   defp ensure_spin_timer(term) do
-    if busy_status?(term.assigns.status),
+    if spinning?(term.assigns),
       do: arm_timer(term, :spin_timer, &{:__spin_tick__, &1}, @spin_ms, :once),
       else: term
   end
@@ -8025,7 +8046,7 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp elapsed_seconds(assigns) do
-    if busy_status?(assigns.status) do
+    if spinning?(assigns) do
       now = now_ms()
 
       cond do

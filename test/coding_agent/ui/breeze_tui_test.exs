@@ -985,6 +985,36 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert Breeze.Test.render_text!(session) =~ "↑ 10 lines (alt-end=tail)"
   end
 
+  test "approving a parked tool keeps the spinner animating" do
+    # The gate parks the turn (:interrupted), which cancels the band. The
+    # approval flips the VIEW to :running locally — the session does not
+    # broadcast that — so the timer has to be re-armed on this path, or the
+    # status line shows a spinner that never moves (owner report: "sometimes
+    # it stands still").
+    runner = fn state ->
+      Process.sleep(2_000)
+      {state, {:ok, state}}
+    end
+
+    {session, sid} = start_breeze(test_mode: false, turn_runner: runner)
+    Breeze.Test.render_text!(session)
+
+    pending = [%{id: "call-1", name: "shell", args: %{"command" => "ls"}}]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:status_changed, :interrupted, pending}})
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status == :interrupted
+    assert meta.spin_timer == nil
+
+    assert {:noreply, _, _} = Breeze.Test.input(session, "y")
+
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.status == :running
+    assert meta.spin_timer != nil, "the spinner must be armed again after an approval"
+  end
+
   test "Alt+Up/Down scroll line by line and Alt+Home/End jump to top and tail" do
     {session, sid} = start_breeze()
     Breeze.Test.render_text!(session)
