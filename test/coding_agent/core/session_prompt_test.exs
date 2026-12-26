@@ -159,6 +159,18 @@ defmodule CodingAgent.Core.Session.PromptTest do
     test "an unknown family falls back to the default file" do
       assert Prompt.framework("ollama:qwen3") == Prompt.framework(nil)
     end
+
+    test "both families push acting once enough context is present, not re-checking" do
+      for model <- ["ollama:qwen3", "anthropic:claude-sonnet-4"] do
+        prompt = Prompt.framework(model)
+
+        assert prompt =~ "Stop exploring once you have enough context to act"
+        assert prompt =~ "re-run only what the change could have affected"
+        assert prompt =~ "read more only if the edit fails"
+        refute prompt =~ "Read the full file before editing it"
+        refute prompt =~ "Search the codebase to understand the task"
+      end
+    end
   end
 
   describe "base/3" do

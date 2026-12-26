@@ -164,6 +164,15 @@ defmodule CodingAgent.Core.AgentTest do
       assert "compaction" in names
     end
 
+    test "the build definition pushes direct action instead of repeated checking" do
+      {:ok, agents} = Agent.load(nil)
+      build = Enum.find(agents, &(&1.name == "build"))
+
+      assert build.prompt =~ "Stop exploring once you have enough"
+      assert build.prompt =~ "instead of repeating them"
+      refute build.prompt =~ "look it up in the code"
+    end
+
     test "compaction is an internal agent: neither selectable nor delegatable (ADR 044)" do
       {:ok, agents} = Agent.load(nil)
       compaction = Enum.find(agents, &(&1.name == "compaction"))
