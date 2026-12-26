@@ -8,10 +8,13 @@ SPDX-License-Identifier: MPL-2.0
 An agentic coding assistant for Elixir/BEAM — trustworthy, lightweight,
 compilable from source, terminal-first.
 
-Status: **phase 6 in progress**. Phases 1–5 are done; the agent work has
-started (definitions + build/plan, ADR 017–019), the subagent seam and tabs
-have shipped (6a/6b, ADR 017/018), and **6c (the specialist matrix)** plus
-**phase 7 (extensibility)** are open. The dogfood milestone was met. The
+Status: **phase 6 in progress, phase 7 open**. Phases 1–5 are done; the
+agent work has started (definitions + build/plan, ADR 017–019), the subagent
+seam and tabs have shipped (6a/6b, ADR 017/018), and **6c (the specialist
+matrix)** is open. The workspace/Gitspace track (ADR 049–055), the server and
+session index (ADR 057–060) and the Breeze migration (ADR 056) landed on
+`feature/workspace-integration` and are merged to `devel` together with it;
+"Later" below reflects what is still open. The dogfood milestone was met. The
 architecture and technology decisions are recorded as ADRs in
 [docs/source/decisions/](docs/source/decisions/index.rst); the readable
 stack overview lives in
@@ -131,10 +134,30 @@ ADRs and commits.
      Reachable-out-of-the-box since the built-in `explore` and the
      `subagent_model` knob (ADR 017 Amendment + ADR 042).
    - **6c. Matrix / orchestration** — vertical and horizontal
-     specialists, cross-repo atomicity (needs its own ADR).
+     specialists, cross-repo atomicity (needs its own ADR). The
+     cross-repo half now has its foundation: a session binds to a
+     workspace of repo sandboxes (ADR 049–051), moves and forks across
+     workspaces are checked (ADR 053), and a cross-project change is a
+     reviewed Markdown handoff (ADR 054) rather than a copy.
 7. **Extensibility** — skills as per-specialist knowledge packages;
    ACP/MCP client so external tools arrive through the permission
    system like any other tool.
+
+Phases that were not on this list when it was written, and shipped anyway
+(each with its ADRs; the summaries are one line per area):
+
+- **Workspace, sandbox and context** — the workspace is the visible unit of
+  work, a collection of repo sandboxes; tools address a repo explicitly,
+  checkpoints are per sandbox, and move/fork/handoff are checked operations
+  (ADR 049–055). Gitspace stays a separate project: it resolves the
+  workspace manifest and env on the host and hands them over (ADR 052).
+- **Server and persistent sessions** — sessions live in the service, not in
+  the client: a session index, control API, event subscriptions, a node
+  transport with start/stop/connect/reconnect, rehydration after a restart,
+  and multiple clients on one session (ADR 057–060).
+- **Breeze** — Breeze/Termite/BackBreeze replace ExRatatui as the only TUI
+  stack, and the release (`mix release`, ERTS included) replaces Burrito
+  (ADR 056).
 
 ## Later ("one day")
 
@@ -197,14 +220,16 @@ TUI wish-list (user's own list, keyboard-first, from the live sessions):
 
 - **Navigator**: Go To Questions / Go To Blocks popup (ctrl-g style,
   block-jump with pageup/pgdn, question -> blocks browser). Called
-  the highest-value piece for keyboard work; placement math exists
-  (block_at_row/2).
+  the highest-value piece for keyboard work. `block_at_row/2` went with
+  `ui/tui.ex`; the anchor today is `Breeze.Transcript.viewport/4`, which
+  returns `{entry, top, height}` per visible entry.
 - **Frame-scrolling artifacts** (user will fix personally when
   learning the code — not a stopper): scrolling with the frames
   around user input / tool call boxes still glitches.
-- **Approval-arg editing** in the TUI dialog (currently an on-screen
-  'arrives later' notice; e is reserved). Leftover from the phase-5
-  approval work.
+- **Approval-arg editing** in the TUI dialog — still open, and now a dead
+  end rather than a notice: `decide_pending(term, :edit)` writes "arg editing
+  is not migrated to Breeze yet — use n to reject". Leftover from the
+  phase-5 approval work.
 - **`reasoning_effort` config knob surfaced in the sidebar** ✅ (ADR 029):
   `Config.reasoning_effort/1` resolves the layered value into req_llm's
   canonical atom, `wire_request/2` puts it on every request, and the
