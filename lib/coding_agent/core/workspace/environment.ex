@@ -21,6 +21,12 @@ defmodule CodingAgent.Core.Workspace.Environment do
   Plain single-directory fallback workspaces (not backed by Gitspace) are
   not resolved here and keep the start process environment unchanged. For a
   Gitspace workspace a resolver failure fails closed.
+
+  Gitspace reports a key with `source: "process"` when only its own process
+  environment defines it — release variables such as `RELEASE_*`/`ROOTDIR`
+  that belong to the gitspace server. Those entries are dropped here: the
+  agent's children must see the workspace environment, not the environment of
+  the process that happened to serve the request.
   """
 
   alias CodingAgent.Core.Workspace
@@ -225,6 +231,7 @@ defmodule CodingAgent.Core.Workspace.Environment do
         Enum.reduce_while(list, {:ok, %{}}, fn entry, {:ok, acc} ->
           case env_entry(entry) do
             {:ok, key, value} -> {:cont, {:ok, Map.put(acc, key, value)}}
+            :skip -> {:cont, {:ok, acc}}
             :error -> {:halt, {:error, :invalid_gitspace_env_entry}}
           end
         end)
@@ -233,6 +240,13 @@ defmodule CodingAgent.Core.Workspace.Environment do
         {:error, :invalid_gitspace_env_payload}
     end
   end
+
+  # Gitspace ships a key with `source: "process"` when only its own process
+  # environment knows it. Those values belong to the gitspace server (release
+  # variables such as `RELEASE_*`/`ROOTDIR`), not to the workspace, so they are
+  # dropped instead of inherited by the agent's children.
+  defp env_entry(%{"source" => "process"}), do: :skip
+  defp env_entry(%{source: "process"}), do: :skip
 
   defp env_entry(%{"key" => key, "value" => value})
        when is_binary(key) and is_binary(value),

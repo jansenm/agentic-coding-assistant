@@ -97,6 +97,39 @@ defmodule CodingAgent.Core.WorkspaceEnvironmentTest do
              )
   end
 
+  test "entries gitspace reports from its own process env are not inherited", %{
+    workspace: workspace,
+    sandboxes: sandboxes
+  } do
+    runner = fn target, _env, _cwd ->
+      {:ok,
+       %{
+         "ok" => true,
+         "data" => %{
+           "entries" => [
+             %{"key" => "WS_MEMBER", "value" => target, "source" => "workspace .env"},
+             %{"key" => "RELEASE_ROOT", "value" => "/opt/my_app", "source" => "process"},
+             %{"key" => "ROOTDIR", "value" => "/opt/my_app", "source" => "process"},
+             %{"key" => "GITSPACE_MEMBER", "value" => target, "source" => "gitspace"}
+           ]
+         }
+       }}
+    end
+
+    assert {:ok, env} =
+             Environment.resolve_for_workspace(workspace, sandboxes, gitspace_env_runner: runner)
+
+    assert env["alpha"] == %{
+             "WS_MEMBER" => "demo@topic:alpha",
+             "GITSPACE_MEMBER" => "demo@topic:alpha"
+           }
+
+    assert env["beta"] == %{
+             "WS_MEMBER" => "demo@topic:beta",
+             "GITSPACE_MEMBER" => "demo@topic:beta"
+           }
+  end
+
   test "create_session with a direct Gitspace Workspace resolves runtime env", %{
     workspace: workspace,
     sandboxes: sandboxes
