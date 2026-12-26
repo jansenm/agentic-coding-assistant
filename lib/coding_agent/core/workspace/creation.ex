@@ -48,7 +48,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
 
     @type t :: %__MODULE__{
             repo: String.t() | nil,
-            remote: String.t() | nil,
+            remote_key: String.t() | nil,
             name: String.t() | nil,
             ownership: String.t() | nil,
             branch: String.t() | nil,
@@ -61,7 +61,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
           }
 
     defstruct repo: nil,
-              remote: nil,
+              remote_key: nil,
               name: nil,
               ownership: nil,
               branch: nil,
@@ -335,7 +335,7 @@ defmodule CodingAgent.Core.Workspace.Creation do
     %{
       name: name,
       repo: repo,
-      remote_key: member.remote || repo,
+      remote_key: member.remote_key || repo,
       ownership: ownership,
       role: member.role,
       rel_path: if(ownership == "owned", do: Path.relative_to(path, root), else: nil),
@@ -660,7 +660,10 @@ defmodule CodingAgent.Core.Workspace.Creation do
   defp normalize_member(member) do
     %Member{
       repo: fetch(member, :repo),
-      remote: fetch(member, :remote),
+      # `remote_key` is the repository identity; gitspace used to spell it
+      # `remote`, which reads like a URL. Accept both until no old gitspace
+      # is in play.
+      remote_key: fetch(member, :remote_key) || fetch(member, :remote),
       name: fetch(member, :name),
       ownership: fetch(member, :ownership),
       branch: fetch(member, :branch),

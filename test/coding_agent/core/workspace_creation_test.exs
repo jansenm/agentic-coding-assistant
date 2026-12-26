@@ -329,7 +329,7 @@ defmodule CodingAgent.Core.WorkspaceCreationTest do
       members: [
         %Creation.Member{
           repo: "api",
-          remote: "github.com/example/api",
+          remote_key: "github.com/example/api",
           name: "api",
           ownership: "owned",
           branch: "feature/x",
@@ -340,7 +340,7 @@ defmodule CodingAgent.Core.WorkspaceCreationTest do
         },
         %Creation.Member{
           repo: "web",
-          remote: "github.com/example/web",
+          remote_key: "github.com/example/web",
           name: "web",
           ownership: "owned",
           branch: "feature/x",

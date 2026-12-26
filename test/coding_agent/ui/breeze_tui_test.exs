@@ -100,7 +100,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
         %{
           "repo" => repo,
-          "remote" => "example.test/#{repo}",
+          "remote_key" => "example.test/#{repo}",
           "name" => repo,
           "ownership" => "owned",
           "branch" => branch,
