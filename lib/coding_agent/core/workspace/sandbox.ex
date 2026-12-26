@@ -28,6 +28,7 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
           repo: String.t() | nil,
           member: String.t() | nil,
           name: String.t() | nil,
+          remote_key: String.t() | nil,
           root: String.t() | nil,
           ownership: String.t(),
           role: String.t() | nil,
@@ -48,6 +49,7 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
             repo: nil,
             member: nil,
             name: nil,
+            remote_key: nil,
             root: nil,
             ownership: "owned",
             role: nil,
@@ -94,6 +96,7 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
       repo: Map.get(fields, :repo),
       member: Map.get(fields, :member),
       name: Map.get(fields, :name),
+      remote_key: Map.get(fields, :remote_key) || Map.get(fields, :remote),
       root: expand_root(Map.get(fields, :root)),
       ownership: Map.get(fields, :ownership) || "owned",
       role: Map.get(fields, :role),
@@ -134,6 +137,8 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
           repo: repo,
           member: repo,
           name: repo,
+          # no remote_key: a legacy single-directory root has no identity
+          # beyond its path, and a made-up one would collide across checkouts.
           root: root,
           ownership: "owned"
         ],
@@ -162,6 +167,11 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
           repo: get.(:repo),
           member: get.(:member) || name,
           name: name,
+          # Gitspace's member field: the repository IDENTITY
+          # ("github.com/jansenm/gitspace"), not a URL and not the local
+          # name. Grants and the prompt key on it, so a fork (a new topic
+          # over the same repos) needs no re-approval.
+          remote_key: get.(:remote_key) || get.(:remote),
           root: root,
           ownership: get.(:ownership) || "owned",
           role: get.(:role),

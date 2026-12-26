@@ -136,6 +136,9 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
 
       assert alpha.id == "alpha"
       assert alpha.repo == "demo-repo"
+      # the repository IDENTITY travels with the member: grants and the
+      # prompt key on it, so a fork over the same repos needs no re-approval
+      assert alpha.remote_key == "github.com/example/demo"
       assert alpha.ownership == "owned"
       assert alpha.role == "implementation"
       assert alpha.branch == "feature/x"
@@ -147,6 +150,7 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
 
       assert beta.id == "beta"
       assert beta.repo == "other-repo"
+      assert beta.remote_key == "github.com/example/other"
       assert beta.ownership == "borrowed"
       assert Sandbox.read_only?(beta)
     end
