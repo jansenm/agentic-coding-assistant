@@ -78,6 +78,27 @@ rw = [
 ro = []
 hide = []
 
+# The environment a confined child starts with is CONSTRUCTED, not
+# inherited from the process that runs the harness. The base is fixed:
+#
+#   HOME USER LOGNAME SHELL TERM TZ LANG LANGUAGE LC_*  (as set on the host)
+#   PATH   = "/usr/local/bin:/usr/bin:/bin"
+#   TMPDIR = "/tmp"          (the session scratch is bound there)
+#   SSH_AUTH_SOCK GPG_TTY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+#                             (copied only when the host has them)
+#
+# Add what a build in your tree needs. Like `rw`, this table is honoured
+# only from this shipped file and ~/.config/coding-agent/config.toml —
+# never from a project's .coding-agent/config.toml. A value may name a
+# base fact: `${HOME}` and the names above (plus any `LC_*`) expand against
+# the base, and `~` expands against HOME. An unknown `${NAME}` is a
+# startup error, never an empty value.
+#
+#   [sandbox.env]
+#   CARGO_HOME = "~/.cargo"
+#   LANG       = "${LANG}"
+#   TZ         = "${TZ}"
+
 # Per-turn tool-round budget (ADR 025). A "round" is one assistant
 # response containing tool calls; the counter resets with each new user
 # prompt. At the budget the interactive TUI ASKS whether to continue

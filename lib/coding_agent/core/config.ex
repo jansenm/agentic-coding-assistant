@@ -65,10 +65,21 @@ defmodule CodingAgent.Core.Config do
           layers: %{String.t() => [map()]},
           providers: %{String.t() => term()},
           mounts: Mounts.t(),
+          env_defaults: %{String.t() => String.t()},
           agents: {:ok, [Agent.t()]} | {:error, [String.t()]}
         }
 
-  defstruct [:root, :config, :ui, :permissions, :layers, :providers, :mounts, :agents]
+  defstruct [
+    :root,
+    :config,
+    :ui,
+    :permissions,
+    :layers,
+    :providers,
+    :mounts,
+    :env_defaults,
+    :agents
+  ]
 
   @doc """
   Reads the layered file configuration for a workspace context (`nil`:
@@ -94,6 +105,9 @@ defmodule CodingAgent.Core.Config do
       # `rw` may only come from shipped + global, never the project layers
       # (ADR 015 non-elevation) — hence the per-layer view.
       mounts: Mounts.resolve(Map.get(layers, "config", [])),
+      # the same non-elevation rule for the child environment a sandbox
+      # runs with: a checked-out repository must not widen its own env.
+      env_defaults: CodingAgent.Core.Sandbox.Env.from_layers(Map.get(layers, "config", [])),
       agents: Agent.load(workspace, sandbox)
     }
   end
