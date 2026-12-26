@@ -215,7 +215,7 @@ defmodule CodingAgent.UI.BreezeTui do
       else
         term =
           if is_binary(session_id) and session_id != "",
-            do: maybe_seed_history(term, session_id, mode),
+            do: seed_history_after_switch(term, session_id),
             else: term
 
         Breeze.View.focus(term, initial_focus(assigns))
@@ -7595,30 +7595,6 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp ensure_entry_id(entry),
     do: Map.put(entry, :id, "entry-#{System.unique_integer([:positive])}")
-
-  defp maybe_seed_history(term, session_id, :panel) do
-    entries =
-      session_id
-      |> Store.display()
-      |> Enum.map(&seed_display_entry(&1, term))
-      |> Enum.reject(&is_nil/1)
-      |> Enum.map(&cache_entry_markdown(&1, term))
-
-    assign(term, entries: entries)
-  end
-
-  defp maybe_seed_history(term, session_id, :inline) do
-    if is_pid(Map.get(term, :server)) do
-      Enum.reduce(Store.display(session_id), term, fn row, acc ->
-        case seed_display_entry(row, term) do
-          nil -> acc
-          entry -> Breeze.View.append_scrollback(acc, Transcript.format_for_scrollback(entry))
-        end
-      end)
-    else
-      term
-    end
-  end
 
   defp seed_display_entry(row, term) do
     row
