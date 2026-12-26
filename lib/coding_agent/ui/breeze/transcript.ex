@@ -22,6 +22,7 @@ defmodule CodingAgent.UI.Breeze.Transcript do
   """
 
   alias BackBreeze.{TextLayout, TextSpan}
+  alias CodingAgent.UI.Display
 
   @type role :: :user | :assistant | :reasoning | :tool | :info | :summary | :handoff
   @type entry :: %{role: role(), text: String.t(), label: String.t() | nil}
@@ -105,7 +106,15 @@ defmodule CodingAgent.UI.Breeze.Transcript do
     }
   end
 
-  @spec from_display(map()) :: entry()
+  @doc """
+  A stored display row as a transcript entry.
+
+  `Store.display/1` returns maps (`%{kind:, text:, seq:, agent:, meta:}`) and
+  `Display.child_entries/1` returns tuples; both mean the same transcript
+  entry, so both arrive here and the two shapes are decided in one place
+  instead of once per caller.
+  """
+  @spec from_display(map() | Display.entry()) :: entry()
   def from_display(%{kind: kind, text: text} = row) do
     seq = Map.get(row, :seq)
     base = %{role: map_kind(kind), text: text, id: "display-#{seq}"}
@@ -120,8 +129,8 @@ defmodule CodingAgent.UI.Breeze.Transcript do
       :tool ->
         label =
           case Map.get(row, :meta) do
-            {:tool, name, _args} -> "tool · #{name}"
-            {:tool, name} -> "tool · #{name}"
+            {:tool, name, _args} -> tool_label(name)
+            {:tool, name} -> tool_label(name)
             _ -> "tool"
           end
 
@@ -133,6 +142,32 @@ defmodule CodingAgent.UI.Breeze.Transcript do
         base
     end
   end
+
+  def from_display({:user, text, agent}), do: %{role: :user, text: text, agent: agent}
+  def from_display({:assistant, text, agent}), do: %{role: :assistant, text: text, agent: agent}
+  def from_display({:info, text, agent}), do: %{role: :info, text: text, agent: agent}
+  def from_display({:user, text}), do: %{role: :user, text: text}
+  def from_display({:assistant, text}), do: %{role: :assistant, text: text}
+  def from_display({:reasoning, text}), do: %{role: :reasoning, text: text}
+  def from_display({:info, text}), do: %{role: :info, text: text}
+  def from_display({:summary, text}), do: %{role: :summary, text: text}
+
+  def from_display({:tool, id, name, content}),
+    do: %{
+      role: :tool,
+      id: id,
+      label: tool_label(name),
+      text: content,
+      content: content
+    }
+
+  # A shape neither the store nor the tab layer promises: keep it visible and
+  # recognisable instead of dropping the row.
+  def from_display(other), do: %{role: :info, text: inspect(other)}
+
+  @doc "The label a tool entry carries: `tool · <name>`."
+  @spec tool_label(String.t()) :: String.t()
+  def tool_label(name), do: "tool · #{name}"
 
   defp entry_label(:user, agent) when is_binary(agent) and agent != "",
     do: "you → #{agent}"

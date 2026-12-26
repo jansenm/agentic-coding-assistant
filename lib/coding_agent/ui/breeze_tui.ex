@@ -867,7 +867,7 @@ defmodule CodingAgent.UI.BreezeTui do
     entry = %{
       role: :tool,
       id: "tool-#{System.unique_integer([:positive])}",
-      label: "tool · #{name}",
+      label: Transcript.tool_label(name),
       text: tool_text(text, term.assigns.tool_output_expanded?),
       content: text
     }
@@ -5907,19 +5907,8 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp child_entry({:user, text, agent}), do: %{role: :user, text: text, agent: agent}
-  defp child_entry({:assistant, text, agent}), do: %{role: :assistant, text: text, agent: agent}
-  defp child_entry({:info, text, agent}), do: %{role: :info, text: text, agent: agent}
-  defp child_entry({:user, text}), do: %{role: :user, text: text}
-  defp child_entry({:assistant, text}), do: %{role: :assistant, text: text}
-  defp child_entry({:reasoning, text}), do: %{role: :reasoning, text: text}
-  defp child_entry({:info, text}), do: %{role: :info, text: text}
-  defp child_entry({:summary, text}), do: %{role: :summary, text: text}
-
-  defp child_entry({:tool, id, name, content}),
-    do: %{role: :tool, id: id, label: "tool · #{name}", text: content, content: content}
-
-  defp child_entry(other), do: %{role: :info, text: inspect(other)}
+  # A child transcript entry is a Display entry; Transcript owns the shape.
+  defp child_entry(entry), do: Transcript.from_display(entry)
 
   defp subagent_label(tabs, id) do
     case Map.get(tabs.subagents, id) do

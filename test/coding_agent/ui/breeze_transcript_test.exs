@@ -53,6 +53,41 @@ defmodule CodingAgent.UI.Breeze.TranscriptTest do
     end
   end
 
+  describe "from_display/1" do
+    test "a store row becomes a transcript entry with its seq as id" do
+      row = %{kind: :assistant, text: "hello", seq: 7, agent: "build"}
+
+      assert %{role: :assistant, text: "hello", id: "display-7", agent: "build"} =
+               Transcript.from_display(row)
+    end
+
+    test "a tool row is labelled after its meta and gets the tool id" do
+      entry =
+        Transcript.from_display(%{kind: :tool, text: "out", seq: 3, meta: {:tool, "shell"}})
+
+      assert %{role: :tool, id: "tool-display-3", label: "tool · shell"} = entry
+    end
+
+    test "a tool row without usable meta still gets a label" do
+      assert %{label: "tool"} =
+               Transcript.from_display(%{kind: :tool, text: "out", seq: 1, meta: :other})
+    end
+
+    test "child entries keep their agent attribution and tool content" do
+      assert Transcript.from_display({:user, "q", "build"}) ==
+               %{role: :user, text: "q", agent: "build"}
+
+      assert Transcript.from_display({:assistant, "a"}) == %{role: :assistant, text: "a"}
+
+      assert %{role: :tool, id: "t1", label: "tool · grep", text: "x", content: "x"} =
+               Transcript.from_display({:tool, "t1", "grep", "x"})
+    end
+
+    test "an unknown shape stays visible instead of being dropped" do
+      assert %{role: :info, text: ":unexpected"} = Transcript.from_display(:unexpected)
+    end
+  end
+
   describe "viewport" do
     test "empty transcript" do
       assert Transcript.viewport([], 5, 0, 80) == {0, []}
