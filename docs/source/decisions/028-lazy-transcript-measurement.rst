@@ -22,11 +22,12 @@ Transcript measurement: lazy, tail-first, not eager
    seconds**. The decision: measure lazily from the tail, only what a
    viewport needs. No schema change, no precomputation in the store.
 
-   **Implemented.** ``TranscriptView.viewport/5`` walks backwards from
-   the tail, measuring only until it covers the window, and returns
-   ``{clamped_offset, [{entry, pane_relative_top, height}]}`` —
+   **Implemented.** ``Breeze.Transcript.viewport/4`` (``TranscriptView.
+   viewport/5`` in the ratatui tree this decision was written in) walks
+   backwards from the tail, measuring only until it covers the window, and
+   returns ``{clamped_offset, [{entry, pane_relative_top, height}]}`` —
    pane-relative, so the renderer and the hit-test no longer compute an
-   absolute transcript total. ``TranscriptView.total_height/3`` stays as
+   absolute transcript total. ``Breeze.Transcript.total_height/3`` stays as
    the eager/test primitive: the render, clamp, hit-test and diagnostics
    paths stopped calling it (the diagnostics line reports the clamped
    offset, from the same lazy walk), so in the shipped tree its only
@@ -71,11 +72,13 @@ Transcript measurement: lazy, tail-first, not eager
 Context
 -------
 
-`Tui.transcript_widgets/2` calls `TranscriptView.total_height/3` every
-frame to clamp the scroll offset, and `TranscriptView.viewport/5` calls
-it a second time. `total_height` sums `height/3`, which **paints each
-widget into a headless terminal and scans the buffer** for the last
-non-blank row (`painted_height/2`). It is exact by construction — the
+`Tui.transcript_widgets/2` called `TranscriptView.total_height/3` every
+frame to clamp the scroll offset, and `TranscriptView.viewport/5` called
+it a second time. (Both modules went with the Breeze migration, ADR 056;
+the pair is `Breeze.Transcript.layout_entry/2` and `viewport/4` today.)
+`total_height` sums `height/3`, which **paints each widget into a headless
+terminal and scans the buffer** for the last non-blank row
+(`painted_height/2`). It is exact by construction — the
 measurement IS the render — but it is a NIF draw per widget.
 
 Measured on the live session `tui-5250` (1630 display rows, 2.2 MB of
