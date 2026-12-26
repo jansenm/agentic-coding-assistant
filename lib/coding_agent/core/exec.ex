@@ -97,9 +97,11 @@ defmodule CodingAgent.Core.Exec do
       from `head -c N` and the pipe close is the child's EOF (ADR 030,
       `write_file` as a confined `tee`). A stdin call runs in its own
       port owner; see `in_port_owner/1` for why.
-    * `:env` — environment overrides (`{name, value}` string pairs),
-      merged over the inherited environment. Used to neutralize
-      interactive tools (`GIT_EDITOR=true`; ADR 030 / review F7).
+    * `:env` — the last layer of the child environment (`{name, value}`
+      string pairs). The environment is CONSTRUCTED by
+      `CodingAgent.Core.Sandbox.Env`, not inherited; `:env` overrides the
+      profile's workspace values. Used to neutralize interactive tools
+      (`GIT_EDITOR=true`; ADR 030 / review F7).
     * `:truncate` — whether to cut output past `@max_bytes`, keeping head
       and tail (default `true`). A MACHINE consumer (the `fd` filename
       enumerator) passes `false`: the truncation banner is prose, not a
@@ -129,7 +131,6 @@ defmodule CodingAgent.Core.Exec do
 
   defp do_run(spec, cwd, secs, profile, opts) do
     stdin = Keyword.get(opts, :stdin)
-    env = exec_env(profile, Keyword.get(opts, :env, []))
     truncate? = Keyword.get(opts, :truncate, true)
     label = Keyword.get(opts, :label, "exec")
     max_output = Keyword.get(opts, :max_output, @max_raw_bytes)
@@ -141,9 +142,17 @@ defmodule CodingAgent.Core.Exec do
         data -> {:stdin, IO.iodata_length(data), spec}
       end
 
+    # The child environment is CONSTRUCTED (`Sandbox.Env`) and handed to the
+    # sandbox implementation, which clears the inherited one before exec.
+    # It cannot be done here: `Port.open` merges `:env` into what the child
+    # already inherits (only a `{key, false}` pair deletes a name), so the
+    # clearing has to happen below the port boundary.
+    profile =
+      Map.put(profile, :child_env, Sandbox.Env.compose(profile, Keyword.get(opts, :env, [])))
+
     case Sandbox.wrap(spec, profile) do
       {:ok, executable, argv} ->
-        port = open(executable, argv, cwd, env)
+        port = open(executable, argv, cwd)
 
         deliver_stdin(port, stdin)
 
@@ -214,29 +223,7 @@ defmodule CodingAgent.Core.Exec do
     end
   end
 
-  # Runtime workspace/dotenv values ride on the sandbox profile; explicit
-  # per-call overrides (agent_env git/pager neutralization) win over them.
-  defp exec_env(profile, overrides) do
-    profile_env =
-      case Map.get(profile, :env, %{}) do
-        %{} = map -> map
-        _ -> %{}
-      end
-
-    override_map =
-      case overrides do
-        %{} = map -> map
-        list when is_list(list) -> Map.new(list)
-        _ -> %{}
-      end
-
-    profile_env
-    |> Map.merge(override_map)
-    |> Enum.filter(fn {key, value} -> is_binary(key) and is_binary(value) end)
-    |> Enum.sort()
-  end
-
-  defp open(executable, argv, cwd, env) do
+  defp open(executable, argv, cwd) do
     options = [
       :binary,
       :exit_status,
@@ -246,13 +233,11 @@ defmodule CodingAgent.Core.Exec do
       {:cd, cwd}
     ]
 
-    options =
-      if env == [] do
-        options
-      else
-        options ++ [{:env, Enum.map(env, fn {k, v} -> {to_charlist(k), to_charlist(v)} end)}]
-      end
-
+    # No `:env` on purpose: `Port.open` MERGES it into the inherited
+    # environment (only `{key, false}` deletes a name), so an environment
+    # set here would always be "the server's environment plus ours". The
+    # sandbox clears it below this boundary instead (`Sandbox.wrap/2`
+    # receives the composed list in `:child_env`).
     Port.open({:spawn_executable, executable}, options)
   end
 

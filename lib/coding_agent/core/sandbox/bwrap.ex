@@ -23,6 +23,11 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
       today (ADR 015 decision 3);
     * `/tmp` is a tmpfs; the network is off (`--unshare-all`, no
       `--share-net`) unless the profile grants `network`;
+    * the environment is CONSTRUCTED, not inherited: `--clearenv` plus one
+      `--setenv` per variable, from `CodingAgent.Core.Sandbox.Env`. The
+      namespace starts empty, so a release's `RELEASE_*`/`ROOTDIR` cannot
+      reach a child; the composed list arrives as the profile's
+      `:child_env` (`Exec` puts it there);
     * resource caps (`ulimit -u`/`-f`/`-t`) are applied in the shell
       prelude (ADR 015 decision 4);
     * `--new-session` (TIOCSTI guard) and `--die-with-parent`.
@@ -251,6 +256,7 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
     # it here would re-open the very path `root_ro` closes. The narrower
     # grant wins (a read-only agent cannot change the repository, period).
     base ++
+      env_args(profile) ++
       scratch_args(profile) ++
       workspace_args(profile, root) ++
       rw_args(profile) ++
@@ -262,6 +268,24 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
       namespace_args(network) ++
       ["--new-session", "--die-with-parent", "--chdir", root] ++
       inner(spec)
+  end
+
+  # The child environment (see `CodingAgent.Core.Sandbox.Env`): the namespace
+  # starts EMPTY and every variable is set explicitly. It has to happen here
+  # rather than in `Port.open`'s `:env`, which only MERGES into the inherited
+  # environment — the server's `RELEASE_*`/`ROOTDIR` would survive and a child
+  # `mix` would look for the release bootfile.
+  #
+  # `--clearenv` even when the list is empty: an inherited environment is
+  # precisely what this profile must not have.
+  defp env_args(profile) do
+    env =
+      case Map.get(profile, :child_env) do
+        list when is_list(list) -> list
+        _ -> CodingAgent.Core.Sandbox.Env.compose(profile)
+      end
+
+    ["--clearenv" | Enum.flat_map(env, fn {key, value} -> ["--setenv", key, value] end)]
   end
 
   # The workspace root is visible READ-ONLY to every member sandbox; the
@@ -493,11 +517,13 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
   # namespace, so when bwrap is killed the whole namespace is torn down —
   # which also makes the Shell timeout kill reach descendants, better than
   # the unconfined path.
+  #
+  # `TMPDIR` is not exported here: it is a fact of the constructed
+  # environment (`Sandbox.Env` puts it at `/tmp`, where the scratch is bound
+  # — ADR 022), set by `--setenv` before this shell starts. Exporting it
+  # again would overwrite an explicit `[sandbox.env]` value.
   defp prelude do
-    # TMPDIR points at the scratch mounted over /tmp (ADR 022), so tools
-    # that honour $TMPDIR and tools that hardcode /tmp agree on one place.
-    "export TMPDIR=/tmp; " <>
-      "ulimit -u #{@ulimit_procs} 2>/dev/null; " <>
+    "ulimit -u #{@ulimit_procs} 2>/dev/null; " <>
       "ulimit -f #{@ulimit_fsize_blocks} 2>/dev/null; " <>
       "ulimit -t #{@ulimit_cpu_secs} 2>/dev/null; "
   end

@@ -33,8 +33,26 @@ defmodule CodingAgent.Core.SandboxTest do
     test "wrap/2 delegates to the effective implementation" do
       put_sandbox(Stub)
 
-      assert {:ok, "/bin/sh", ["-c", "echo hi"]} =
+      # The double does not confine, but it still gives the child the
+      # CONSTRUCTED environment: `env -i VAR=VALUE…` followed by the
+      # command. The variable set depends on the host, so assert the shape.
+      assert {:ok, "/usr/bin/env", argv} =
                Sandbox.wrap({:shell, "echo hi"}, %{root: "/repo"})
+
+      assert ["-i" | _] = argv
+      assert Enum.take(argv, -3) == ["/bin/sh", "-c", "echo hi"]
+    end
+
+    test "wrap/2 hands the sandbox the composed child environment" do
+      put_sandbox(Stub)
+
+      assert {:ok, "/usr/bin/env", argv} =
+               Sandbox.wrap({:shell, "echo hi"}, %{
+                 root: "/repo",
+                 child_env: [{"CHILD_ONLY", "yes"}]
+               })
+
+      assert argv == ["-i", "CHILD_ONLY=yes", "/bin/sh", "-c", "echo hi"]
     end
 
     # ADR 030: an unusable sandbox refuses — it never runs unconfined.

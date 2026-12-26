@@ -231,11 +231,11 @@ defmodule CodingAgent.Core.Sandbox.BwrapTest do
       refute Enum.member?(argv, "--size")
     end
 
-    test "the prelude exports TMPDIR=/tmp so hardcoded /tmp and $TMPDIR agree", %{root: root} do
+    test "TMPDIR is set by --setenv, not by the prelude", %{root: root} do
       argv = Bwrap.argv(root, {:shell, "echo hi"}, %{root: root})
-      command = List.last(argv)
 
-      assert command =~ "export TMPDIR=/tmp;"
+      assert setenv(argv, "TMPDIR") == "/tmp"
+      refute List.last(argv) =~ "TMPDIR"
     end
 
     test "wrap/2 creates the session scratch lazily", %{root: root} do
@@ -458,6 +458,13 @@ defmodule CodingAgent.Core.Sandbox.BwrapTest do
   end
 
   defp triple_in(argv, triple), do: sublist?(argv, Tuple.to_list(triple))
+
+  defp setenv(argv, key) do
+    case Enum.find_index(argv, &(&1 == key)) do
+      nil -> nil
+      i -> Enum.at(argv, i + 1)
+    end
+  end
 
   defp sublist?(_list, []), do: true
   defp sublist?([], _), do: false
