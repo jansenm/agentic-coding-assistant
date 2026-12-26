@@ -6530,15 +6530,11 @@ defmodule CodingAgent.UI.BreezeTui do
         {:noreply, term}
 
       true ->
-        ref = make_ref()
-        timer = Process.send_after(self(), {:__menu_timeout__, ref}, @menu_timeout)
-
         term =
           term
-          |> cancel_menu_timer()
+          |> arm_timer(:menu_timer, &{:__menu_timeout__, &1}, @menu_timeout, :restart)
           |> assign(
             menu_pending?: true,
-            menu_timer: {ref, timer},
             menu_popup: nil,
             note: "menu: press a letter… (or wait for the list)"
           )
@@ -6647,15 +6643,6 @@ defmodule CodingAgent.UI.BreezeTui do
   defp close_menu_popup(term) do
     term
     |> clear_menu_pending()
-  end
-
-  defp cancel_menu_timer(term) do
-    case Map.get(term.assigns, :menu_timer) do
-      {_ref, timer} when is_reference(timer) -> Process.cancel_timer(timer)
-      _ -> :ok
-    end
-
-    assign(term, menu_timer: nil)
   end
 
   defp cycle_agent(term) do
@@ -7711,58 +7698,64 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp busy_status?(status), do: status in [:running, :streaming, :interrupting]
 
-  defp ensure_spin_timer(term) do
-    if Map.get(term.assigns, :test_mode?, false) do
-      term
-    else
-      if busy_status?(term.assigns.status) and is_nil(Map.get(term.assigns, :spin_timer)) do
-        ref = make_ref()
-        timer = Process.send_after(self(), {:__spin_tick__, ref}, @spin_ms)
-        assign(term, spin_timer: {ref, timer})
-      else
-        term
-      end
-    end
-  end
-
-  defp cancel_spin_timer(term) do
-    case Map.get(term.assigns, :spin_timer) do
+  # One-shot timers. Four of them (the menu timeout, the spinner, the
+  # coalesced stream render and the entry-cache refresh) keep a `{ref, timer}`
+  # in an assign and differ only in the message, the delay and whether a timer
+  # that is already armed is left alone (`:once`) or replaced (`:restart`).
+  # The `ref` in the message is what makes a cancelled or superseded timer
+  # harmless: its handler only matches its own ref.
+  defp cancel_timer(term, key) do
+    case Map.get(term.assigns, key) do
       {_ref, timer} when is_reference(timer) -> Process.cancel_timer(timer)
       _ -> :ok
     end
 
-    assign(term, spin_timer: nil)
+    assign(term, [{key, nil}])
+  end
+
+  defp arm_timer(term, key, message, delay, :once) do
+    if Map.get(term.assigns, key) == nil and not test_mode?(term) do
+      assign(term, [{key, new_timer(message, delay)}])
+    else
+      term
+    end
+  end
+
+  defp arm_timer(term, key, message, delay, :restart) do
+    term
+    |> cancel_timer(key)
+    |> assign([{key, new_timer(message, delay)}])
+  end
+
+  defp new_timer(message, delay) do
+    ref = make_ref()
+    {ref, Process.send_after(self(), message.(ref), delay)}
+  end
+
+  defp test_mode?(term), do: Map.get(term.assigns, :test_mode?, false)
+
+  defp cancel_menu_timer(term), do: cancel_timer(term, :menu_timer)
+  defp cancel_spin_timer(term), do: cancel_timer(term, :spin_timer)
+  defp cancel_stream_render(term), do: cancel_timer(term, :stream_render_timer)
+
+  defp ensure_spin_timer(term) do
+    if busy_status?(term.assigns.status),
+      do: arm_timer(term, :spin_timer, &{:__spin_tick__, &1}, @spin_ms, :once),
+      else: term
   end
 
   defp schedule_stream_render(term) do
-    if Map.get(term.assigns, :stream_render_timer) == nil and
-         not Map.get(term.assigns, :test_mode?, false) do
-      ref = make_ref()
-      timer = Process.send_after(self(), {:__stream_render__, ref}, @stream_render_ms)
-      assign(term, stream_render_timer: {ref, timer})
-    else
-      term
-    end
-  end
-
-  defp cancel_stream_render(term) do
-    case Map.get(term.assigns, :stream_render_timer) do
-      {_ref, timer} when is_reference(timer) -> Process.cancel_timer(timer)
-      _ -> :ok
-    end
-
-    assign(term, stream_render_timer: nil)
+    arm_timer(term, :stream_render_timer, &{:__stream_render__, &1}, @stream_render_ms, :once)
   end
 
   defp schedule_entry_cache_refresh(term) do
-    case Map.get(term.assigns, :entry_cache_refresh_timer) do
-      {_ref, timer} when is_reference(timer) -> Process.cancel_timer(timer)
-      _ -> :ok
-    end
-
-    ref = make_ref()
-    timer = Process.send_after(self(), {:__refresh_entry_caches__, ref}, @stream_render_ms)
-    assign(term, entry_cache_refresh_timer: {ref, timer})
+    arm_timer(
+      term,
+      :entry_cache_refresh_timer,
+      &{:__refresh_entry_caches__, &1},
+      @stream_render_ms,
+      :restart
+    )
   end
 
   defp maybe_check_provider_health(term) do
