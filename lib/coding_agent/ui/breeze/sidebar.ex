@@ -21,6 +21,11 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   @min_width 38
   @max_width 56
   @width_ratio 0.35
+  # Below this terminal width the panel is dropped and the content column
+  # takes the whole screen; the content column itself never goes below
+  # @min_content_width.
+  @sidebar_min_screen 64
+  @min_content_width 20
   @default_width @min_width
   @label_width 10
   @todo_cap 8
@@ -122,6 +127,49 @@ defmodule CodingAgent.UI.Breeze.Sidebar do
   end
 
   def width_for(_screen_width), do: @default_width
+
+  @typedoc """
+  The horizontal split for one terminal width.
+
+    * `sidebar?` — the panel is shown at all: the user wants it AND the
+      terminal is wide enough to leave a usable content column.
+    * `sidebar` — its column width (0 when hidden).
+    * `content` — what is left for the transcript/deck, never below
+      `#{@min_content_width}` so a narrow terminal still renders something.
+  """
+  @type widths :: %{
+          sidebar?: boolean(),
+          sidebar: non_neg_integer(),
+          content: pos_integer()
+        }
+
+  @doc """
+  The one place the sidebar/content split is computed (screen width in, the
+  user's sidebar toggle, three widths out).
+
+  Every view that needs the content width asks here: `render/1`, the
+  transcript height, the markdown width and the overlay width all used to
+  carry their own copy of this arithmetic plus the `#{@sidebar_min_screen}`
+  threshold.
+  """
+  @spec layout_widths(pos_integer() | nil, boolean()) :: widths
+  def layout_widths(screen_width, sidebar_requested? \\ true)
+
+  def layout_widths(screen_width, sidebar_requested?)
+      when is_integer(screen_width) and screen_width > 0 do
+    sidebar? = sidebar_requested? and screen_width >= @sidebar_min_screen
+    sidebar = if sidebar?, do: width_for(screen_width), else: 0
+
+    %{
+      sidebar?: sidebar?,
+      sidebar: sidebar,
+      content: max(screen_width - sidebar, @min_content_width)
+    }
+  end
+
+  def layout_widths(_screen_width, sidebar_requested?) do
+    layout_widths(@sidebar_min_screen, sidebar_requested?)
+  end
 
   @spec new(keyword()) :: t()
   def new(opts) do

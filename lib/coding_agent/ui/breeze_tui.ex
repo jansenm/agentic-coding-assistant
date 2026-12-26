@@ -289,11 +289,9 @@ defmodule CodingAgent.UI.BreezeTui do
     screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
     screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
 
-    sidebar_visible? =
-      Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
+    %{sidebar?: sidebar_visible?, sidebar: sidebar_width, content: content_width} =
+      Sidebar.layout_widths(screen_width, Map.get(assigns, :sidebar_visible?, true))
 
-    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
-    content_width = max(screen_width - sidebar_width, 20)
     tab_line = Tabs.tab_line(assigns.tabs) || ""
     tab_rows = if tab_line == "", do: 0, else: 1
     composer_height = composer_height(assigns, content_width, tab_rows)
@@ -6819,9 +6817,9 @@ defmodule CodingAgent.UI.BreezeTui do
           }
       end
 
-    sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
-    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
-    content_width = max(screen_width - sidebar_width, 20)
+    %{sidebar?: sidebar_visible?, content: content_width} =
+      Sidebar.layout_widths(screen_width, Map.get(assigns, :sidebar_visible?, true))
+
     tab_rows = if (Tabs.tab_line(assigns.tabs) || "") == "", do: 0, else: 1
     deck_height = deck_height_for(assigns, content_width, tab_rows)
     header_visible? = assigns.mode == :panel and not sidebar_visible?
@@ -7715,9 +7713,9 @@ defmodule CodingAgent.UI.BreezeTui do
         _ -> get_in(assigns, [:breeze, :terminal, :width]) || 80
       end
 
-    sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
-    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
-    content_width = max(screen_width - sidebar_width, 20)
+    %{content: content_width} =
+      Sidebar.layout_widths(screen_width, Map.get(assigns, :sidebar_visible?, true))
+
     max(content_width - 2, 10)
   end
 
@@ -8900,9 +8898,10 @@ defmodule CodingAgent.UI.BreezeTui do
   defp panel_transcript_height(assigns) do
     screen_height = get_in(assigns, [:breeze, :terminal, :height]) || 24
     screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
-    sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
-    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
-    content_width = max(screen_width - sidebar_width, 20)
+
+    %{sidebar?: sidebar_visible?, content: content_width} =
+      Sidebar.layout_widths(screen_width, Map.get(assigns, :sidebar_visible?, true))
+
     tab_rows = if (Tabs.tab_line(assigns.tabs) || "") == "", do: 0, else: 1
     deck_height = deck_height_for(assigns, content_width, tab_rows)
     header_height = if sidebar_visible?, do: 0, else: 1
@@ -8950,9 +8949,9 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp overlay_text_width(assigns) do
     screen_width = get_in(assigns, [:breeze, :terminal, :width]) || 80
-    sidebar_visible? = Map.get(assigns, :sidebar_visible?, true) and screen_width >= 64
-    sidebar_width = if sidebar_visible?, do: Sidebar.width_for(screen_width), else: 0
-    main_width = max(screen_width - sidebar_width, 20)
+
+    %{content: main_width} =
+      Sidebar.layout_widths(screen_width, Map.get(assigns, :sidebar_visible?, true))
 
     case Map.get(assigns, :mode) do
       :panel -> max(main_width - 4, 8)

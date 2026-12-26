@@ -126,6 +126,35 @@ defmodule CodingAgent.UI.BreezeSidebarTest do
     assert Sidebar.width_for(220) == 56
   end
 
+  test "layout_widths/2 is the single source of the sidebar/content split" do
+    # Wide enough: the sidebar takes its clamped share, the rest is content.
+    assert Sidebar.layout_widths(160, true) == %{
+             sidebar?: true,
+             sidebar: 56,
+             content: 104
+           }
+
+    # The user hid it: content takes everything, the width never drops out.
+    assert Sidebar.layout_widths(160, false) == %{
+             sidebar?: false,
+             sidebar: 0,
+             content: 160
+           }
+
+    # Below the 64-column threshold the panel goes away even when asked for.
+    assert Sidebar.layout_widths(63, true) == %{sidebar?: false, sidebar: 0, content: 63}
+
+    # Exactly at the threshold it is shown.
+    assert %{sidebar?: true, sidebar: 38, content: 26} = Sidebar.layout_widths(64, true)
+
+    # The content column has a floor so a narrow terminal still renders.
+    assert %{content: 40} = Sidebar.layout_widths(40, false)
+    assert %{content: 20} = Sidebar.layout_widths(10, false)
+
+    # An unknown terminal size falls back to the threshold, never crashes.
+    assert %{sidebar?: true, sidebar: 38} = Sidebar.layout_widths(nil, true)
+  end
+
   test "project/topic split and long values wrap instead of being truncated" do
     long_sandbox = "agentic-coding-assistant-with-a-long-sandbox-name"
 
