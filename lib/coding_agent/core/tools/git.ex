@@ -280,7 +280,7 @@ defmodule CodingAgent.Core.Tools.Git do
   # Granted by this call's escalation, or by the sandbox's configured
   # policy (`[sandbox] network = "full"`) — the same rule as `Shell`.
   defp network?(scope, args) do
-    Escalation.granted?(args, :network) or Network.full?(Map.get(scope, :network))
+    Escalation.granted?(args, :network) or Network.allowed?(scope)
   end
 
   defp coerce(secs) when is_integer(secs), do: {:ok, secs}

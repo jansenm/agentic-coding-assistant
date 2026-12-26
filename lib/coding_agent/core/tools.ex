@@ -389,7 +389,7 @@ defmodule CodingAgent.Core.Tools do
       workspace_root: Map.get(scope, :workspace_root),
       # No call-level escalation on the file tools; the configured policy
       # still applies, so a `full` sandbox behaves the same everywhere.
-      network: CodingAgent.Core.Sandbox.Network.full?(Map.get(scope, :network)),
+      network: CodingAgent.Core.Sandbox.Network.allowed?(scope),
       change_vcs: false,
       root_ro: Map.get(scope, :shell_mode) == :ro or Map.get(scope, :read_only) == true,
       # The owning session, so `Exec` can abort a running command when the

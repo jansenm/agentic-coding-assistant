@@ -32,6 +32,8 @@ defmodule CodingAgent.Core.Sandbox.Network do
   that flow lives in `CodingAgent.Core.Sandbox.Network.Trust`.
   """
 
+  alias CodingAgent.Core.Sandbox.Network.Trust
+
   @type policy :: :off | :full
 
   @doc """
@@ -77,6 +79,34 @@ defmodule CodingAgent.Core.Sandbox.Network do
   @spec full?(policy() | nil) :: boolean()
   def full?(:full), do: true
   def full?(_), do: false
+
+  @doc """
+  Whether this sandbox may use the host network RIGHT NOW.
+
+  Two sources, and they must not disagree: the configured policy (shipped or
+  global `[sandbox] network`, resolved once at session start) or a
+  machine-local grant the human recorded for this repository
+  (`Network.Trust`). The grant is read here, on every call — NOT baked into
+  the session's config snapshot — so pressing "always" in the dialog takes
+  effect on the next call instead of after a restart.
+
+  Accepts a member sandbox or a tool scope (both carry `remote_key`/`root`).
+  """
+  @spec allowed?(term()) :: boolean()
+  def allowed?(sandbox_or_scope) do
+    full?(configured(sandbox_or_scope)) or Trust.granted?(sandbox_or_scope)
+  end
+
+  defp configured(%{} = sandbox_or_scope) do
+    # A member sandbox keeps it in its profile; a tool scope carries the
+    # resolved policy directly.
+    case Map.get(sandbox_or_scope, :profile) do
+      %{network: policy} -> policy
+      _ -> Map.get(sandbox_or_scope, :network)
+    end
+  end
+
+  defp configured(_), do: nil
 
   @doc "The spelling a human sees — `off` or `full`."
   @spec label(policy() | nil) :: String.t()

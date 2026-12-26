@@ -9,6 +9,7 @@ defmodule CodingAgent.Core.Sandbox.GateTest do
   import ExUnit.CaptureLog
 
   alias CodingAgent.Core.Permissions
+  alias CodingAgent.Core.Sandbox.Network.Trust
   alias CodingAgent.Core.Session
   alias CodingAgent.TestSandbox.Stub
 
@@ -27,6 +28,13 @@ defmodule CodingAgent.Core.Sandbox.GateTest do
     # the suite default (config/test.exs): confining test double — a
     # session requires confinement (ADR 030)
     put_sandbox(Stub)
+
+    # The grant file is machine-local state that outlives one test: revoke
+    # before AND after, so a failing test cannot leave the network granted
+    # for the rest of the file (that leak made the next git test pass
+    # unasked).
+    Trust.revoke(%{root: @tmp_root})
+    on_exit(fn -> Trust.revoke(%{root: @tmp_root}) end)
     :ok
   end
 
@@ -75,6 +83,57 @@ defmodule CodingAgent.Core.Sandbox.GateTest do
 
     test "a network escalation interrupts" do
       id = "conf-net-#{System.unique_integer()}"
+      start_session(id)
+
+      :ok =
+        gate(id, [
+          %{
+            id: "c1",
+            name: "shell",
+            arguments: %{
+              "command" => "curl example.com",
+              "network" => true,
+              "reason" => "install the missing dependency"
+            }
+          }
+        ])
+
+      {:ok, state} = Session.state(id)
+      assert state.status == :interrupted
+    end
+
+    test "a machine-local grant for the repository is not asked about again" do
+      # the human answered the dialog ONCE ("always for this repository");
+      # the grant is read on every call, so it takes effect without a restart
+      :ok = Trust.allow(%{root: @tmp_root})
+
+      id = "conf-net-granted-#{System.unique_integer()}"
+      start_session(id)
+      marker = Path.join(@tmp_root, "net-granted-#{System.unique_integer()}")
+
+      :ok =
+        gate(id, [
+          %{
+            id: "c1",
+            name: "shell",
+            arguments: %{
+              "command" => "touch #{marker}",
+              "network" => true,
+              "reason" => "install the missing dependency"
+            }
+          }
+        ])
+
+      {:ok, state} = Session.state(id)
+      refute state.status == :interrupted
+      assert File.exists?(marker)
+    end
+
+    test "revoking the grant makes the same call ask again" do
+      :ok = Trust.allow(%{root: @tmp_root})
+      :ok = Trust.revoke(%{root: @tmp_root})
+
+      id = "conf-net-revoked-#{System.unique_integer()}"
       start_session(id)
 
       :ok =

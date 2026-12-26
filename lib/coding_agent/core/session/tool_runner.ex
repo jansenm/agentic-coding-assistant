@@ -128,6 +128,9 @@ defmodule CodingAgent.Core.Session.ToolRunner do
       policy: Keyword.get(extras, :policy),
       mounts: mounts || Sandbox.Mounts.empty(),
       network: Keyword.get(extras, :network, CodingAgent.Core.Sandbox.Network.default()),
+      # the repository IDENTITY: `Network.Trust` keys a human's grant on it,
+      # so a fork over the same repos needs no re-approval
+      remote_key: Keyword.get(extras, :remote_key),
       env: Keyword.get(extras, :env, %{}),
       sandbox_envs: Keyword.get(extras, :sandbox_envs, %{}),
       session_id: session_id,
@@ -166,6 +169,7 @@ defmodule CodingAgent.Core.Session.ToolRunner do
           policy: (sandbox && sandbox.policy) || state.policy,
           scratch: sandbox && sandbox.scratch,
           network: MemberSandbox.network(sandbox),
+          remote_key: MemberSandbox.remote_key(sandbox),
           env: env_for(state, sandbox),
           sandbox_envs: CodingAgent.Core.Workspace.Environment.runtime_env(state.id),
           depth: state.depth,
@@ -195,6 +199,7 @@ defmodule CodingAgent.Core.Session.ToolRunner do
       policy: sandbox.policy || state.policy,
       scratch: sandbox.scratch,
       network: MemberSandbox.network(sandbox),
+      remote_key: MemberSandbox.remote_key(sandbox),
       env: env_for(state, sandbox),
       sandbox_envs: CodingAgent.Core.Workspace.Environment.runtime_env(state.id)
     )

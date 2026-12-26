@@ -410,13 +410,12 @@ defmodule CodingAgent.Core.Session.Gate do
 
   defp fallback_for_default(tool), do: Permissions.default_for(tool)
 
-  # Whether the sandbox's CONFIGURED policy already gives the network, so a
-  # call-level `network: true` adds nothing and needs no answer.
+  # Whether this sandbox may already use the network — the configured
+  # policy OR a machine-local grant for the repository. Same predicate the
+  # tools' profile builders use, so the gate can never ask for something the
+  # profile already grants (or grant what the gate would have asked about).
   defp network_full?(opts) do
-    opts
-    |> Keyword.get(:sandbox)
-    |> CodingAgent.Core.Workspace.Sandbox.network()
-    |> CodingAgent.Core.Sandbox.Network.full?()
+    CodingAgent.Core.Sandbox.Network.allowed?(Keyword.get(opts, :sandbox) || %{})
   end
 
   # git: the network escalation asked for, minus the part the policy grants.

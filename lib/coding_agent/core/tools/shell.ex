@@ -214,7 +214,7 @@ defmodule CodingAgent.Core.Tools.Shell do
   # configured policy for the sandbox ([sandbox] network = "full"). The
   # second form is what a build needs on every call, without a prompt.
   defp network?(scope, args) do
-    Escalation.granted?(args, :network) or Network.full?(Map.get(scope, :network))
+    Escalation.granted?(args, :network) or Network.allowed?(scope)
   end
 
   defp session_id(%{} = scope), do: Map.get(scope, :session_id)

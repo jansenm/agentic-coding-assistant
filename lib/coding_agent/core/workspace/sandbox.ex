@@ -279,6 +279,19 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
 
   def network(%__MODULE__{}), do: CodingAgent.Core.Sandbox.Network.default()
 
+  @doc """
+  The repository's identity (`github.com/jansenm/gitspace`), `nil` for a
+  root without a remote.
+
+  A network grant is recorded against this, never against a path, so it
+  holds in every topic, branch and worktree of the repository.
+  """
+  @spec remote_key(t() | nil) :: String.t() | nil
+  def remote_key(nil), do: nil
+
+  def remote_key(%__MODULE__{remote_key: key}) when is_binary(key) and key != "", do: key
+  def remote_key(%__MODULE__{}), do: nil
+
   @doc "A compact policy description for the approval dialog."
   @spec policy_short(t() | nil) :: String.t()
   def policy_short(nil), do: "read-only"
