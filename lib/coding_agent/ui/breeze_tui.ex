@@ -37,6 +37,7 @@ defmodule CodingAgent.UI.BreezeTui do
     Keymap,
     Menu,
     ProviderHealth,
+    Scroll,
     Stats,
     Tabs
   }
@@ -131,6 +132,9 @@ defmodule CodingAgent.UI.BreezeTui do
       composer: "",
       keymap: keymap,
       send_spec: Keymap.spec(keymap, :send_input),
+      # how far one page key moves the panel transcript (ui.toml [scroll]);
+      # read once at mount like the keymap.
+      scroll_step: Keyword.get(opts, :scroll_step) || Scroll.load(),
       command_keys: command_keys,
       active_tool: nil,
       todos: Map.get(state, :todos, []),
@@ -6742,7 +6746,7 @@ defmodule CodingAgent.UI.BreezeTui do
         _ -> elem(Transcript.viewport(entries, height, offset, width), 0)
       end
 
-    page = max(height - 1, 1)
+    page = Scroll.page_step(height, Map.get(assigns, :scroll_step, Scroll.default()))
 
     target =
       case action do

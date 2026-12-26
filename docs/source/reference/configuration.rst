@@ -280,6 +280,18 @@ built-in default. They are listed here so the surface is complete.
            new = "n"      # add a shortcut for /new
            sidebar = ""   # remove ctrl-x p from /sidebar
            about = "p"    # now free for /about
+   * - ``[scroll]``
+     - table
+     - How far one page key moves the panel transcript. A full pane leaves
+       no overlap, so the reader loses the thread; the default moves
+       ``page_percent = 70`` of the visible rows and leaves the rest as
+       context. ``page_lines`` > 0 overrides the percentage with a fixed
+       count. Both are clamped to one line … ``height - 1``, so a page can
+       never cover the whole pane. Example::
+
+           [scroll]
+           page_percent = 70
+           page_lines = 10   # optional: a fixed count instead
 
 ``permissions.toml`` keys
 -------------------------

@@ -945,7 +945,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute text =~ "marker 1\n"
   end
 
-  test "PageUp/PageDown scroll the panel transcript back and return to the tail" do
+  test "PageUp/PageDown move most of a page, leaving context" do
     {session, sid} = start_breeze()
     Breeze.Test.render_text!(session)
 
@@ -959,8 +959,9 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "PageUp")
 
+    # 70% of the 18-row pane, not the whole page: the overlap is the point
     text = Breeze.Test.render_text!(session)
-    assert text =~ "↑ 17 lines (alt-end=tail)"
+    assert text =~ "↑ 12 lines (alt-end=tail)"
     refute text =~ "marker 30"
     assert text =~ ~r/marker (2[0-9]|1[0-9])/
 
@@ -968,6 +969,20 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     text = Breeze.Test.render_text!(session)
     assert text =~ "marker 30"
     refute text =~ "↑"
+  end
+
+  test "the page step is configurable, and a fixed line count wins" do
+    {session, sid} = start_breeze(scroll_step: %{page_percent: 70, page_lines: 10})
+    Breeze.Test.render_text!(session)
+
+    for i <- 1..30 do
+      assert {:noreply, _} = Breeze.Test.info(session, {:agent, sid, {:info, "marker #{i}"}})
+    end
+
+    Breeze.Test.render_text!(session)
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "PageUp")
+
+    assert Breeze.Test.render_text!(session) =~ "↑ 10 lines (alt-end=tail)"
   end
 
   test "Alt+Up/Down scroll line by line and Alt+Home/End jump to top and tail" do
@@ -1024,7 +1039,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     _ = Breeze.Test.render_text!(session)
     assert {:noreply, "composer", true} = Breeze.Test.input(session, "PageUp")
     text_before = Breeze.Test.render_text!(session)
-    assert text_before =~ "marker 20"
+    assert text_before =~ "marker 23"
     offset_before = Breeze.Test.metadata(session).assigns.tabs.primary_scroll_offset
     assert offset_before > 0
 
@@ -1046,7 +1061,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert offset_after_paragraph > offset_after_first
 
     text_after = Breeze.Test.render_text!(session)
-    assert text_after =~ "marker 20"
+    assert text_after =~ "marker 23"
     refute text_after =~ "second paragraph"
 
     # appending a normal entry while scrolled up also anchors the view
@@ -1056,7 +1071,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
              offset_after_paragraph
 
     text_after_info = Breeze.Test.render_text!(session)
-    assert text_after_info =~ "marker 20"
+    assert text_after_info =~ "marker 23"
     refute text_after_info =~ "tail info"
 
     # the next user prompt re-attaches the primary view to the tail
