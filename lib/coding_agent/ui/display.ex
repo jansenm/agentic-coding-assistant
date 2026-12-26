@@ -50,6 +50,11 @@ defmodule CodingAgent.UI.Display do
   # with an elision note in the middle.
   @tool_cap 30
 
+  # How many rows a collapsed tool block shows before the "/tools or Ctrl-T"
+  # hint appears. The row is a teaser, not a summary: seeing where output
+  # starts is what tells you whether expanding it is worth a keystroke.
+  @tool_preview 4
+
   # How many rows of a reasoning trace survive into the transcript. The live
   # stream shows everything while it arrives; the committed entry is the
   # distilled one.
@@ -193,19 +198,11 @@ defmodule CodingAgent.UI.Display do
   """
   @spec cap_lines(String.t()) :: String.t()
   def cap_lines(text) do
-    # trim trailing blanks first: a read_file with 20+ trailing empty
-    # lines would otherwise make the CAP keep only blanks as its tail
-    # ('large blocks end in a wall of empty lines', found live)
-    lines =
-      text
-      |> String.split("\n")
-      |> Enum.reverse()
-      |> Enum.drop_while(&(&1 == ""))
-      |> Enum.reverse()
-
     # decide AND build from the TRIMMED lines: returning the raw text
     # here un-trimmed 20 trailing blanks right back in (found live:
     # the trim made the content look short enough to skip the cap)
+    lines = trimmed_lines(text)
+
     if length(lines) <= @tool_cap do
       Enum.join(lines, "\n")
     else
@@ -217,6 +214,27 @@ defmodule CodingAgent.UI.Display do
         "\n… (#{kept} lines elided — full output lives in the core session) …\n" <>
         Enum.join(tail, "\n")
     end
+  end
+
+  @doc """
+  The collapsed tool result: the first `#{@tool_preview}` rows plus how many
+  were held back, so the caller can word its own expand hint.
+
+  Both caps trim trailing blank lines first — a `read_file` on a file with a
+  wall of empty rows at the end would otherwise show nothing but blanks.
+  """
+  @spec preview(String.t()) :: {String.t(), non_neg_integer()}
+  def preview(text) do
+    lines = trimmed_lines(text)
+    {Enum.join(Enum.take(lines, @tool_preview), "\n"), max(length(lines) - @tool_preview, 0)}
+  end
+
+  defp trimmed_lines(text) do
+    text
+    |> String.split("\n")
+    |> Enum.reverse()
+    |> Enum.drop_while(&(&1 == ""))
+    |> Enum.reverse()
   end
 
   # -- what a finished block becomes ----------------------------------------

@@ -8122,20 +8122,9 @@ defmodule CodingAgent.UI.BreezeTui do
   defp tool_text(content, true), do: Display.cap_lines(content)
 
   defp tool_text(content, false) do
-    lines =
-      content
-      |> String.split("\n")
-      |> Enum.reverse()
-      |> Enum.drop_while(&(&1 == ""))
-      |> Enum.reverse()
-
-    shown = Enum.take(lines, 4)
-
-    if length(lines) <= 4 do
-      Enum.join(lines, "\n")
-    else
-      Enum.join(shown, "\n") <>
-        "\n… #{length(lines) - 4} more lines (/tools or Ctrl-T to expand)"
+    case Display.preview(content) do
+      {text, 0} -> text
+      {text, held_back} -> text <> "\n… #{held_back} more lines (/tools or Ctrl-T to expand)"
     end
   end
 

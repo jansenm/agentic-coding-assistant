@@ -103,6 +103,25 @@ defmodule CodingAgent.UI.DisplayTest do
     assert Display.cap_lines(text) == Enum.map_join(1..30, "\n", &"row #{&1}")
   end
 
+  # -- the collapsed preview -------------------------------------------------
+
+  test "preview/1 keeps the first rows and says how many were held back" do
+    assert Display.preview("a\nb\nc") == {"a\nb\nc", 0}
+
+    text = Enum.map_join(1..10, "\n", &"row #{&1}")
+    assert Display.preview(text) == {"row 1\nrow 2\nrow 3\nrow 4", 6}
+  end
+
+  test "preview/1 trims trailing blanks the same way the cap does" do
+    text = Enum.map_join(1..4, "\n", &"row #{&1}") <> String.duplicate("\n", 5)
+
+    assert Display.preview(text) == {"row 1\nrow 2\nrow 3\nrow 4", 0}
+  end
+
+  test "preview/1 on output made only of blanks previews nothing and claims nothing" do
+    assert Display.preview("\n\n\n") == {"", 0}
+  end
+
   # -- what a finished turn becomes -----------------------------------------
 
   test "no stream and no final text is no entry" do
