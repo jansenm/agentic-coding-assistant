@@ -32,6 +32,22 @@ reuse lint                    # every file carries SPDX tags
 make -C docs html             # if you touched docs/
 ```
 
+Two environment things trip people up, and both look like a broken suite
+rather than a setup problem:
+
+- **`epmd` must be running.** Six tests (the Control transport, the
+  multi-client test and the service test) start an Erlang distribution and
+  fail with `{:EXIT, :nodistribution}` when the Erlang Port Mapper Daemon is
+  not up. On a developer machine something usually started it already; in a
+  bare container it is `epmd -daemon` before `mix test`.
+- **`deps/` can contain checkouts of dependencies we no longer have.** A
+  dependency removed from `mix.exs` leaves its checkout behind, and `grep`,
+  `read_file` or an editor's jump-to-definition will happily read that stale
+  copy — it has cost a wrong finding before (`deps/breeze` was an old hex
+  release while `mix.exs` pointed at a path). `mix deps.clean --unused
+  --unlock` clears them; if a search result surprises you, check whether the
+  path is under `deps/`.
+
 A change is done when `mix test` is green **with no undeclared
 warnings**. If your test triggers a warning on purpose, capture it and
 assert it (`capture_log/1` plus `assert log =~ "…"`); do not mute the
