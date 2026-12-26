@@ -616,3 +616,82 @@ harness knows exactly:
   whether the sentence applies would hang the note on a program's prose,
   which is the one thing the kernel-string trigger avoids.
 
+Amendment 2026-12-26: the network becomes a policy with a per-repository
+grant
+-----------------------------------------------------------------------------
+
+The escalation was the ONLY way to the network: every call needed
+``network: true`` and an answer, so a build whose tests reach an external
+service cost a keystroke on every turn of every session. Dogfooding the
+harness in a ``gitspace`` checkout made that concrete — ``mix deps.get``
+from hex is the ordinary case, not an exception.
+
+**The policy is configuration and cannot come from a project.** A new
+``[sandbox] network = "off" | "full"`` is read from the SHIPPED and GLOBAL
+layers only (``Sandbox.Network.from_layers/1``), exactly like ``rw`` in the
+mount schema. A checked-out repository must not be able to give itself the
+network. An unknown value raises at read time — a typo that quietly changes
+nothing is the bug this accessor exists to kill.
+
+**There is no ``local`` tier, and that is measured.** "Only localhost" is
+not a namespace bubblewrap can build: the child that reaches ``127.0.0.1``
+is in the host's namespace and reaches ``example.com`` from there
+(measured 2026-12-26: ``network: true`` → DNS ok, ``https://example.com``
+200, ``127.0.0.1:4369`` reachable; the default child has only ``lo``, no
+DNS, and cannot even bring ``lo`` up without ``CAP_NET_ADMIN``). ``full``
+is therefore an honest all-or-nothing grant, not a filter.
+
+**A project may REQUEST, never grant.** The repository is the one place
+that knows it needs the network, so its ``.coding-agent/config.toml`` may
+say ``[sandbox] network = "full"``. ``Network.requested?/1`` reads exactly
+the layers ``from_layers/1`` must skip, and the request alone changes
+nothing: it is the question the human answers.
+
+**The answer is machine-local, keyed by repository IDENTITY.**
+``Sandbox.Network.Trust`` records it in
+``~/.local/share/coding-agent/network-trust.json`` (``0600``, atomic write)
+under ``github.com/owner/repo`` — never under a workspace, topic or
+checkout path. The reason is the workflow this was built for: a topic fork
+creates NEW checkouts of the SAME repositories, so a path-keyed grant would
+have to be given again in every topic, which is precisely the complaint
+that started this ("ich will nur einmal sagen das gitspace ins Netz raus
+darf"). The owner's identity comes from the Gitspace manifest
+(``remote_key``); a bare directory has none, so it is keyed by its PATH in a
+separate field, and a path grant can never be mistaken for a repository one.
+
+**Grants are read in the gate, not through the config snapshot.** The
+harness reads config only at start (``Keymap.load/0``,
+``Commands.load_overrides/2``, ``Config.snapshot/2``), so a grant baked into
+the snapshot would take effect after a restart. ``Network.allowed?/1`` — the
+single predicate the gate and every profile builder now share — reads the
+file on every call, so ``a`` takes effect on the NEXT call. That predicate
+is the reason gate and profile can no longer disagree: the gate does not ask
+about what the profile already grants, and the profile cannot grant what the
+gate would have asked.
+
+**The escalation stays.** ``network: true`` still exists and still asks; it
+is what a single call needs, and it is what a project without a request
+uses. ``a`` in the dialog answers it once for the repository
+(``:approve_always`` → ``Trust.allow/1``), and only for calls that state the
+escalation — a round may mix a network call with a plain one, and ``a`` is
+not a blanket approve.
+
+**Rejected, with the reason.** Writing the grant into
+``permissions.toml`` (wrong axis: a permission about a capability, not
+about a path or a tool). Prose in ``AGENTS.md``. A global key the project
+may override (that is the hole). Asking on every start (the noise this
+removes). An opencode-style settings dialog that writes global config — it
+would grant every cloned repository at once.
+
+**``/sandbox`` shows the three facts apart** — policy, request, grant (with
+its date) — because three different places decide them, and
+``/sandbox revoke [repo]`` takes a grant back: the view that grants a
+permission is the one that revokes it.
+
+**What this does not buy.** ``network = "off"`` is hygiene, not
+containment. Measured the same day: the Docker socket is usable from the
+sandbox without ``network: true`` (``docker run -v /:/host:ro alpine:3``
+works, and the container has internet), and ``webfetch`` runs in the BEAM
+and needs no grant at all. The purpose stays what the owner stated — stop
+the agent from wandering off to fetch things on a whim, not to contain a
+malicious one.

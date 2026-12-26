@@ -196,6 +196,23 @@ malformed TOML is a hard error naming the file (ADR 014/051).
      - Mount schema (ADR 015): ``rw``, ``ro``, ``hide`` are lists of host
        paths. ``rw`` is honored only from the shipped and user layers; a
        project may not widen the sandbox.
+   * - ``[sandbox] network``
+     - string
+     - ``"off"``
+     - The network policy of every confined child: ``"off"`` gives the child
+       its own network namespace with only ``lo`` and no DNS; ``"full"``
+       gives it the HOST's namespace, so ``localhost only`` is not
+       expressible (a child that reaches ``127.0.0.1`` reaches
+       ``example.com``). Honored only from the shipped and user layers — a
+       project's ``.coding-agent/config.toml`` stating ``"full"`` is a
+       REQUEST, not a grant (ADR 015 non-elevation). The human answers a
+       request once in the approval dialog (``a``), and the answer is
+       recorded machine-local in ``~/.local/share/coding-agent/
+       network-trust.json`` keyed by the repository's identity
+       (``github.com/owner/repo``), so it holds in every topic, branch and
+       worktree of that repository. ``/sandbox`` shows policy, request and
+       grant per repository; ``/sandbox revoke [repo]`` deletes a grant. Any
+       other value is a startup error, never a silent no-op.
 
 Runtime knobs not read from ``config.toml``
 -------------------------------------------
