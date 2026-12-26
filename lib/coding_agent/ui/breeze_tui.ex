@@ -744,10 +744,23 @@ defmodule CodingAgent.UI.BreezeTui do
       term.assigns.doom_prompt != nil
   end
 
+  # Whether the held round asks for the network. Only then does "always for
+  # this repository" mean anything, so only then is the key offered and
+  # explained.
+  defp network_request?(pending) when is_list(pending) do
+    Enum.any?(pending, fn call ->
+      {_id, _name, args} = ToolCall.normalize(call)
+      Escalation.granted?(args, :network)
+    end)
+  end
+
+  defp network_request?(_pending), do: false
+
   defp decision_input(term, %{"key" => key}) do
     decision =
       case key do
         "y" -> :yes
+        "a" -> :always
         "n" -> :no
         "e" -> :edit
         "Escape" -> :escape
@@ -6988,9 +7001,19 @@ defmodule CodingAgent.UI.BreezeTui do
     end
   end
 
-  defp decide_pending(term, decision) when decision in [:yes, :no] do
+  defp decide_pending(term, decision) when decision in [:yes, :always, :no] do
     pending = term.assigns.pending
-    choice = if decision == :yes, do: :approve, else: :reject
+
+    # `a` approves AND records the machine-local grant for the repository
+    # (the session does the recording, because it resolves the target); a
+    # round may mix network and non-network calls, and the session grants
+    # only for the calls that ask.
+    choice =
+      case decision do
+        :yes -> :approve
+        :always -> :approve_always
+        :no -> :reject
+      end
 
     decisions =
       Enum.map(pending, fn call ->
@@ -7793,7 +7816,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
       Map.get(assigns, :pending) not in [nil, []] or
         Map.get(assigns, :budget_prompt) != nil or Map.get(assigns, :doom_prompt) != nil ->
-        "decision pending above — y yes · n/Esc no · " <> text
+        keys =
+          if network_request?(Map.get(assigns, :pending, [])),
+            do: "decision pending above — y yes · a always · n/Esc no · ",
+            else: "decision pending above — y yes · n/Esc no · "
+
+        keys <> text
 
       true ->
         text
@@ -8728,12 +8756,21 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp overlay_footer(%{overlay: :approval} = assigns) do
-    footer_for_mode(assigns, [
-      %{key: "y", label: "approve"},
-      %{key: "e", label: "edit"},
-      %{key: "n", label: "reject"},
-      %{key: "Esc", label: "reject"}
-    ])
+    always =
+      if network_request?(Map.get(assigns, :pending, [])),
+        do: [%{key: "a", label: "always for this repository"}],
+        else: []
+
+    footer_for_mode(
+      assigns,
+      [%{key: "y", label: "approve"}] ++
+        always ++
+        [
+          %{key: "e", label: "edit"},
+          %{key: "n", label: "reject"},
+          %{key: "Esc", label: "reject"}
+        ]
+    )
   end
 
   defp overlay_footer(%{overlay: :budget} = assigns) do

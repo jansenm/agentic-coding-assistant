@@ -56,9 +56,11 @@ defmodule CodingAgent.Core.Session do
   alias CodingAgent.Core.Events
   alias CodingAgent.Core.Interrupt
   alias CodingAgent.Core.Permissions
+  alias CodingAgent.Core.Sandbox.Network.Trust, as: NetworkTrust
   alias CodingAgent.Core.TaskGuard
   alias CodingAgent.Core.ToolCall
   alias CodingAgent.Core.Tools
+  alias CodingAgent.Core.Tools.Escalation
   alias CodingAgent.Core.Workspace
   alias CodingAgent.Core.Workspace.WriterLock
   alias CodingAgent.Core.Workspace.Sandbox, as: MemberSandbox
@@ -541,9 +543,17 @@ defmodule CodingAgent.Core.Session do
   @doc """
   Supplies decisions for pending tool calls (ADR 010: approve / edit /
   reject, one decision per call) and resumes the interrupted turn.
+
+  `:approve_always` is approve PLUS a machine-local network grant for the
+  repository the call targets, so a repository that needs the network on
+  every call (a build whose tests reach external services) is answered once
+  instead of once per turn. The grant is keyed by the repository's identity
+  and therefore holds in every topic, branch and worktree of it
+  (`Sandbox.Network.Trust`).
   """
-  @spec decide(String.t(), [%{id: String.t(), decision: :approve | :reject | {:edit, map()}}]) ::
-          {:ok, State.t()} | {:error, term()}
+  @spec decide(String.t(), [
+          %{id: String.t(), decision: :approve | :approve_always | :reject | {:edit, map()}}
+        ]) :: {:ok, State.t()} | {:error, term()}
   def decide(id, decisions), do: safe_call(id, {:decide, decisions}, "decide", @call_timeout)
 
   @doc """
@@ -1774,6 +1784,26 @@ defmodule CodingAgent.Core.Session do
     end
   end
 
+  # "Always for this repository": record the human's grant for the sandbox
+  # this call targets. Recorded before the call runs, so the SAME call
+  # already starts with the network; and keyed by repository identity, so
+  # the next topic needs no answer at all.
+  #
+  # Only a call that ASKS for the network grants anything: a round may mix
+  # a network call with a plain one, and `a` is not a blanket key.
+  defp trust_network_for(state, args) do
+    if Escalation.granted?(args, :network) do
+      case Tools.resolve_repo(tool_scope(state), args) do
+        {:ok, sandbox, _scope} -> NetworkTrust.allow(sandbox)
+        # unresolvable target: the call itself fails with the same message,
+        # so there is no repository to record anything against
+        {:error, _message} -> :ok
+      end
+    end
+
+    :ok
+  end
+
   defp resolve_decisions_for(state, decisions) do
     by_id = Map.new(decisions, fn d -> {d.id, d.decision} end)
     resolve_decisions(state, state.pending_tool_calls, by_id)
@@ -1802,11 +1832,15 @@ defmodule CodingAgent.Core.Session do
   defp resolve_decisions(state, pending, by_id) do
     {to_run, decided_results, decided_calls} =
       Enum.reduce(pending, {[], [], %{}}, fn call, {run, results, calls} ->
-        {id, name, _args} = ToolCall.normalize(call)
+        {id, name, args} = ToolCall.normalize(call)
         decision = Map.fetch!(by_id, id)
 
         case decision do
           :approve ->
+            {[call | run], results, Map.put(calls, id, call)}
+
+          :approve_always ->
+            trust_network_for(state, args)
             {[call | run], results, Map.put(calls, id, call)}
 
           {:edit, new_args} ->

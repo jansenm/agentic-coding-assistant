@@ -129,6 +129,76 @@ defmodule CodingAgent.Core.Sandbox.GateTest do
       assert File.exists?(marker)
     end
 
+    test "answering 'always for this repository' records the grant and unblocks the next call" do
+      # the human's `a` in the dialog: approve AND record the grant, so the
+      # second turn of the same build does not ask again — without a restart
+      id = "conf-net-always-#{System.unique_integer()}"
+      start_session(id)
+      refute Trust.granted?(%{root: @tmp_root})
+
+      first = Path.join(@tmp_root, "first-#{System.unique_integer()}")
+
+      :ok =
+        gate(id, [
+          %{
+            id: "c1",
+            name: "shell",
+            arguments: %{
+              "command" => "touch #{first}",
+              "network" => true,
+              "reason" => "install the missing dependency"
+            }
+          }
+        ])
+
+      {:ok, %{status: :interrupted}} = Session.state(id)
+      refute File.exists?(first)
+
+      {:ok, _} = Session.decide(id, [%{id: "c1", decision: :approve_always}])
+      assert File.exists?(first)
+      assert Trust.granted?(%{root: @tmp_root})
+
+      second = Path.join(@tmp_root, "second-#{System.unique_integer()}")
+
+      :ok =
+        gate(id, [
+          %{
+            id: "c2",
+            name: "shell",
+            arguments: %{
+              "command" => "touch #{second}",
+              "network" => true,
+              "reason" => "install the next dependency"
+            }
+          }
+        ])
+
+      {:ok, state} = Session.state(id)
+      refute state.status == :interrupted
+      assert File.exists?(second)
+    end
+
+    test "a plain approval records nothing" do
+      id = "conf-net-yes-#{System.unique_integer()}"
+      start_session(id)
+
+      :ok =
+        gate(id, [
+          %{
+            id: "c1",
+            name: "shell",
+            arguments: %{
+              "command" => "true",
+              "network" => true,
+              "reason" => "one-off lookup"
+            }
+          }
+        ])
+
+      {:ok, _} = Session.decide(id, [%{id: "c1", decision: :approve}])
+      refute Trust.granted?(%{root: @tmp_root})
+    end
+
     test "revoking the grant makes the same call ask again" do
       :ok = Trust.allow(%{root: @tmp_root})
       :ok = Trust.revoke(%{root: @tmp_root})

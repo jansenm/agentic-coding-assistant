@@ -3308,6 +3308,41 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert File.read!(path) == snapshot
   end
 
+  test "a network escalation offers 'always for this repository', a plain call does not" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    network = [
+      %{
+        id: "call-1",
+        name: "shell",
+        arguments: %{
+          "command" => "mix deps.get",
+          "network" => true,
+          "reason" => "the build fetches dependencies from hex"
+        }
+      }
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(session, {:agent, sid, {:status_changed, :interrupted, network}})
+
+    text = Breeze.Test.render_text!(session)
+    assert text =~ "a always for this repository"
+    assert text =~ "a always"
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid,
+                {:status_changed, :interrupted,
+                 [%{id: "c2", name: "write_file", arguments: %{"path" => "x"}}]}}
+             )
+
+    text = Breeze.Test.render_text!(session)
+    refute text =~ "always for this repository"
+  end
+
   test "approval overlay shows indexed multi-line args, escalation reason and all calls" do
     {session, sid} = start_breeze()
     Breeze.Test.render_text!(session)
