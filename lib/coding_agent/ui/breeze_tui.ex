@@ -4339,8 +4339,8 @@ defmodule CodingAgent.UI.BreezeTui do
   defp session_palette_item(s, _palette) do
     id = s |> Map.get(:id) |> to_string() |> String.slice(0, 22)
     status = s |> Map.get(:status) |> to_string()
-    age = format_age(Map.get(s, :saved_at))
-    size = format_size(Map.get(s, :size, 0))
+    age = Format.age(Map.get(s, :saved_at))
+    size = Format.bytes(Map.get(s, :size, 0))
 
     label = "#{id}  #{status}  #{age}  #{size}"
 
@@ -4400,7 +4400,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp session_palette_meta_line(palette) do
     count = Map.get(palette, :filtered_count, length(Map.get(palette, :items, [])))
-    size = format_size(Map.get(palette, :filtered_size, 0))
+    size = Format.bytes(Map.get(palette, :filtered_size, 0))
     search = palette |> Map.get(:search) |> to_string() |> String.trim()
     filter = palette.filter |> to_string() |> String.trim()
 
@@ -4618,23 +4618,6 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   defp palette_scope(_), do: "workspace"
-
-  defp format_size(n) when n < 1024, do: "#{n} B"
-  defp format_size(n) when n < 1024 * 1024, do: "#{round(n / 1024)} KB"
-  defp format_size(n), do: "#{Float.round(n / 1024 / 1024, 1)} MB"
-
-  defp format_age(%DateTime{} = dt) do
-    mins = div(DateTime.diff(DateTime.utc_now(), dt), 60)
-
-    cond do
-      mins < 1 -> "now"
-      mins < 60 -> "#{mins}m ago"
-      mins < 1440 -> "#{div(mins, 60)}h ago"
-      true -> "#{div(mins, 1440)}d ago"
-    end
-  end
-
-  defp format_age(_), do: "-"
 
   defp open_palette(term, kind, title, items) do
     palette = %{

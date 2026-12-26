@@ -74,6 +74,41 @@ defmodule CodingAgent.UI.Format do
   defp allowance_suffix(_), do: ""
 
   @doc """
+  A byte count in the unit a person reads: `512 B`, `47 KB`, `1.5 MB`.
+
+  Rounded rather than truncated — a 1023-byte file must not print `1023 B`
+  next to a 1024-byte one printing `1 KB`.
+  """
+  @spec bytes(non_neg_integer()) :: String.t()
+  def bytes(n) when n < 1024, do: "#{n} B"
+  def bytes(n) when n < 1024 * 1024, do: "#{round(n / 1024)} KB"
+  def bytes(n), do: "#{Float.round(n / 1024 / 1024, 1)} MB"
+
+  @doc """
+  How long ago `at` was, coarse enough for a palette row: `now`, `12m ago`,
+  `3h ago`, `2d ago`.
+
+  `now` is a parameter so a test can pin the bucket boundaries instead of
+  racing the clock. A missing timestamp reads as `-`: a session whose file is
+  unreadable has no age, and claiming "now" would be a lie.
+  """
+  @spec age(DateTime.t() | nil, DateTime.t()) :: String.t()
+  def age(at, now \\ DateTime.utc_now())
+
+  def age(%DateTime{} = at, %DateTime{} = now) do
+    mins = div(DateTime.diff(now, at), 60)
+
+    cond do
+      mins < 1 -> "now"
+      mins < 60 -> "#{mins}m ago"
+      mins < 1440 -> "#{div(mins, 60)}h ago"
+      true -> "#{div(mins, 1440)}d ago"
+    end
+  end
+
+  def age(_at, _now), do: "-"
+
+  @doc """
   The reasoning-effort label (ADR 029). The session stores req_llm's
   canonical atom; `nil` means no override on the wire, which reads as
   "default" (the provider's own default).
