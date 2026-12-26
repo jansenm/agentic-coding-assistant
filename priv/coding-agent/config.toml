@@ -64,7 +64,28 @@ discover = "openai"
 # Toolchain caches are shared read-write by default so builds do not
 # re-download in every session; add your own paths as needed.
 
+#
+# `network` is the network policy of every confined child:
+#
+#   network = "off"    own network namespace, only `lo`, no DNS (default)
+#   network = "full"   the host's network namespace — the same namespace, so
+#                      "localhost only" is not expressible: a child that
+#                      reaches 127.0.0.1 reaches example.com
+#
+# Like `rw`, this is honoured only from this shipped file and
+# ~/.config/coding-agent/config.toml — never from a project's
+# .coding-agent/config.toml. A repository that needs the network says so in
+# ITS OWN config, and that is a REQUEST, not a grant: the human answers it
+# once in the approval dialog (press `a`) and the answer is recorded
+# machine-local for the repository's identity (~/.local/share/coding-agent/
+# network-trust.json), so it holds in every topic, branch and worktree of
+# that repo. `/sandbox` shows policy, request and grant per repository;
+# `/sandbox revoke [repo]` takes a grant back.
+#
+# A value other than "off"/"full" is a startup error, never a silent no-op.
+
 [sandbox]
+network = "off"
 rw = [
     "~/.cache",
     "~/.hex",
