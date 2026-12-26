@@ -263,7 +263,7 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
     if read_only?(sandbox) or shell_mode(sandbox) == :ro do
       "read-only"
     else
-      "writable; git writes require approval"
+      "writable"
     end
   end
 
@@ -280,7 +280,7 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
       if mode == :ro do
         "read-only (shell ro)"
       else
-        "writable worktree; git writes require approval (shell #{mode})"
+        "writable worktree (shell #{mode})"
       end
     end
   end

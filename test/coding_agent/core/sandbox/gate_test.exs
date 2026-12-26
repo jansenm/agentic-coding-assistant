@@ -139,6 +139,46 @@ defmodule CodingAgent.Core.Sandbox.GateTest do
       assert state.status == :interrupted
     end
 
+    test "git is allow-by-default, write operations included" do
+      # ADR 015's gate rule: git is allow-by-default like shell. The gate had
+      # grown a read/write classification of its own and asked for EVERY write
+      # operation, so `git commit` cost a keystroke on every turn.
+      id = "conf-git-allow-#{System.unique_integer()}"
+      start_session(id)
+
+      :ok =
+        gate(id, [
+          %{id: "c1", name: "git", arguments: %{"args" => ["status"]}},
+          %{id: "c2", name: "git", arguments: %{"args" => ["commit", "-m", "x"]}},
+          %{id: "c3", name: "git", arguments: %{"args" => ["push"]}}
+        ])
+
+      {:ok, state} = Session.state(id)
+      refute state.status == :interrupted
+      assert state.pending_tool_calls == []
+    end
+
+    test "a stated git escalation still asks" do
+      id = "conf-git-esc-#{System.unique_integer()}"
+      start_session(id)
+
+      :ok =
+        gate(id, [
+          %{
+            id: "c1",
+            name: "git",
+            arguments: %{
+              "args" => ["fetch"],
+              "network" => true,
+              "reason" => "fetch the remote before rebasing"
+            }
+          }
+        ])
+
+      {:ok, state} = Session.state(id)
+      assert state.status == :interrupted
+    end
+
     test "an explicit policy deny still wins over confinement" do
       id = "conf-deny-#{System.unique_integer()}"
       toml = "[permissions.shell]\n\"*\" = \"deny\"\n"

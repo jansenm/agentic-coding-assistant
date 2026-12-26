@@ -352,9 +352,23 @@ defmodule CodingAgent.Core.Session.Gate do
     if Shell.escalated?(args), do: :ask, else: :allow
   end
 
-  # git grants `change_vcs` in an owned writable sandbox, so a write
-  # operation asks for approval there; a read-only sandbox refuses writes.
-  # Network is still the per-call escalation and always asks.
+  # git is allow-by-default like shell (ADR 015's gate rule, amended
+  # 2026-10-17: "the goal is to protect against dumb mistakes, not to
+  # re-review every git call"). Classifying read vs write subcommands was
+  # considered and rejected there — but it came back in through this
+  # fallback, which asked for every write operation and so made `git commit`
+  # a dialog on every single turn.
+  #
+  # Two things still stop a call:
+  #
+  #   * a stated escalation (`network`) — it widens the profile, so the
+  #     human sees the grant (ADR 015); `change_vcs` is not git's to state,
+  #     its profile grants the VCS write unconditionally;
+  #   * a READ-ONLY sandbox with a write operation — refused, never asked:
+  #     approving would run a write the profile cannot honour.
+  #
+  # A user who finds git too risky writes `[permissions.git] "*" = "ask"`
+  # in permissions.toml; an explicit entry always wins over this fallback.
   defp fallback_for("git", args, opts) do
     sandbox = Keyword.get(opts, :sandbox)
 
@@ -365,9 +379,6 @@ defmodule CodingAgent.Core.Session.Gate do
       sandbox && CodingAgent.Core.Workspace.Sandbox.read_only?(sandbox) &&
           Git.write_operation?(args) ->
         :deny
-
-      sandbox && Git.write_operation?(args) ->
-        :ask
 
       true ->
         :allow
