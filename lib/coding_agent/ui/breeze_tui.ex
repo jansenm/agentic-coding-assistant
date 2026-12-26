@@ -27,7 +27,7 @@ defmodule CodingAgent.UI.BreezeTui do
   alias CodingAgent.Core.Tools.{Escalation, ListFiles}
   alias CodingAgent.Core.Workspace
   alias CodingAgent.Core.Workspace.Review
-  alias CodingAgent.UI.Breeze.{ComposerImplicit, Dialog, Sidebar, Transcript}
+  alias CodingAgent.UI.Breeze.{ComposerImplicit, Dialog, KeyEvent, Sidebar, Transcript}
 
   alias CodingAgent.UI.{
     About,
@@ -7286,42 +7286,10 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp label_of(_option), do: ""
 
-  defp printable_input(%{"key" => key} = event) when is_binary(key) do
-    cond do
-      modified_input?(event) ->
-        nil
-
-      truthy?(Map.get(event, "__batched_printable__")) ->
-        if printable_text?(key), do: key, else: nil
-
-      single_printable_grapheme?(key) ->
-        key
-
-      true ->
-        nil
-    end
-  end
-
-  defp printable_input(_), do: nil
-
-  defp modified_input?(event) do
-    truthy?(Map.get(event, "ctrlKey")) or truthy?(Map.get(event, "altKey")) or
-      truthy?(Map.get(event, "metaKey"))
-  end
-
-  defp single_printable_grapheme?(key) do
-    String.length(key) == 1 and printable_text?(key)
-  end
-
-  defp printable_text?(text) when is_binary(text) do
-    text != "" and String.printable?(text) and
-      Enum.all?(String.graphemes(text), fn grapheme ->
-        grapheme not in ["\n", "\r", "\t", "\v", "\f"] and
-          not Enum.any?(String.to_charlist(grapheme), fn cp -> cp in 0..31 or cp == 127 end)
-      end)
-  end
-
-  defp truthy?(value), do: value in [true, "true"]
+  # The composer implicit decides the same question for the composer buffer;
+  # both go through KeyEvent so a terminal that reports "true" instead of true
+  # cannot be handled correctly in one place and wrongly in the other.
+  defp printable_input(event), do: KeyEvent.printable_input(event)
 
   defp ui_task_failed(term, :run, reason),
     do: fail_async(term, "could not start the turn", reason)

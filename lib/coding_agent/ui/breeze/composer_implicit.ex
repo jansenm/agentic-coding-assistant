@@ -28,6 +28,7 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
   @behaviour Breeze.Implicit
 
   alias Breeze.Implicit.{Textarea, TextEditor}
+  alias CodingAgent.UI.Breeze.KeyEvent
   alias CodingAgent.UI.Keymap
 
   @default_send_spec "ctrl-enter,shift-enter,alt-enter"
@@ -218,9 +219,9 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
   end
 
   defp build_keymap_event(name, event) do
-    ctrl? = truthy?(Map.get(event, "ctrlKey"))
-    alt? = truthy?(Map.get(event, "altKey"))
-    shift? = truthy?(Map.get(event, "shiftKey"))
+    ctrl? = KeyEvent.truthy?(Map.get(event, "ctrlKey"))
+    alt? = KeyEvent.truthy?(Map.get(event, "altKey"))
+    shift? = KeyEvent.truthy?(Map.get(event, "shiftKey"))
 
     cond do
       ctrl? and name == "enter" ->
@@ -249,8 +250,6 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
       key -> %{key: key, mod: mod}
     end
   end
-
-  defp truthy?(value), do: value in [true, "true"]
 
   # -- Editing actions (ADR 021: the keymap is the single authority) --------
 
@@ -318,10 +317,10 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
 
   defp fallback_input(%{"key" => _key} = event, state) do
     cond do
-      truthy?(Map.get(event, "__batched_printable__")) ->
+      KeyEvent.batched_printable?(event) ->
         Textarea.handle_event(:input, event, state)
 
-      plain_text_event?(event) ->
+      KeyEvent.plain_text?(event) ->
         Textarea.handle_event(:input, event, state)
 
       true ->
@@ -330,23 +329,4 @@ defmodule CodingAgent.UI.Breeze.ComposerImplicit do
   end
 
   defp fallback_input(event, state), do: Textarea.handle_event(:input, event, state)
-
-  defp plain_text_event?(%{"key" => key} = event) when is_binary(key) do
-    not modified_input?(event) and String.length(key) == 1 and printable_text?(key)
-  end
-
-  defp plain_text_event?(_event), do: false
-
-  defp modified_input?(event) do
-    truthy?(Map.get(event, "ctrlKey")) or truthy?(Map.get(event, "altKey")) or
-      truthy?(Map.get(event, "metaKey"))
-  end
-
-  defp printable_text?(text) do
-    text != "" and String.printable?(text) and
-      Enum.all?(String.graphemes(text), fn grapheme ->
-        grapheme not in ["\n", "\r", "\t", "\v", "\f"] and
-          not Enum.any?(String.to_charlist(grapheme), fn cp -> cp in 0..31 or cp == 127 end)
-      end)
-  end
 end
