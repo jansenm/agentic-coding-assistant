@@ -1181,7 +1181,12 @@ defmodule CodingAgent.UI.BreezeTuiTest do
         60
       )
 
-    assert reasoning.label_class == "italic text-muted"
+    # NOT `text-muted`: with the default theme (system16, no palette probe)
+    # `muted` resolves to the foreground, so the class was a no-op and the
+    # thinking trace looked exactly like the answer. ANSI 8 is the terminal's
+    # grey — dimmer than the body under every theme.
+    assert reasoning.label_class == "italic text-8"
+    assert reasoning.body_class == "text-8"
 
     assert Enum.all?(reasoning.markdown_spans, fn span ->
              span.style[:italic] == true and
@@ -1196,7 +1201,18 @@ defmodule CodingAgent.UI.BreezeTuiTest do
       )
 
     assert assistant.label_class == "bold text-success"
+    assert assistant.body_class == "text"
     refute Enum.all?(assistant.markdown_spans, &(&1.style[:italic] == true))
+  end
+
+  test "text-8 really is dimmer than the body under the default theme" do
+    # The claim above, measured instead of assumed: `muted` is the
+    # foreground here, `8` is not.
+    theme = Breeze.Theme.new(nil)
+
+    assert Breeze.Theme.color(theme, :muted) == Breeze.Theme.color(theme, :text)
+    assert Breeze.Theme.resolve_class_color(theme, "8") == 8
+    assert Breeze.Theme.resolve_class_color(theme, "8") != Breeze.Theme.color(theme, :text)
   end
 
   test "printable input recovers when focus is stale and no modal is open" do

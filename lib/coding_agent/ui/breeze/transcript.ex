@@ -31,14 +31,21 @@ defmodule CodingAgent.UI.Breeze.Transcript do
 
   @markdown_roles [:assistant, :reasoning, :summary]
 
+  # The dimmed colour class for thinking (see `role_body_class/1`).
+  @reasoning_class "text-8"
+
   @spec format_for_scrollback(entry() | map()) :: String.t()
   def format_for_scrollback(%{text: text} = entry) do
     role = Map.get(entry, :role, :info)
     label = Map.get(entry, :label) || entry_label(role, Map.get(entry, :agent))
-    color = role_color(role)
+    # Scrollback is painted by the TERMINAL, not by Breeze, so `text-8` is not
+    # available here: reasoning's role colour IS bright black, the same grey,
+    # and it covers the body too — colouring only the label left the trace at
+    # full brightness.
+    style = [role_color(role), :bright]
 
     IO.ANSI.format(
-      [:reset, color, :bright, label, :reset, "  ", text, "\n"],
+      [:reset, style, label, :reset, "  ", style, text, :reset, "\n"],
       true
     )
     |> IO.iodata_to_binary()
@@ -196,7 +203,9 @@ defmodule CodingAgent.UI.Breeze.Transcript do
 
   defp role_color(:user), do: :cyan
   defp role_color(:assistant), do: :green
-  defp role_color(:reasoning), do: :yellow
+  # bright black = the terminal's grey (ANSI 8), the inline twin of the
+  # panel's `text-8`; thinking must not be as loud as the answer.
+  defp role_color(:reasoning), do: :black
   defp role_color(:tool), do: :magenta
   defp role_color(:info), do: :blue
   defp role_color(:summary), do: :cyan
@@ -205,13 +214,20 @@ defmodule CodingAgent.UI.Breeze.Transcript do
 
   defp role_label_class(:user), do: "bold text-primary"
   defp role_label_class(:assistant), do: "bold text-success"
-  defp role_label_class(:reasoning), do: "italic text-muted"
+  defp role_label_class(:reasoning), do: "italic " <> @reasoning_class
   defp role_label_class(:tool), do: "bold text-accent"
   defp role_label_class(:summary), do: "bold text-primary"
   defp role_label_class(:handoff), do: "bold text-primary"
   defp role_label_class(_), do: "text-primary"
 
-  defp role_body_class(:reasoning), do: "text-muted"
+  # Thinking is subordinate to the answer, and `text-muted` cannot express
+  # that: with the default theme (`system16`, no palette probe) `muted` IS
+  # the foreground, so the class paints the same colour as `text` and the
+  # trace reads as part of the answer (measured: `color(:muted) == 7`,
+  # `color(:text) == 7`). ANSI index 8 is the terminal's own grey — dimmer
+  # than the body everywhere, theme-independent, and about 80% of the
+  # foreground's presence.
+  defp role_body_class(:reasoning), do: @reasoning_class
   defp role_body_class(:tool), do: "text-muted"
   defp role_body_class(_), do: "text"
 
