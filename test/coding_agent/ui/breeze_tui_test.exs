@@ -1205,6 +1205,39 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     refute Enum.all?(assistant.markdown_spans, &(&1.style[:italic] == true))
   end
 
+  test "tool output is dimmed too, and only the label carries the role colour" do
+    tool =
+      CodingAgent.UI.Breeze.Transcript.panel_view(
+        %{role: :tool, label: "tool · shell", text: "$ ls\nfile.txt"},
+        60
+      )
+
+    # Same reason as thinking: `text-muted` is the foreground under the
+    # default theme, so tool output sat at the answer's brightness.
+    assert tool.body_class == "text-8"
+    assert tool.label_class == "bold text-accent"
+
+    scrollback =
+      CodingAgent.UI.Breeze.Transcript.format_for_scrollback(%{
+        role: :tool,
+        label: "tool · shell",
+        text: "file.txt"
+      })
+
+    # the label keeps its colour, the body is dimmed (bright black = ANSI 8)
+    assert scrollback =~ "\e[35m\e[1mtool · shell"
+    assert scrollback =~ "\e[30m\e[1mfile.txt"
+
+    answer =
+      CodingAgent.UI.Breeze.Transcript.format_for_scrollback(%{
+        role: :assistant,
+        text: "the answer"
+      })
+
+    # the answer is not dimmed: no colour prefix before its body
+    assert answer =~ "\e[0m  the answer"
+  end
+
   test "text-8 really is dimmer than the body under the default theme" do
     # The claim above, measured instead of assumed: `muted` is the
     # foreground here, `8` is not.

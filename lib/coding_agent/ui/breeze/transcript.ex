@@ -31,25 +31,44 @@ defmodule CodingAgent.UI.Breeze.Transcript do
 
   @markdown_roles [:assistant, :reasoning, :summary]
 
-  # The dimmed colour class for thinking (see `role_body_class/1`).
-  @reasoning_class "text-8"
+  # The dimmed colour class for subordinate content (see
+  # `role_body_class/1`): thinking and tool output.
+  @dim_class "text-8"
+
+  # Roles whose CONTENT is supporting material, not the answer.
+  @dim_roles [:reasoning, :tool]
 
   @spec format_for_scrollback(entry() | map()) :: String.t()
   def format_for_scrollback(%{text: text} = entry) do
     role = Map.get(entry, :role, :info)
     label = Map.get(entry, :label) || entry_label(role, Map.get(entry, :agent))
-    # Scrollback is painted by the TERMINAL, not by Breeze, so `text-8` is not
-    # available here: reasoning's role colour IS bright black, the same grey,
-    # and it covers the body too — colouring only the label left the trace at
-    # full brightness.
-    style = [role_color(role), :bright]
+    label_style = [role_color(role), :bright]
 
+    # Scrollback is painted by the TERMINAL, not by Breeze, so the `text-8`
+    # class does not exist here. Supporting content (thinking, tool output) is
+    # dimmed with bright black — the same grey index — while the label keeps
+    # the role's own colour so the entry stays identifiable.
     IO.ANSI.format(
-      [:reset, style, label, :reset, "  ", style, text, :reset, "\n"],
+      [
+        :reset,
+        label_style,
+        label,
+        :reset,
+        "  ",
+        body_style(role),
+        text,
+        :reset,
+        "\n"
+      ],
       true
     )
     |> IO.iodata_to_binary()
   end
+
+  # The body's ANSI prefix: dim for supporting content, nothing (inherit the
+  # terminal's default) for the answer itself.
+  defp body_style(role) when role in @dim_roles, do: [:black, :bright]
+  defp body_style(_role), do: []
 
   @doc """
   Render markdown for a transcript entry as Breeze text spans, stripping the
@@ -214,21 +233,22 @@ defmodule CodingAgent.UI.Breeze.Transcript do
 
   defp role_label_class(:user), do: "bold text-primary"
   defp role_label_class(:assistant), do: "bold text-success"
-  defp role_label_class(:reasoning), do: "italic " <> @reasoning_class
+  defp role_label_class(:reasoning), do: "italic " <> @dim_class
   defp role_label_class(:tool), do: "bold text-accent"
   defp role_label_class(:summary), do: "bold text-primary"
   defp role_label_class(:handoff), do: "bold text-primary"
   defp role_label_class(_), do: "text-primary"
 
-  # Thinking is subordinate to the answer, and `text-muted` cannot express
-  # that: with the default theme (`system16`, no palette probe) `muted` IS
+  # Supporting content — thinking AND tool output — is subordinate to the
+  # answer, and `text-muted` cannot express that: with the default theme
+  # (`system16`, no palette probe) `muted` IS
   # the foreground, so the class paints the same colour as `text` and the
   # trace reads as part of the answer (measured: `color(:muted) == 7`,
   # `color(:text) == 7`). ANSI index 8 is the terminal's own grey — dimmer
   # than the body everywhere, theme-independent, and about 80% of the
   # foreground's presence.
-  defp role_body_class(:reasoning), do: @reasoning_class
-  defp role_body_class(:tool), do: "text-muted"
+  defp role_body_class(:reasoning), do: @dim_class
+  defp role_body_class(:tool), do: @dim_class
   defp role_body_class(_), do: "text"
 
   # -- layout / viewport (ADR 028, ported to Breeze) --------------------------
