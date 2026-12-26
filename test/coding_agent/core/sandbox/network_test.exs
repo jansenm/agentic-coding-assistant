@@ -48,6 +48,32 @@ defmodule CodingAgent.Core.Sandbox.NetworkTest do
     end
   end
 
+  describe "requested?/1" do
+    test "a project layer that asks counts as a request" do
+      assert Network.requested?([%{}, %{}, layer("full")])
+      assert Network.requested?([%{}, %{}, %{}, layer("full")])
+    end
+
+    test "no project layer, or a project layer saying off, is no request" do
+      refute Network.requested?([])
+      refute Network.requested?([%{}, %{}])
+      refute Network.requested?([%{}, %{}, layer("off")])
+      refute Network.requested?([layer("full"), layer("full")])
+    end
+
+    test "a request is a request even when the policy already grants it" do
+      # the two questions are independent: the repo states a wish, the
+      # shipped/global layers decide the policy
+      assert Network.requested?([layer("full"), %{}, layer("full")])
+    end
+
+    test "a typo in the request is an error, not silence" do
+      assert_raise ArgumentError, ~r/invalid \[sandbox\] network/, fn ->
+        Network.requested?([%{}, %{}, layer("yes")])
+      end
+    end
+  end
+
   describe "full?/1 and label/1" do
     test "only :full is full" do
       assert Network.full?(:full)

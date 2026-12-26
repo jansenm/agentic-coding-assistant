@@ -58,6 +58,25 @@ defmodule CodingAgent.Core.Sandbox.Network do
     end
   end
 
+  @doc """
+  Whether a PROJECT layer asks for the network.
+
+  The same layers `from_layers/1` reads, but the other way round: the layers
+  it must IGNORE are the ones this one reads. A repository cannot grant
+  itself the network, but it is the one place that knows it needs it, so
+  what it writes in its own `.coding-agent/config.toml` is a REQUEST the
+  human answers — see `CodingAgent.Core.Sandbox.Network.Trust`.
+
+  An unknown value raises here too: a repository that typos its request
+  must be told, not silently ignored.
+  """
+  @spec requested?([map()]) :: boolean()
+  def requested?(layers) when is_list(layers) do
+    layers
+    |> Enum.drop(2)
+    |> Enum.any?(&(value(section(&1)) == :full))
+  end
+
   @doc "The policy when no configuration names one: no network."
   @spec default() :: policy()
   def default, do: :off
