@@ -6,10 +6,11 @@ SPDX-License-Identifier: MPL-2.0
 
 # TODO — der aktive Backlog (Features)
 
-Stand: 2026-10-04, Branch `dev/mjansen`. Diese Datei ist der **kurzfristige
-Feature-Backlog**: was als Nächstes gebaut oder entschieden werden will.
-Der große Plan steht in `ROADMAP.md` (Phasen, Produktthese, „Later“-Ideen,
-Ground Rules), **Entscheidungen** in den ADRs (`docs/source/decisions/`).
+Stand: 2026-12-26, Branch `feature/workspace-integration`. Diese Datei ist der
+**kurzfristige Feature-Backlog**: was als Nächstes gebaut oder entschieden
+werden will. Der große Plan steht in `ROADMAP.md` (Phasen, Produktthese,
+„Later“-Ideen, Ground Rules), **Entscheidungen** in den ADRs
+(`docs/source/decisions/`).
 
 **Erledigtes fällt hier raus.** Die Commits und die ADRs sind der Record —
 es gibt bewusst keine „Erledigt“-Chronik mehr. Review-Befunde und
@@ -17,37 +18,42 @@ Harness-Feedback sind **Issues im GitHub-Projekt** (ein Issue je Befund, die
 Nummer im Titel ist die ID, Konvention in `review-process.md`); sie gehören
 nicht in diese Datei.
 
-Querverweise der ADRs („T4“, „B3“, „the rival-opencode list“) beziehen sich
-auf die Nummern in dieser Datei; die historische Herkunft ist im jeweiligen
-ADR vermerkt.
+Die früheren Nummernkreise **T1–T15** („offen gegen opencode“) und **B1–B7**
+(Dogfooding-Blocker) sind geschlossen und werden **nicht neu vergeben**. ADRs,
+die „T4“/„B3“/„B7“ zitieren, meinen diese historische Liste; die Herkunft
+steht im jeweiligen ADR. Offen aus diesen Listen sind nur noch die unten
+stehenden Punkte, jetzt ohne Nummer.
+
+Die Runde-1–5-Notizen der Ratatui-Ära (`Styles`, `Palette`, `Composer`,
+`LiveBand`, `CellSession`, `TuiCase`, `TranscriptView`, `ui/tui.ex`) sind
+**gelöscht, nicht umgeschrieben**: diese Module existieren nicht mehr. Wo ein
+Punkt inhaltlich weiterlebt, steht er hier mit seinem heutigen Ort; alles
+andere ist mit dem Breeze-Umzug (ADR 056) gegenstandslos geworden.
 
 ## Offene Aufgaben (Owner)
 
-* **TUI: volle Breite.** Der Owner kann die Tabelle nicht lesen — der
-  „reading measure“ (`@measure 100` in `lib/coding_agent/ui/tui.ex`,
-  `content_width/1 min(w, @measure)`) deckelt jede breite Ansicht
-  (Transkript, Composer, Overlays) auf ~100 Spalten und zentriert sie.
-  Wunsch: die **volle Breite** nutzen. Betrifft mehrere Stellen
-  (`content_width/1`, `min(@measure + 2, …)` in den Overlays, die
-  Composer-Split-Logik) — ein gemeinsamer Ort statt sechs Literale.
-* **Ask-Dialog: ALT/Shift+Enter im Freitext.** Im Frage-Dialog
-  („type your own“, `question_prompt.custom`) sind ALT+Enter/Shift+Enter
-  laut Keymap `:insert_newline`; der Wizard routet aber nur
-  `:enter`/`:esc`/`:backspace`/Pfeile und **verwirft** das Newline —
-  unklar, ob es dabei auch den Custom-Puffer leert (Owner-Report:
-  „löscht was ich geschrieben habe“). Reproduzieren, dann entscheiden:
-  Newline einfügen (mehrzeiliger Freitext) oder Tastenkombination
-  ignorieren, ohne den Puffer anzufassen.
+* **Ask-Dialog: ALT/Shift+Enter im Freitext.** Im Frage-Dialog („type your
+  own“) sind ALT+Enter/Shift+Enter laut Keymap `:insert_newline`; der Wizard
+  routet aber nur Enter/Escape/Backspace/Pfeile und druckbare Zeichen
+  (`question_input/2`) — die Kombination fällt in den `nil`-Zweig und wird
+  **verworfen**, ohne den Custom-Puffer anzufassen. Der Owner-Report („löscht
+  was ich geschrieben habe“) ist damit noch nicht erklärt: entweder kommt der
+  Verlust aus dem Fallback in `composer_fallback_input/3`, oder aus dem
+  Verhalten von Breeze beim Fokuswechsel. Reproduzieren, dann entscheiden:
+  Newline einfügen (mehrzeiliger Freitext) oder Kombination ignorieren, ohne
+  den Puffer anzufassen.
 * **Teil-Repo (`workdir`):** geplant, aber noch nicht gebaut — der Sandbox-Root
   bleibt das aktuelle Verzeichnis (Kontext), ein **explizit konfiguriertes**
   Unterverzeichnis (`[scope] workdir` in `config.toml`) soll die Schreibgrenze
   sein (nur Schreiben scope-beschränkt, Lesen bleibt scope-weit), mit klarer
   Fehlermeldung außerhalb. Undo/Checkpoint bekommt damit seinen Umfang;
-  Alternative „eigenes Shadow-`.git` statt Nutzer-Repo" besprochen,
+  Alternative „eigenes Shadow-`.git` statt Nutzer-Repo“ besprochen,
   zurückgestellt.
-* **Projekt-`ui.toml`-Pfad ist tot.** `Keymap.load/0` liest nur global; ein
-  Projekt-`ui.toml` wird nicht gelesen. Entweder verdrahten oder den Pfad
-  entfernen. Dazu: `Prompt.git_repo?/1` prüft nur den Scope-Root.
+* **Projekt-`ui.toml`-Pfad ist tot.** `Keymap.load/0` liest nur global
+  (`UserConfig.load_safe(nil)`); ein Projekt-`ui.toml` wird nicht gelesen.
+  Entweder verdrahten oder den Pfad entfernen. Dazu: `Prompt.git_repo?/1`
+  prüft nur `.git` im Scope-Root, nicht in den Sandbox-Roots eines
+  Multi-Sandbox-Workspace.
 * **Pro-Modell-Fenstertabelle?** Die Auflösung ist heute Key plus Katalog;
   offen ist, ob eine `[context_windows]`-Tabelle gewünscht ist (ADR 037).
 * **Borrowed Members: behalten oder entfernen?** Der aktuelle Usecase ist
@@ -59,6 +65,10 @@ ADR vermerkt.
   kein echter Bedarf zeigt, später vollständig entfernen (Gitspace
   `--borrow`/Ownership/Teardown-Unlink + Coding-Agent-Read-only-Sonderfall/
   Sidebar-Badge), statt einen dritten Ownership-Modus daraus zu machen.
+* **Arg-Editing im Approval-Dialog.** `decide_pending(term, :edit)` schreibt
+  heute nur „arg editing is not migrated to Breeze yet — use n to reject“.
+  Vor dem Breeze-Umzug war `e` als „soon“ reserviert; jetzt ist es eine
+  sichtbare Sackgasse. Entweder bauen oder die Taste aus dem Dialog nehmen.
 
 ## Zuerst: Live-Smoke
 
@@ -70,7 +80,7 @@ ADR vermerkt.
   `notes` steht — statt zu früh oder statt `notes`. **Entschieden
   (2026-09-30): erst messen, dann genau eine Nachschärfung**, wenn nötig in
   der **Tool-Beschreibung** (der Ort, an dem die Entscheidung fällt). *Keine*
-  Fahrplan-Semantik („nach jedem Todo compacten") — jeder Compact blockiert
+  Fahrplan-Semantik („nach jedem Todo compacten“) — jeder Compact blockiert
   Minuten Provider-Zeit und wirft Detail weg. Verworfene größere Option
   (nicht jetzt): ein dynamisches Rausch-Signal im Budget-Block.
 * **Frage-Dialog doppelt gestellt?** Der Race-Fix (ADR 027 Amendment) muss
@@ -90,27 +100,17 @@ ADR vermerkt.
   verständlich verweigert, und `shell`/`git` ohne Rückfrage laufen.
 * **hide für Dateien mit `--dev-bind`** wurde live gefunden und gefixt
   (Nodev-EACCES); ein Live-Lauf über die Mount-Konfiguration bestätigt es.
+* **Breeze-Terminal-Gates** (ADR 056, Task #107): Paste, Resize, Wide-Chars,
+  Scrollback/OSC 133 in echten Terminals — die Testläufe benutzen weiter
+  einen Fake-Adapter.
 
-## Offen gegen opencode (T-Liste)
+## Offen gegen opencode
 
-| # | Punkt | Stand |
-| --- | --- | --- |
-| T9 | `websearch` neben `webfetch` | offen (Such-API-Abhängigkeit; `webfetch` ist da) |
-| T10 | `patch_file` (mehrere exakte Ersetzungen in einem Call, **atomar**), danach Fuzzy-Match-Kette für `edit`/`patch_file` und LSP-Diagnostik | offen; hieß früher `apply_patch`. `edit` ist exakt-match-only (opencode hat 9 Fuzzy-Strategien + LSP-Diagnostik nach jedem Edit) |
-| T15 | `copy_file` / Kopieren | zurückgestellt — bisher nie gebraucht (nur rename). Wenn doch: evtl. `rsync` statt `cp`; `rsync` ist aber nicht POSIX-garantiert, `cp` schon (ADR 045, Non-Goal) |
-
-Erledigt und damit raus: T1–T8, T11–T14 (Commits und ADRs 024–044).
-
-## Dogfooding-Blocker (B)
-
-* **B5** Input-Auto-Wrap — **vom Owner vertagt** (2026-09-19), nicht
-  anfassen, ohne dass es weh tut. Messung für die Wiederaufnahme:
-  `%Textarea{}` hat **kein** `wrap`-Feld (die Crate `ratatui-textarea` 0.9.2
-  kann es nicht); eine lange Zeile rendert nur die ersten ~20 Spalten und
-  scrollt horizontal zum Cursor; `input_height/1` misst nur Newline-Zeilen.
-  Optionen: (a) Soft-Wrap im eigenen Render-Layer inkl. Cursor-Mapping und
-  Höhen-Mathematik, (b) NIF patchen/vendorn (nicht landbar), (c) „mehr Text
-  rechts“-Indikator (löst es nicht allein).
+| Punkt | Stand |
+| --- | --- |
+| `websearch` neben `webfetch` | offen (Such-API-Abhängigkeit; `webfetch` ist da) |
+| `patch_file` (mehrere exakte Ersetzungen in einem Call, **atomar**) | offen — es gibt nur `move_region` (eine Region, zwei Dateien, ADR 045) und `edit` (ein exakter Treffer). Offen bleibt der atomare Mehrfach-Edit und, danach, eine Fuzzy-Match-Kette plus LSP-Diagnostik nach dem Edit |
+| `copy_file` / Kopieren | zurückgestellt — bisher nie gebraucht (nur rename). Wenn doch: evtl. `rsync` statt `cp`; `rsync` ist aber nicht POSIX-garantiert, `cp` schon (ADR 045, Non-Goal) |
 
 ## Session-Storage (ADR 020)
 
@@ -121,27 +121,32 @@ Die Engine ist umgestellt (ADR 020 R16 + ADR 023). Offen:
   (ADR 020, Export). Nur anfassen, wenn Import gewollt ist.
 * Offene Fragen R-Nummern siehe ADR 020 selbst.
 
-## Struktur & Kosmetik (P4)
+## Struktur: `breeze_tui.ex`
 
-* `tui.ex` aufteilen (`4865` Zeilen auf `devel@ca6f734`; der interne Aufbau
-  ist nur durch `# --`-Kommentare getrennt) und den Mount-State **einmal**
-  definieren (`mount_picker` 122 Zeilen, `mount_session` 224 — Funktionsspanne
-  `defp` bis `end`). Die früheren Maße (`~114/~212`) waren die von `935cf92`,
-  dem Commit, in dem sie falsch waren.
-  → Fortschritt: `Sidebar`, `Dialogs`, `Stats`, `Overlay`, `Display`, `Tabs`
-  sind eigene Module; `tui.ex` 6044 → **4803**. Der Mount-State ist **offen**
-  (siehe „Maps → Structs", Punkt 1).
-* `TranscriptView.metrics/…` als **eine** Heimat der Pane-Geometrie — derzeit
-  verstreut (`content_width`, `pane_size`, Overlay-Raum).
-* `test_mode?`-Branches durch injizierte Behaviours ersetzen, wo sie schon
-  Bugs durchgelassen haben (8 Stellen in `tui.ex`).
-* **`shift+tab` (`back_tab`) ist ungebunden.** Die Bridge mappt den Code, der
-  Keymap bindet ihn nicht; das Intent-Vokabular (ADR 021) muss entscheiden,
-  was er bedeutet.
+`lib/coding_agent/ui/breeze_tui.ex` ist mit **9070 Zeilen, 618 `defp` und 69
+`handle_info`-Klauseln** die größte Datei im Baum (zuvor `ui/tui.ex`, 4803
+Zeilen — die Aufteilung in `Sidebar`/`Display`/`Tabs`/`Stats` ist mit dem
+Breeze-Umzug wieder zusammengelaufen). Der interne Aufbau ist nur durch 12
+`# --`-Kommentare getrennt. Kandidaten in der Reihenfolge, in der sie sich
+abtrennen lassen:
+
+* **Die Session-Events** (`handle_info({:agent, …})`-Familie) in ein Modul mit
+  dem View-State als Eingabe/Ausgabe — sie sind der Grund, warum die Datei
+  überhaupt so groß ist. Ein Schnitt hier macht `handle_info` prüfbar, ohne
+  einen Terminal zu starten.
+* **Der Mount-State** ist ein 93-Feld-`assigns`-Literal an einer Stelle
+  (`mount/2`, Zeilen 63–207), gelesen über 113 `Map.get(assigns, …)`. Siehe
+  „Maps → Structs“.
+* **Die Overlay-Renderer** (`overlay_lines/1` und die `*_overlay`-Familien)
+  sind reine Formatierung wie `Sidebar`/`Dialog` und brauchen keinen
+  View-State-Zugriff außer `assigns`.
+* **`test_mode?`-Branches** (44 Vorkommen: 43 hier, 1 in `stats.ex`) durch
+  injizierte Behaviours ersetzen, wo sie schon Bugs durchgelassen haben. Der
+  Timer-Block ist der Präzedenzfall: `arm_timer/5` fragt `test_mode?/1` jetzt
+  an **einer** Stelle statt in jedem Helfer.
 * **Glyph-Pässe** (kosmetisch, nur breitensichere geometrische Glyphen):
-  Approval-Dialog druckt noch `y = approve …`; Info-/Warn-/Fehlerzeilen tragen
-  `✖` als eingebackenen String statt eines rollen-gewählten Leitglyphs;
-  Picker-Zeilen nutzen `to_string(status)` statt `Styles.status_badge/1`.
+  Info-/Warn-/Fehlerzeilen tragen `✖` als eingebackenen String an 6 Stellen
+  statt eines rollen-gewählten Leitglyphs.
 
 ## Maps → Structs
 
@@ -151,56 +156,42 @@ Compile-Zeit feststehen, ist eine **Struct**, keine Map. Maps bleiben nur
 („Maps become structs when the shape is known"); hier steht, **was noch offen
 ist**.
 
-Zählung auf `dev/mjansen @ 4bf6063`:
-`grep -rl defstruct lib/ | wc -l` → **17 Module** (18 Vorkommen; `ui/tabs.ex`
-hat zwei), und `grep -rn '@type [A-Za-z_]* :: %{' lib/ | wc -l` → **26
-Map-Shapes**. Davon sind **4 Wörterbücher** (`Permissions.entries`,
-`Permissions.layer`, `Question.question`, `Keymap.t` — Keys nicht vorher
-bekannt), also **22 Records**, die eine Struct sein sollten.
+Zählung auf `feature/workspace-integration @ 73d9e53`:
+`grep -rl defstruct lib/ | wc -l` → **22 Module**, und
+`grep -rn '@type [A-Za-z_]* :: %{' lib/ | wc -l` → **41 Map-Shapes**. Davon
+sind **4 Wörterbücher** (`Permissions.entries`, `Permissions.layer`,
+`Question.question`, `Keymap.t` — Keys nicht vorher bekannt), also **37
+Records**, die eine Struct sein sollten. (Die alte Zählung „17 / 26“ war die
+der Ratatui-Ära.)
 
-### 1. Der TUI-State — die größte Lücke
+### 1. Der View-State — die größte Lücke
 
-`ui/tui.ex` hat **kein** `defstruct`: der State ist ein anonymes Map-Literal,
-und zwar **zweimal** — `mount_picker/4` (53 Felder) und `mount_session/3`
-(64 Felder), Union **67**. Zwei Literale derselben Form heißt: ein neues Feld
-einzutragen ist ein Edit an zwei Stellen, und ein Feld, das nur in einem steht,
-ist ein `nil` an der anderen.
+`BreezeTui` hat **kein** `defstruct`: der State ist ein 93-Feld-Literal in
+`mount/2`. Der Preis ist derselbe wie damals bei `ui/tui.ex`, nur größer
+geworden: 113 `Map.get(assigns, …)`-Lesezugriffe, davon ein Teil mit Default,
+sind die Stellen, an denen der Code *nicht weiß*, ob ein Feld existiert — in
+einer Struct wäre die Antwort „ja, und zwar mit genau diesem Wert“. Ein Feld,
+das nur der Aufrufer kennt, kann heute unbemerkt dazukommen.
 
-Belege für den Preis (gleiche Zählung):
-
-| Maß | Zahl |
-| --- | --- |
-| `%{state \| …}`-Updates | 123 |
-| `state.x`-Lesezugriffe | 176 |
-| `Map.get(state, :k)` | 80 (davon 33 **mit** Default) |
-
-Die 33 Defaults sind der eigentliche Befund: sie sind die Stellen, an denen
-der Code *nicht weiß*, ob das Feld existiert — und in einem `defstruct` wäre
-die Antwort „ja, und zwar mit genau diesem Wert". Ein Feld existiert heute
-sogar **gar nicht** im Literal: `:last_pane_rect` wird von
-`remember_pane_rect/1` per `Map.put/3` geschrieben und von
-`last_pane_rect/1` per `Map.get/2` gelesen (Poll-Erkennung, `68b9ecd`). Es
-funktioniert, weil Maps jedes Key aufnehmen; eine Struct hätte den Fehler beim
-ersten Compile gezeigt.
-
-Ein `%UI.State{}` ist damit kein Umbenennen, sondern eine **Inventur**: 67
-Felder wollen in Gruppen (Sitzung / Eingabe / Transkript / Tabs / Picker /
-Overlays) — genau die `# --`-Abschnitte, die heute nur Kommentare sind. Das
-ist der nächste große Schnitt nach `Tabs`.
+Ein `%BreezeTui.State{}` ist kein Umbenennen, sondern eine **Inventur**: 93
+Felder wollen in Gruppen (Sitzung / Eingabe / Transkript / Tabs / Overlays /
+Dialoge), und die 12 `# --`-Abschnitte sind der erste Entwurf dafür. Das ist
+der nächste große Schnitt. **Achtung:** der State kreuzt keine
+Persistenzgrenze (er lebt nur im View-Prozess), also ist hier kein
+`from_map/1` nötig.
 
 ### 2. Die Records mit den meisten Aufrufstellen
 
-Gemessen als Vorkommen von `Modul.typ` in `lib/` + `test/`:
-
-| Ort | Form | Refs | Warum es sich lohnt |
-| --- | --- | --- | --- |
-| `Core.Tools.scope` | `%{required(:root) => …, optional…}` | **30** | `%{root: …}` steht **15×** in **9** Dateien (davon `%{root: root}` 9×); jede Tool-Datei baut ihren Scope selbst, und `Tools.in_scope?/2`, `FileExec` und `Sandbox` lesen ihn unterschiedlich. Eine `Scope`-Struct mit `new/1` macht die 5 optionalen Felder (`mounts`, `session_id`, `shell_mode`, `depth`, `subagents`) zu benannten Feldern statt zu `Map.get`-Raten. **Größter Einzelgewinn.** |
-| `Core.Sandbox.profile` | `required`/`optional`-Map | 11 | Produzent (`Sandbox`) und Verbraucher (`Bwrap`, `Spill`, `Shell`) sind getrennte Module; ein Tippfehler im Grant-Namen fällt heute nur als „Grant fehlt" auf — also als stiller Rechteverlust (ADR 015: „must refuse, never silently widen"). |
-| `Core.Session.Export.data` | 7-Feld-Record | 7 | Wird nach JSON gerendert; die Feldnamen sind Vertrag. Struct + `Jason.Encoder`-Ableitung wäre **eine** Wahrheit statt String-Keys im Renderer. |
-| `Core.Costs.snapshot` | 6-Feld-Record | 6 | Zählerstände, die im Sidebar/`stats` landen. |
-| `Core.Sandbox.Mounts.t` | 3 Listen | 4 | Schon ein Record, nur ohne Struct — `%Mounts{}` wäre ein Ein-Zeilen-Umbau. |
-| `Core.Costs.balance` **und** `Core.Session.Usage.balance` | **zwei** identische 5-Feld-Shapes | 3 + 0 | Der Produzent (`Costs`) und der Speicher (`%Usage{balance:}`) definieren denselben Typ doppelt. Eine Struct (`Costs.Balance`) löscht die Kopie. |
-| `Core.Interrupt.snapshot` | 3-Feld-Record | 3 | Nur Diagnose/Test, aber der einzige Weg, den Interrupt-Zustand zu lesen. |
+| Ort | Form | Warum es sich lohnt |
+| --- | --- | --- |
+| `Core.Tools.scope` | 13-Feld-Map (`required(:root)`) | `%{root: …}` steht in 6 Tool-Dateien; `Tools.in_scope?/2`, `FileExec` und `Sandbox` lesen ihn unterschiedlich. Eine `Scope`-Struct mit `new/1` macht die optionalen Felder (`mounts`, `sandbox_id`, `ownership`, `role`, `policy`, …) zu benannten Feldern statt zu `Map.get`-Raten. **Größter Einzelgewinn.** |
+| `Core.Sandbox.profile` | `required`/`optional`-Map | Produzent (`Sandbox`) und Verbraucher (`Bwrap`, `Spill`, `Shell`) sind getrennte Module; ein Tippfehler im Grant-Namen fällt heute nur als „Grant fehlt“ auf — also als stiller Rechteverlust (ADR 015: „must refuse, never silently widen“). |
+| `UI.Commands.t` | 7-Feld-Record | Der Typ ist deklariert und wird an jeder Palette-Stelle als Map gebaut; ein Struct macht Tippfehler im Feldnamen zum Compile-Fehler. |
+| `UI.Menu.t` / `UI.Menu.item` | deklariert, **0 Referenzen** | Die einzige Stelle, die den Typ nennt, ist der Typ selbst; `menu_popup/1` baut eine Map daneben. Entweder Struct oder Typ löschen. |
+| `Core.Costs.balance` **und** `Core.Session.Usage.balance` | **zwei** zeichengleiche 5-Feld-Shapes | Der Produzent (`Costs`) und der Speicher (`%Usage{balance:}`) definieren denselben Typ doppelt. Eine Struct (`Costs.Balance`) löscht die Kopie. |
+| `Core.Session.Export.data` | 7-Feld-Record | Wird nach JSON gerendert; die Feldnamen sind Vertrag. Struct + `Jason.Encoder`-Ableitung wäre **eine** Wahrheit statt String-Keys im Renderer. |
+| `Core.Sandbox.Mounts.t` | 3 Listen | Schon ein Record, nur ohne Struct — `%Mounts{}` wäre ein Ein-Zeilen-Umbau. |
+| `Core.Interrupt.snapshot` | 3-Feld-Record | Nur Diagnose/Test, aber der einzige Weg, den Interrupt-Zustand zu lesen. |
 
 ### 3. Die kleinen Records (mechanisch, ein Record pro Commit)
 
@@ -210,18 +201,9 @@ zerlegt), `Core.Session.Gate.plan` (5 Buckets), `Core.Session.Timing.round`
 aber als Map), `Core.Checkpoint.t`, `Core.Spill.writer` (10 Felder,
 `File.io_device()` darin), `Core.Session.Subagent.result`,
 `Core.Providers.Discovery.model_entry`,
-`Core.Providers.Catalog.Refresh.report`, `UI.Styles.status_badge_t`
-(3 Felder, an 7 Stellen als Map gebaut), `UI.Commands.t` (16 Records über
-`cmd/6`), `UI.Keymap.event` und `UI.Keymap.pattern` (je 2 Felder — der
-Tastendruck-Pfad, also der heißeste; ein Struct ist hier vertretbar, aber
-nicht wichtig).
-
-**`UI.Menu.t` / `UI.Menu.item` sind der Sonderfall:** der Typ existiert,
-**keine** Stelle im Baum referenziert ihn (`Menu.t`/`Menu.item`: 0 Treffer),
-und der TUI hängt ein Feld an, das der Typ nicht kennt — der `/stats`-Popup
-setzt `width: 74` und liest es als `Map.get(menu_popup, :width, 60)`. Genau
-dieses „ein Feld, das nur der Aufrufer kennt" ist der Fehler, den eine Struct
-verhindert.
+`Core.Providers.Catalog.Refresh.report`, `UI.Keymap.event` und
+`UI.Keymap.pattern` (je 2 Felder — der Tastendruck-Pfad, also der heißeste;
+ein Struct ist hier vertretbar, aber nicht wichtig).
 
 ### 4. Was **Map bleiben soll** (Wörterbuch oder Fremdform)
 
@@ -230,8 +212,8 @@ verhindert.
 * `UI.Keymap.t` (`action => [pattern]`) — Nachschlagetabelle.
 * `Core.Session.Question.question` (`%{String.t() => …}`) — **die Form
   diktiert das Modell** (die Keys sind die Felder des `ask`-Arguments). Eine
-  Struct erst am Rand, wo wir sie lesen (`Dialogs`/`question_type/2`), nicht
-  als Speicherform.
+  Struct erst am Rand, wo wir sie lesen (`question_input/2`,
+  `overlay_lines/1`), nicht als Speicherform.
 * `Usage.marker` (`map() | nil`) — was der Provider zurückgibt.
 * `todos` und die Tool-Argumente — wie `question`, JSON des Modells. Eine
   Struct erst am Rand (`Prompt.fit_todos/1` liest heute
@@ -246,63 +228,80 @@ Map zu Struct wechselt, braucht `new/0` + `from_map/1` **an der Ladestelle**
 (`State.from_map/1`, wie `Usage.from_map/1` es vormacht) — nie eine Migration
 mitten im Code, und nie ein `Map.get` als Krücke an den Aufrufstellen.
 
+## UI — offen
 
-## UI-Redesign — offen
+Die Runden 1–5 der Ratatui-Ära sind mit dem Breeze-Umzug gegenstandslos; was
+inhaltlich weiterlebt, steht hier an seinem heutigen Ort
+(`Breeze.Sidebar`, `Breeze.Transcript`, `Breeze.Dialog`).
 
-Die Runden 1–5 sind umgesetzt (Palette/Styles, `UI.Composer`, Bottom-Row-Wegfall,
-`UI.LiveBand`, Sidebar-Neugliederung); Befunde und Entscheidungen stehen in
-ADR 018 und im `Styles`/`Palette`-Moduldoc. Offen:
-
-* **O2** Air pro Eintrag differenzieren (Vorschlag: tool 1 / info 1 /
-  reasoning 2 / assistant 3) statt `@air 3` überall.
-* **O3** Sidebar-Werte **rechtsbündig** ausrichten (Padding im `Paragraph`
-  oder echte `Table`); die Punktausrichtung ist erledigt
-  (`Styles.definition_list/2`).
-* **O5 — entschieden: ruhig lassen.** Die ~15 leeren Sidebar-Zeilen bleiben:
-  das Panel ist fertig gegliedert, der Leerraum darunter trägt keine
-  Information; Füllen wäre Dekoration. (Nicht neu aufwerfen.)
-* **O6/O12** Band interaktiv machen: Rail `▌` links, Provider/Effort
-  farbcodiert; das Band nimmt heute keine Tastendrücke. Berührt das
-  Padding-Entscheid (ADR 018 Amendment: 1 Zelle auf allen vier Seiten).
-* **O7** Sidebar entdoppeln (Modell/Effort raus, wenn das Band sie zeigt) —
-  das Band zeigt das Modell nur im Busy-Fall, die Duplikation im Idle bleibt.
-* **O8** Markdown-Politur: `#`-Präfixe bleiben sichtbar, Fences bleiben
-  literal, Inline-Code-bg ist hart `:black` (F9-Messung; die Crate
-  `tui-markdown` ist die Ursache, nicht `hard_breaks`).
-* **O10** „wide bar“ aus dem ratatui-Beispiel: Picker-Auswahlzeile oder
-  Vorbild für die Rail?
-* **O11** Latente Duplikation: `Tui.entry_widgets/3` baut Reasoning/Tool/Info-
-  Widgets nach, die `TranscriptView.widget_for/3` fürs Messen schon baut —
-  „measure = paint“ hält nur zufällig.
-* **O13** Overlay-Höhe jenseits des Popups: `budget`/`doom`/`question` klemmen
-  (Höhe auf `div(area.height, 2)` begrenzt), nur das Menü fenstert. Erst
-  relevant, wenn ein Overlay höher wird.
+* **Air pro Eintrag differenzieren.** `Transcript.layout_entry/2` hängt an
+  jeden Eintrag genau **eine** Leerzeile (`padding-bottom-1` der Breeze-Box).
+  Vorschlag unverändert: tool 1 / info 1 / reasoning 2 / assistant 3. Achtung:
+  die Höhe ist Teil der Messung (`height/2`), also nur gemeinsam mit dem
+  Renderer ändern.
+* **Sidebar-Werte rechtsbündig.** `Sidebar.row_lines/3` füllt den Wert links
+  auf (`String.pad_trailing(label, @label_width) <> " " <> value`); die
+  Punktausrichtung der Ratatui-Zeit ist damit weg, nicht ersetzt.
+* **Sidebar entdoppeln.** `model`, `provider` und `effort` stehen als eigene
+  Zeilen im Panel, obwohl das Modell beim Turn ohnehin im Header/Signatur
+  steht. Vor dem Breeze-Umzug war das Band die zweite Quelle; heute ist die
+  Frage nur noch „braucht die Sidebar diese drei Zeilen?“.
+* **Overlay-Höhe.** Alle Overlays bekommen jetzt eine `overlay_body_height`
+  und eine `.scroll`-Region, aber nur `:text_overlay` **schneidet** die Zeilen
+  auf diese Höhe (`Enum.slice/3`); `budget`/`doom`/`question`/`approval`
+  überlassen das Scrollen der Breeze-Komponente. Das ist konsistent, solange
+  die Komponente wirklich clippt — prüfen, sobald ein Overlay höher wird, als
+  das Panel ist.
+* **Markdown-Politur.** Erledigt ist: Heading-`#` wird in
+  `Transcript.render_markdown/3` entfernt (die Padding-Länge bleibt erhalten),
+  und Reasoning-Spans werden gedämpft. Offen bleibt die Farbgebung von
+  Inline-Code und Fences — sie kommt heute vollständig aus `Breeze.Markdown`
+  und ist damit keine Coding-Agent-Entscheidung mehr.
 
 ## TUI-Wunschliste (ROADMAP „Later“, Nutzerliste)
 
 * **Navigator** (ctrl-g: Go To Questions / Blocks) — vom Owner als
-  wertvollstes Stück bezeichnet; die Platzierungs-Mathematik existiert
-  (`block_at_row/2`).
+  wertvollstes Stück bezeichnet. Der frühere Anker `block_at_row/2` ist mit
+  `ui/tui.ex` verschwunden; die Aufgabe beginnt also mit der Frage, wie im
+  Breeze-Transcript überhaupt eine Zeile→Eintrag-Zuordnung entsteht
+  (`Transcript.viewport/4` liefert `{entry, top, height}` — das ist der
+  Anknüpfungspunkt).
 * **Frame-Scrolling-Artefakte** — der Owner fixt selbst, kein Stopper.
-* **Approval-Arg-Editing** im Dialog (`e` ist reserviert, zeigt „soon“).
+* **TUI: volle Breite.** Der frühere „reading measure“ (`@measure 100` in
+  `ui/tui.ex`, `content_width/1 min(w, @measure)`) ist mit der Datei
+  verschwunden: die Breiten kommen heute aus `Sidebar.layout_widths/2` und
+  deckeln nichts. Nur noch offen, ob der Owner damit zufrieden ist.
 
 ## UI-Leitplanken (bleiben; Heimatorte statt Alt-Doc)
 
-* Keine Farbe an der Aufrufstelle — nur Rollen/Surfaces
-  (`Styles`/`Palette`-Moduldoc).
+* Keine Farbe an der Aufrufstelle — Klassen kommen aus `Breeze.Dialog`
+  (`span/2`, `footer_lines/2`) und `Breeze.Sidebar`; ein View, der
+  `"text-warning"` von Hand setzt, ist ein Befund. Heute gibt es 69
+  Klass-Literale in `lib/coding_agent/ui/` (`text-muted` 64×,
+  `text-primary` 59×, `text-accent` 31×) — der Vorrat ist der Beleg, dass die
+  Regel noch nicht überall gilt.
 * `measure = paint`: Höhen-Rechnungen nur gemeinsam mit dem Renderer ändern
-  (ADR 028).
+  (ADR 028). `Transcript.layout_entry/2` ist der Ort, an dem beides
+  zusammenkommt.
 * Der Transcript-Hintergrund bleibt die Terminal-Vorgabe; nur App-Flächen
-  sind gefüllt (`Palette`).
-* Farb-Asserts nur über `CellSession` (`TuiCase`-Moduldoc zu
-  `start_cell_tui/2`).
+  sind gefüllt (`bg-panel`).
+* Farb-Asserts nur über den Test-Adapter, der die Zellen liest
+  (`Breeze.Test`), nicht über gerenderte Strings.
 * Was eigene Daten **und** eigene Funktionen hat, wird ein eigenes Modul
-  (Owner-Entscheidung; `Composer`/`LiveBand` sind die Präzedenzfälle).
+  (Owner-Entscheidung; `Breeze.KeyEvent` und `Breeze.Dialog` sind die
+  jüngsten Präzedenzfälle).
 
 ## Doku-Staleness
 
+* **ADR 028** nennt `TranscriptView.viewport/5`, `TranscriptView.total_height/3`
+  und `Tui.transcript_widgets/2` — keines dieser Module existiert. Heute ist
+  es `Breeze.Transcript.viewport/4`, `total_height/3` (nur noch Test-Primitiv)
+  und `layout_entry/2`. Der ADR-Text ist die Begründung, nicht die
+  Ortsangabe — die Modulnamen müssen aber stimmen.
 * **ADR 007** bleibt bewusst `Proposed`: die Spezialisten-Matrix ist ungebaut
   (ROADMAP „6c“), der Record ist ein Plan, keine Entscheidung.
+* **ADR 035** (`ex-ratatui`-Source-Build) ist `Superseded by ADR 056` und
+  bleibt als Record stehen.
 
 ## Offene ADR-Fragen
 
