@@ -496,13 +496,16 @@ defmodule CodingAgent.Core.WorkspaceMultiTest do
       assert plan.target_errors["missing"] =~ "beta"
       assert plan.target_errors["unknown"] =~ "unknown repo"
 
+      # A git WRITE operation on an owned, writable sandbox does not ask
+      # (ADR 015's gate rule); the borrowed sandbox still refuses it below.
       assert Enum.map(plan.auto, & &1.id) |> Enum.sort() == [
                "borrowed-shell",
                "owned-git-read",
+               "owned-git-write",
                "owned-write"
              ]
 
-      assert Enum.map(plan.pending, & &1.id) == ["owned-git-write"]
+      assert plan.pending == []
 
       assert Enum.map(plan.denied, & &1.id) |> Enum.sort() == [
                "borrowed-git-write",
