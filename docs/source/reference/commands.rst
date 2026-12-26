@@ -43,6 +43,14 @@ by ``test/coding_agent/ui/commands_test.exs`` and
      - Show the current workspace (or plain directory/cwd), bindings and
        sandbox/checkpoint context.
      -
+   * - ``/sandbox [revoke]``
+     - Show each repository's network state and why it is what it is: the
+       configured policy (shipped/global ``[sandbox] network``), whether the
+       repository itself asked for the network in its own
+       ``.coding-agent/config.toml``, and the machine-local grant recorded
+       for its identity (with the date). ``/sandbox revoke [repo]`` deletes a
+       grant — the view that grants a permission takes it back.
+     -
    * - ``/about``
      - Show application and environment information: version/build,
        runtime, session store and state paths, config paths, current

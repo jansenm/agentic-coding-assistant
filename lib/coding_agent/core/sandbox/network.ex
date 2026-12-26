@@ -127,6 +127,48 @@ defmodule CodingAgent.Core.Sandbox.Network do
 
   defp configured(_), do: nil
 
+  @typedoc """
+  What the network is doing for one sandbox, as the human sees it.
+
+    * `policy`  — what the shipped/global config says (`:off` unless it says
+      `full`);
+    * `request` — whether the PROJECT asked (its own config), which alone
+      grants nothing;
+    * `grant`   — the machine-local grant the human recorded, or `nil`;
+    * `allowed` — the answer that counts: policy or grant.
+  """
+  @type status :: %{
+          policy: policy(),
+          request: boolean(),
+          grant: %{String.t() => String.t()} | nil,
+          allowed: boolean()
+        }
+
+  @doc """
+  The network state of one sandbox for display (`/sandbox`, the startup
+  note), from the config layers of that sandbox.
+
+  The policy is read from the LAYERS, not from the sandbox's profile: a
+  view that answers "what does the config say" must not paraphrase a value
+  copied at session start. `allowed?/1` stays the runtime answer, so the two
+  can only disagree when the config changed under a running session — which
+  is exactly what this view is there to show.
+
+  Pure: it takes the layers rather than reading them, so the caller decides
+  which sandbox's config it means and this stays testable without files.
+  """
+  @spec status(term(), [map()]) :: status()
+  def status(sandbox_or_scope, layers) do
+    policy = from_layers(layers)
+
+    %{
+      policy: policy,
+      request: requested?(layers),
+      grant: Trust.grant_for(sandbox_or_scope),
+      allowed: full?(policy) or Trust.granted?(sandbox_or_scope)
+    }
+  end
+
   @doc "The spelling a human sees — `off` or `full`."
   @spec label(policy() | nil) :: String.t()
   def label(:full), do: "full"

@@ -103,6 +103,15 @@ defmodule CodingAgent.UI.Commands do
         category: "Workspaces"
       ),
       cmd(
+        "sandbox",
+        "show each sandbox's network policy, the repository's request and " <>
+          "the recorded grant (`/sandbox revoke [repo]` takes a grant back)",
+        "/sandbox [revoke]",
+        :show_sandbox,
+        arg: :optional,
+        category: "Workspaces"
+      ),
+      cmd(
         "about",
         "application, paths and environment information",
         "/about",

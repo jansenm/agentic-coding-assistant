@@ -37,6 +37,7 @@ defmodule CodingAgent.UI.BreezeTui do
     Keymap,
     Menu,
     ProviderHealth,
+    SandboxStatus,
     Scroll,
     Stats,
     Tabs
@@ -1636,6 +1637,30 @@ defmodule CodingAgent.UI.BreezeTui do
     term
     |> assign(overlay_lines: lines, overlay_title_override: "workspace")
     |> focus_overlay()
+  end
+
+  # `/sandbox` shows what the network is doing per repository and why; the
+  # one verb it takes is `revoke`, because the view that grants a permission
+  # should be able to take it back.
+  defp run_command(term, %{action: :show_sandbox}, args) do
+    sandboxes = session_sandboxes(term)
+
+    case args do
+      ["revoke" | rest] ->
+        note = "· " <> SandboxStatus.revoke(sandboxes, List.first(rest))
+        term |> append_entry(%{role: :info, text: note}) |> focus_composer()
+
+      _ ->
+        lines =
+          SandboxStatus.lines(
+            workspace: term.assigns.workspace,
+            sandboxes: sandboxes
+          )
+
+        term
+        |> assign(overlay_lines: lines, overlay_scroll: 0, overlay_title_override: "sandbox")
+        |> focus_overlay()
+    end
   end
 
   defp run_command(term, %{action: :show_about}, _args) do
@@ -6965,6 +6990,15 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp cancel_file_fetch(%{pid: pid}) when is_pid(pid), do: Process.exit(pid, :kill)
   defp cancel_file_fetch(_popup), do: :ok
+
+  # The member sandbox STRUCTS (not the display summaries): /sandbox asks
+  # them for their identity, their config layers and their grant.
+  defp session_sandboxes(term) do
+    case current_state(term) do
+      nil -> []
+      state -> State.sandboxes(state)
+    end
+  end
 
   defp current_state(term) do
     case Session.state(term.assigns.session_id) do
