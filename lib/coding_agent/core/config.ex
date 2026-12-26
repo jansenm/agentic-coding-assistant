@@ -66,6 +66,7 @@ defmodule CodingAgent.Core.Config do
           providers: %{String.t() => term()},
           mounts: Mounts.t(),
           env_defaults: %{String.t() => String.t()},
+          network: CodingAgent.Core.Sandbox.Network.policy(),
           agents: {:ok, [Agent.t()]} | {:error, [String.t()]}
         }
 
@@ -78,6 +79,7 @@ defmodule CodingAgent.Core.Config do
     :providers,
     :mounts,
     :env_defaults,
+    :network,
     :agents
   ]
 
@@ -108,6 +110,9 @@ defmodule CodingAgent.Core.Config do
       # the same non-elevation rule for the child environment a sandbox
       # runs with: a checked-out repository must not widen its own env.
       env_defaults: CodingAgent.Core.Sandbox.Env.from_layers(Map.get(layers, "config", [])),
+      # and the same rule for the network: shipped + global only, so a
+      # checked-out repository cannot give itself the network.
+      network: CodingAgent.Core.Sandbox.Network.from_layers(Map.get(layers, "config", [])),
       agents: Agent.load(workspace, sandbox)
     }
   end

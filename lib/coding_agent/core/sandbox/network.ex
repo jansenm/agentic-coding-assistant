@@ -60,6 +60,19 @@ defmodule CodingAgent.Core.Sandbox.Network do
   @spec default() :: policy()
   def default, do: :off
 
+  @doc """
+  A profile value read back as a policy: `:off` for anything that is not
+  `:full`.
+
+  Profiles are data that crosses a persistence boundary (a resumed session
+  heals its sandbox profile from a map), so an unreadable value here must
+  degrade to the SAFE side, not raise: `:off` is the restrictive answer.
+  """
+  @spec normalize(term()) :: policy()
+  def normalize(:full), do: :full
+  def normalize("full"), do: :full
+  def normalize(_), do: :off
+
   @doc "Whether `policy` gives the child the host's network namespace."
   @spec full?(policy() | nil) :: boolean()
   def full?(:full), do: true

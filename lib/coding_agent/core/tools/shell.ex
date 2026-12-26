@@ -52,6 +52,7 @@ defmodule CodingAgent.Core.Tools.Shell do
   """
 
   alias CodingAgent.Core.Exec
+  alias CodingAgent.Core.Sandbox.Network
   alias CodingAgent.Core.Tools
   alias CodingAgent.Core.Tools.Escalation
 
@@ -195,7 +196,7 @@ defmodule CodingAgent.Core.Tools.Shell do
     %{
       root: root,
       workspace_root: workspace_root(scope),
-      network: Escalation.granted?(args, :network),
+      network: network?(scope, args),
       change_vcs: Escalation.granted?(args, :change_vcs),
       # a read-only agent/sandbox cannot write the source either; an
       # unconfined sandbox refuses this rather than running read-write
@@ -207,6 +208,13 @@ defmodule CodingAgent.Core.Tools.Shell do
       ro: Map.get(mounts, :ro, []),
       hide: Map.get(mounts, :hide, [])
     }
+  end
+
+  # The network is granted either by THIS call (the escalation) or by the
+  # configured policy for the sandbox ([sandbox] network = "full"). The
+  # second form is what a build needs on every call, without a prompt.
+  defp network?(scope, args) do
+    Escalation.granted?(args, :network) or Network.full?(Map.get(scope, :network))
   end
 
   defp session_id(%{} = scope), do: Map.get(scope, :session_id)

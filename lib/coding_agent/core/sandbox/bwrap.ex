@@ -242,7 +242,13 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
       "/"
     ]
 
-    network = Map.get(profile, :network, false)
+    # Two sources, one answer: the call's escalation (a boolean) or the
+    # configured policy for this sandbox (`[sandbox] network = "full"`, an
+    # atom). Both mean "use the HOST's network namespace".
+    network =
+      Map.get(profile, :network, false) == true or
+        CodingAgent.Core.Sandbox.Network.full?(Map.get(profile, :network))
+
     change_vcs = Map.get(profile, :change_vcs, false)
     root_ro = Map.get(profile, :root_ro, false)
 

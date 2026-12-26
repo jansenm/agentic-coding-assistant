@@ -31,6 +31,7 @@ defmodule CodingAgent.Core.Tools.Git do
   """
 
   alias CodingAgent.Core.Exec
+  alias CodingAgent.Core.Sandbox.Network
   alias CodingAgent.Core.Tools
   alias CodingAgent.Core.Tools.Escalation
 
@@ -264,7 +265,7 @@ defmodule CodingAgent.Core.Tools.Git do
     %{
       root: scope.root,
       workspace_root: Map.get(scope, :workspace_root),
-      network: Escalation.granted?(args, :network),
+      network: network?(scope, args),
       change_vcs: not read_only,
       root_ro: read_only,
       session_id: Map.get(scope, :session_id),
@@ -274,6 +275,12 @@ defmodule CodingAgent.Core.Tools.Git do
       ro: Map.get(mounts, :ro, []),
       hide: Map.get(mounts, :hide, [])
     }
+  end
+
+  # Granted by this call's escalation, or by the sandbox's configured
+  # policy (`[sandbox] network = "full"`) — the same rule as `Shell`.
+  defp network?(scope, args) do
+    Escalation.granted?(args, :network) or Network.full?(Map.get(scope, :network))
   end
 
   defp coerce(secs) when is_integer(secs), do: {:ok, secs}

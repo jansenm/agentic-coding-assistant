@@ -127,6 +127,7 @@ defmodule CodingAgent.Core.Session.ToolRunner do
       role: Keyword.get(extras, :role),
       policy: Keyword.get(extras, :policy),
       mounts: mounts || Sandbox.Mounts.empty(),
+      network: Keyword.get(extras, :network, CodingAgent.Core.Sandbox.Network.default()),
       env: Keyword.get(extras, :env, %{}),
       sandbox_envs: Keyword.get(extras, :sandbox_envs, %{}),
       session_id: session_id,
@@ -164,6 +165,7 @@ defmodule CodingAgent.Core.Session.ToolRunner do
           role: sandbox && sandbox.role,
           policy: (sandbox && sandbox.policy) || state.policy,
           scratch: sandbox && sandbox.scratch,
+          network: MemberSandbox.network(sandbox),
           env: env_for(state, sandbox),
           sandbox_envs: CodingAgent.Core.Workspace.Environment.runtime_env(state.id),
           depth: state.depth,
@@ -192,6 +194,7 @@ defmodule CodingAgent.Core.Session.ToolRunner do
       role: sandbox.role,
       policy: sandbox.policy || state.policy,
       scratch: sandbox.scratch,
+      network: MemberSandbox.network(sandbox),
       env: env_for(state, sandbox),
       sandbox_envs: CodingAgent.Core.Workspace.Environment.runtime_env(state.id)
     )

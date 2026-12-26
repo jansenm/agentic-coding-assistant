@@ -1089,6 +1089,7 @@ defmodule CodingAgent.Core.Session do
 
             profile = %{
               mounts: snapshot.mounts,
+              network: snapshot.network,
               shell_mode: if(read_only, do: :ro, else: Permissions.shell_mode(final)),
               workspace_root: Workspace.root(workspace),
               ownership: sandbox.ownership,

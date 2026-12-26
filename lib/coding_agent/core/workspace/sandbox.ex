@@ -265,6 +265,20 @@ defmodule CodingAgent.Core.Workspace.Sandbox do
   def mounts(%__MODULE__{profile: %{mounts: nil}}), do: CodingAgent.Core.Sandbox.Mounts.empty()
   def mounts(%__MODULE__{}), do: CodingAgent.Core.Sandbox.Mounts.empty()
 
+  @doc """
+  The network policy stored in the sandbox profile (`:off` when absent).
+
+  The profile carries it from the session's config snapshot, so every tool
+  that builds a sandbox profile for this sandbox reads the same answer.
+  """
+  @spec network(t() | nil) :: CodingAgent.Core.Sandbox.Network.policy()
+  def network(nil), do: CodingAgent.Core.Sandbox.Network.default()
+
+  def network(%__MODULE__{profile: %{network: policy}}),
+    do: CodingAgent.Core.Sandbox.Network.normalize(policy)
+
+  def network(%__MODULE__{}), do: CodingAgent.Core.Sandbox.Network.default()
+
   @doc "A compact policy description for the approval dialog."
   @spec policy_short(t() | nil) :: String.t()
   def policy_short(nil), do: "read-only"

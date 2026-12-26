@@ -348,8 +348,16 @@ defmodule CodingAgent.Core.Session.Gate do
   # (network / change_vcs) widens the profile and therefore re-enables the
   # prompt. An explicit policy entry always wins over this fallback
   # (`Permissions.effective/4`).
-  defp fallback_for("shell", args, _opts) do
-    if Shell.escalated?(args), do: :ask, else: :allow
+  defp fallback_for("shell", args, opts) do
+    # A sandbox configured with `network = "full"` already has the host
+    # namespace on every call, so a stated network escalation grants
+    # nothing new and must not cost a keystroke. `change_vcs` still asks.
+    escalated =
+      if network_full?(opts),
+        do: Escalation.requested(args, [:change_vcs]),
+        else: Shell.escalations(args)
+
+    if escalated != [], do: :ask, else: :allow
   end
 
   # git is allow-by-default like shell (ADR 015's gate rule, amended
@@ -373,7 +381,7 @@ defmodule CodingAgent.Core.Session.Gate do
     sandbox = Keyword.get(opts, :sandbox)
 
     cond do
-      Escalation.requested?(args, Git.parameter_schema()) ->
+      network_pending?(args, opts) ->
         :ask
 
       sandbox && CodingAgent.Core.Workspace.Sandbox.read_only?(sandbox) &&
@@ -401,6 +409,29 @@ defmodule CodingAgent.Core.Session.Gate do
   end
 
   defp fallback_for_default(tool), do: Permissions.default_for(tool)
+
+  # Whether the sandbox's CONFIGURED policy already gives the network, so a
+  # call-level `network: true` adds nothing and needs no answer.
+  defp network_full?(opts) do
+    opts
+    |> Keyword.get(:sandbox)
+    |> CodingAgent.Core.Workspace.Sandbox.network()
+    |> CodingAgent.Core.Sandbox.Network.full?()
+  end
+
+  # git: the network escalation asked for, minus the part the policy grants.
+  defp network_pending?(args, opts) do
+    escalations = Escalation.of(Git.parameter_schema())
+
+    asked =
+      if network_full?(opts),
+        do: Enum.reject(escalations, &(&1 == :network)),
+        else: escalations
+
+    # `asked` is already a NAME list, so the plain reader applies — not
+    # `requested?/2`, which takes a tool's parameter schema.
+    Escalation.requested(args, asked) != []
+  end
 
   defp tool_name(name) when is_binary(name), do: name
   defp tool_name(other), do: to_string(other)
