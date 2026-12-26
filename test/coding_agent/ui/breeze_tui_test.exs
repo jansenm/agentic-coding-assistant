@@ -1012,7 +1012,17 @@ defmodule CodingAgent.UI.BreezeTuiTest do
 
     meta = Breeze.Test.metadata(session).assigns
     assert meta.status == :running
-    assert meta.spin_timer != nil, "the spinner must be armed again after an approval"
+
+    # The real assertion is that the glyph MOVES, not that the `spin_timer`
+    # assign is non-nil at one instant: a tick sets it back to nil and
+    # re-arms, so reading it once is a race (and it failed in the full suite
+    # for exactly that reason). `test_mode: false` arms wall-clock timers.
+    start_frame = meta.spin_frame
+
+    assert wait_until(fn ->
+             Breeze.Test.metadata(session).assigns.spin_frame != start_frame
+           end),
+           "the spinner must animate again after an approval"
   end
 
   test "Alt+Up/Down scroll line by line and Alt+Home/End jump to top and tail" do
