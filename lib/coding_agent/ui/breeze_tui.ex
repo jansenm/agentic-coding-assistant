@@ -62,6 +62,12 @@ defmodule CodingAgent.UI.BreezeTui do
   @stream_render_ms 60
   @spinner_frames ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
+  # The question dialog wraps at the dialog's width, but not at a wider one:
+  # on a 200-column terminal a sentence running the full width is harder to
+  # read than the same sentence in a narrow column, and the human is reading
+  # it in order to answer. 100 is the owner's number (2026-12-27).
+  @question_text_width 100
+
   @impl true
   def mount(opts, term) do
     mode = Keyword.get(opts, :mode, :panel)
@@ -8603,7 +8609,7 @@ defmodule CodingAgent.UI.BreezeTui do
       Map.get(assigns, :question_state) || initial_question_state(questions) ||
         %{index: 0, selected: [], answers: [], custom: nil, cursor: nil}
 
-    width = overlay_text_width(assigns)
+    width = min(overlay_text_width(assigns), @question_text_width)
     question = Enum.at(questions, qstate.index) || %{}
     options = Map.get(question, "options") || []
     multiple? = Map.get(question, "multiple") in [true, "true"]
