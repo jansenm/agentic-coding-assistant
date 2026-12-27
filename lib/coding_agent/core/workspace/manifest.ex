@@ -91,12 +91,21 @@ defmodule CodingAgent.Core.Workspace.Manifest do
   changed/missing/extra member (by name).
 
   A BORROWED member is a symlink to a checkout that belongs to ANOTHER
-  workspace, so it is compared by existence and kind only — its identity
-  spelling and its path are not the moving session's business: the target
-  workspace decides which directory is borrowed there, and the same repo may
-  be borrowed from a different topic without changing anything the session
-  can observe. An OWNED member is a worktree this workspace created, so all
-  five fields must match.
+  workspace, so only the TARGET side has to declare it: it is read-only, it
+  is not a worktree this session created, and it is not something a move
+  leaves behind. Its identity spelling and its path are not the moving
+  session's business either — the target workspace decides which directory
+  it borrows there, and the same repository may be borrowed from a different
+  topic without changing anything the session can observe.
+
+  The source side is a SNAPSHOT (the shape the session captured when it
+  started), so it goes stale the moment a workspace gains a member: a
+  session started before `breeze` was added still carries the old shape and
+  would otherwise refuse every move for a member it never had. That is why a
+  borrowed member missing on the source is not a difference.
+
+  An OWNED member is a worktree this workspace created, so it must exist on
+  both sides and all five fields must match.
   """
   @spec compare_shape([map()], [map()]) :: :ok | {:error, {:workspace_shape_mismatch, [map()]}}
   def compare_shape(source, target) when is_list(source) and is_list(target) do
@@ -135,10 +144,15 @@ defmodule CodingAgent.Core.Workspace.Manifest do
   def compare_shape(_source, _target),
     do: {:error, error(:invalid_manifest, "manifest shape must be a list")}
 
-  # `nil` on one side is a missing member — that is a difference whatever the
-  # ownership is (a borrowed member must still EXIST at the target).
   defp same_member?(nil, nil), do: true
-  defp same_member?(nil, _right), do: false
+
+  # The source snapshot predates the member: only the target has to declare
+  # it, and only for a borrow (an owned member is the session's own worktree).
+  defp same_member?(nil, right), do: borrowed?(right)
+
+  # The target lacks a member the session had — that is a real difference
+  # whatever its ownership is: a checkout this session could see would be
+  # gone after the move.
   defp same_member?(_left, nil), do: false
 
   defp same_member?(left, right) do

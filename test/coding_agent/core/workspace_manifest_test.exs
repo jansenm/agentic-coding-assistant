@@ -293,6 +293,64 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
 
       assert diff.name == "gitspace"
     end
+
+    test "a borrowed member the SOURCE snapshot predates is not a difference" do
+      # The source side is the shape the session captured when it started. A
+      # workspace that gained a borrowed member afterwards leaves a stale
+      # snapshot behind, and a move must not be refused for a member the
+      # session never had — the borrow is read-only and stays where it is.
+      only_owned = [
+        %{
+          "name" => "gitspace",
+          "repo_identity" => "github.com/jansenm/gitspace",
+          "ownership" => "owned",
+          "role" => nil,
+          "location" => "gitspace"
+        }
+      ]
+
+      with_borrow =
+        only_owned ++
+          [
+            %{
+              "name" => "breeze",
+              "repo_identity" => "github.com/Gazler/breeze",
+              "ownership" => "borrowed",
+              "role" => nil,
+              "location" => "/home/u/breeze/ws/breeze"
+            }
+          ]
+
+      assert :ok = Manifest.compare_shape(only_owned, with_borrow)
+
+      # The mirror image is a real difference: the target lacks a member the
+      # session could see, so that checkout would be gone after the move.
+      assert {:error, {:workspace_shape_mismatch, [diff]}} =
+               Manifest.compare_shape(with_borrow, only_owned)
+
+      assert diff.name == "breeze"
+      assert diff.target == nil
+
+      # An OWNED member missing from the snapshot is still a difference: that
+      # is the session's own worktree, not someone else's borrow.
+      owned_extra =
+        only_owned ++
+          [
+            %{
+              "name" => "extra",
+              "repo_identity" => "github.com/example/extra",
+              "ownership" => "owned",
+              "role" => nil,
+              "location" => "extra"
+            }
+          ]
+
+      assert {:error, {:workspace_shape_mismatch, [diff]}} =
+               Manifest.compare_shape(only_owned, owned_extra)
+
+      assert diff.name == "extra"
+      assert diff.source == nil
+    end
   end
 
   defp reverse_maps(map) when is_map(map) do
