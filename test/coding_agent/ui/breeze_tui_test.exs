@@ -2450,8 +2450,22 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert {:noreply, "question_custom", true} = Breeze.Test.input(session, "Delete")
     assert Breeze.Test.metadata(session).assigns.question_state.custom == "b"
 
-    # Enter confirms from the field, and the answer travels as typed.
-    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    # Enter is a newline, exactly as in the prompt; sending is the keymap's
+    # `send_input` (Ctrl+Enter by default), so both fields behave alike. The
+    # newline lands at the cursor, which `Home`+`Delete` above left at 0.
+    assert {:noreply, "question_custom", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.question_prompt != nil
+    assert meta.question_state.custom == "\nb"
+    # The field paints its own value on its own row under the "0." line, and
+    # the placeholder is gone once there is something to show.
+    rendered = Breeze.Test.render_text!(session)
+    assert rendered =~ "  b"
+    refute rendered =~ "Enter for a new line"
+
+    assert {:noreply, "composer", true} =
+             Breeze.Test.input(session, %{"key" => "Enter", "ctrlKey" => true})
+
     meta = Breeze.Test.metadata(session).assigns
     assert meta.question_prompt == nil
     assert meta.question_state == nil

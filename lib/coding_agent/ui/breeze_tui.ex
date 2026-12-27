@@ -425,6 +425,7 @@ defmodule CodingAgent.UI.BreezeTui do
         overlay_lines: overlay_content_lines,
         overlay_footer_lines: overlay_footer_lines,
         question_custom: question_custom_value(assigns),
+        question_custom_lines: question_custom_lines(assigns, overlay_width),
         confirm_modal: confirm_modal,
         overlay_hint: overlay_hint_text,
         overlay_body_height: overlay_body_height,
@@ -466,7 +467,13 @@ defmodule CodingAgent.UI.BreezeTui do
                   <box :for={span <- line.spans} class={span.class || ""}>{span.text}</box>
                 </box>
               </.scroll>
-              <.question_custom :if={@overlay == :question} value={@question_custom} />
+              <.question_custom
+                :if={@overlay == :question}
+                value={@question_custom}
+                keymap={@keymap}
+                send_spec={@send_spec}
+                lines={@question_custom_lines}
+              />
               <box :if={@overlay_footer_lines != []} class="width-full">
                 <box
                   :for={line <- @overlay_footer_lines}
@@ -505,7 +512,13 @@ defmodule CodingAgent.UI.BreezeTui do
               >
                 <box :for={span <- line.spans} class={span.class || ""}>{span.text}</box>
               </box>
-              <.question_custom :if={@overlay == :question} value={@question_custom} />
+              <.question_custom
+                :if={@overlay == :question}
+                value={@question_custom}
+                keymap={@keymap}
+                send_spec={@send_spec}
+                lines={@question_custom_lines}
+              />
               <box :if={@overlay_footer_lines != []} class="width-full">
                 <box
                   :for={line <- @overlay_footer_lines}
@@ -587,13 +600,19 @@ defmodule CodingAgent.UI.BreezeTui do
     """
   end
 
-  # The free-text answer of the question wizard. It is Breeze's OWN textarea,
-  # the control the composer is built on, so cursor movement, Backspace,
-  # Delete, word deletes and paste behave exactly as they do in the prompt and
-  # there is no second editing implementation to keep in step. The view only
-  # receives the resulting value (`question_custom_changed`) or the submit
-  # (`question_custom_submit`); it never edits text itself.
+  # The free-text answer of the question wizard. It is the COMPOSER's control
+  # (`ComposerImplicit` over `Breeze.Implicit.Textarea`) with the same keymap
+  # and the same send specification, so the two fields cannot drift: Enter
+  # inserts a newline in both, and what sends is `[keys] send_input` in both
+  # (Ctrl+Enter / Shift+Enter / Alt+Enter by default). Cursor movement,
+  # Backspace, Delete, word deletes and paste come from the one editing
+  # implementation the prompt uses; the view only receives the resulting value
+  # (`question_custom_changed`) or the submit (`question_custom_submit`) and
+  # edits no text itself.
   attr(:value, :string, default: "")
+  attr(:keymap, :any, default: nil)
+  attr(:send_spec, :string, default: nil)
+  attr(:lines, :integer, default: 1)
 
   defp question_custom(assigns) do
     ~H"""
@@ -601,14 +620,16 @@ defmodule CodingAgent.UI.BreezeTui do
       <box
         id="question_custom"
         focusable
-        implicit={Breeze.Implicit.Textarea}
+        implicit={ComposerImplicit}
         cursor-blink={false}
         br-change="question_custom_changed"
         br-submit="question_custom_submit"
+        composer-keymap={@keymap}
+        composer-send={@send_spec}
         textarea-value={@value}
-        textarea-submit-on-enter={true}
-        textarea-placeholder="your answer to the agent — Enter confirms, Esc skips"
-        class="width-full height-1 border-none"
+        textarea-submit-on-enter={false}
+        textarea-placeholder="your answer — Enter for a new line, Ctrl+Enter sends"
+        class={"width-full height-#{@lines} border-none"}
       >
         {@value}
       </box>
@@ -688,8 +709,22 @@ defmodule CodingAgent.UI.BreezeTui do
   end
 
   # The free-text answer's own events. `question_custom_changed` is what the
-  # textarea emits after it has edited the value — typing, Backspace, Delete,
-  # a paste — so this handler assigns and does no editing of its own.
+  # field emits after it has edited the value — typing, Backspace, Delete, a
+  # paste, a newline — so this handler assigns and does no editing of its own.
+  #
+  # The field shares the composer's implicit, so it also shares the composer's
+  # keymap: Esc arrives as `:interrupt` and means "skip this question" here,
+  # and the other view actions (abort the turn, scroll, switch agent, open the
+  # menu) have no meaning inside a dialog — they are swallowed rather than
+  # leaking into the session.
+  def handle_event("question_custom_changed", {:key_action, :interrupt}, term) do
+    {:noreply, question_cancel(term)}
+  end
+
+  def handle_event("question_custom_changed", {:key_action, _action}, term) do
+    {:noreply, term}
+  end
+
   def handle_event("question_custom_changed", %{value: value}, term) do
     case question_state(term) do
       %{custom: custom} = qstate when is_binary(custom) ->
@@ -7245,6 +7280,18 @@ defmodule CodingAgent.UI.BreezeTui do
        do: [0]
 
   defp default_question_selection(_), do: []
+
+  @question_custom_max_lines 4
+
+  # The same wrap arithmetic the composer uses, so an answer with newlines
+  # grows the field instead of being cropped at one row.
+  defp question_custom_lines(assigns, width) do
+    assigns
+    |> question_custom_value()
+    |> composer_line_count(max(width - 2, 8))
+    |> max(1)
+    |> min(@question_custom_max_lines)
+  end
 
   # The textarea's value. `nil` means "the list has the answer, not the
   # field", which is the same thing as the empty string to a text field.
