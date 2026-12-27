@@ -416,9 +416,11 @@ defmodule CodingAgent.Core.Tools.Shell do
 
       true ->
         writable_roots() <>
-          "This call ran without change_vcs, so the repository's git state (index, " <>
-          "objects, refs) was read-only too — if that is what failed, use the git " <>
-          "tool (it always has the grant) or change_vcs: true with a reason." <>
+          "This call ran without the SHELL tool's `change_vcs` option (it is a " <>
+          "parameter of this tool, not of the sandbox), so the repository's git " <>
+          "state (index, objects, refs) was read-only too. If that is what failed, " <>
+          "either use the `git` tool — it always has that grant — or re-run THIS " <>
+          "call with `change_vcs: true` and a reason." <>
           outside()
     end
   end
@@ -432,7 +434,7 @@ defmodule CodingAgent.Core.Tools.Shell do
   # deleting a file in the OTHER worktree, which no tool can write.
   defp outside,
     do:
-      "A path outside them is not writable by any grant — change_vcs widens the " <>
+      " A path outside them is not writable by any grant — change_vcs widens the " <>
         "repository's git state, not the filesystem."
 
   defp coerce(secs) when is_integer(secs), do: {:ok, secs}

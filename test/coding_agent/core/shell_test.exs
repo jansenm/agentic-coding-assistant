@@ -183,10 +183,21 @@ defmodule CodingAgent.Core.Tools.ShellTest do
       note = Shell.note(Shell.profile(%{root: @tmp_root}, %{}), "dd: Read-only file system\n")
 
       assert note =~ "note: a write hit a read-only path"
-      assert note =~ "without change_vcs"
-      assert note =~ "use the git tool"
+      assert note =~ "without the SHELL tool's `change_vcs` option"
+      assert note =~ "use the `git` tool"
       # conditional, because the profile knows the grant, not the path
-      assert note =~ "if that is what failed"
+      assert note =~ "that is what failed"
+    end
+
+    test "note/2: it says that change_vcs belongs to the shell tool, not to the sandbox" do
+      # An agent read the old sentence as "the sandbox has a change_vcs switch"
+      # and never tried it (measured: a `git push --delete` in a shell call,
+      # answered with a HIGH issue against the harness). The note now names
+      # the tool that owns the parameter and how to apply it to THIS call.
+      note = Shell.note(Shell.profile(%{root: @tmp_root}, %{}), "dd: Read-only file system\n")
+
+      assert note =~ "it is a parameter of this tool, not of the sandbox"
+      assert note =~ "re-run THIS call with `change_vcs: true` and a reason"
     end
 
     test "note/2: a call that already has change_vcs gets the standing sentence only" do
