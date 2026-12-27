@@ -31,6 +31,7 @@ defmodule CodingAgent.UI.BreezeTui do
 
   alias CodingAgent.UI.{
     About,
+    CommandText,
     Commands,
     Display,
     Format,
@@ -8557,15 +8558,35 @@ defmodule CodingAgent.UI.BreezeTui do
     if is_list(items) do
       items
       |> Enum.reject(fn {key, _value} -> to_string(key) == "reason" end)
-      |> Enum.map(fn {key, value} ->
-        Dialog.line([
-          Dialog.span("  #{key}: ", "text-primary"),
-          Dialog.span(String.slice(approval_value_text(value), 0, 160), "text")
-        ])
-      end)
+      |> Enum.flat_map(fn {key, value} -> approval_arg_line(key, value) end)
     else
       [Dialog.line([Dialog.span("  #{inspect(args)}", "text-muted")])]
     end
+  end
+
+  # A `command` value is laid out by `CommandText`: the layers of
+  # `cd` / `env` / the real command each get their own line, so the part that
+  # matters cannot be cut off at the right edge. Every other value stays one
+  # truncated line.
+  defp approval_arg_line(key, value) do
+    label = to_string(key)
+    text = approval_value_text(value)
+
+    rendered =
+      if String.contains?(text, " ") and byte_size(text) > 40,
+        do: CommandText.lines(text),
+        else: [String.slice(text, 0, 160)]
+
+    rendered
+    |> Enum.with_index()
+    |> Enum.map(fn {line, index} ->
+      prefix = if index == 0, do: "  #{label}: ", else: "  "
+
+      Dialog.line([
+        Dialog.span(prefix, "text-primary"),
+        Dialog.span(line, "text")
+      ])
+    end)
   end
 
   defp approval_value_text(value) when is_binary(value) do
