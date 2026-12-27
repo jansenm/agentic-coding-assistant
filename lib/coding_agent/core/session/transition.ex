@@ -900,6 +900,11 @@ defmodule CodingAgent.Core.Session.Transition do
 
     state
     |> State.sandboxes()
+    # A BORROWED member is a checkout that belongs to ANOTHER workspace; the
+    # changes in it stay where they are whatever this session does, so they
+    # are not "left behind by the move" and the human has nothing to decide.
+    # Only an owned member's work is at stake.
+    |> Enum.reject(&(&1.ownership == "borrowed"))
     |> Enum.reduce_while([], fn sandbox, acc ->
       case sandbox_dirty(workspace_root, sandbox) do
         :clean ->

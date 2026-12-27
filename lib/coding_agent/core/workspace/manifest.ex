@@ -89,6 +89,14 @@ defmodule CodingAgent.Core.Workspace.Manifest do
   Compares two manifest `shape` lists. Returns `:ok` for identical member
   shape or `{:error, {:workspace_shape_mismatch, diffs}}` with one diff per
   changed/missing/extra member (by name).
+
+  A BORROWED member is a symlink to a checkout that belongs to ANOTHER
+  workspace, so it is compared by existence and kind only — its identity
+  spelling and its path are not the moving session's business: the target
+  workspace decides which directory is borrowed there, and the same repo may
+  be borrowed from a different topic without changing anything the session
+  can observe. An OWNED member is a worktree this workspace created, so all
+  five fields must match.
   """
   @spec compare_shape([map()], [map()]) :: :ok | {:error, {:workspace_shape_mismatch, [map()]}}
   def compare_shape(source, target) when is_list(source) and is_list(target) do
@@ -105,7 +113,7 @@ defmodule CodingAgent.Core.Workspace.Manifest do
         left = Map.get(source_by_name, name)
         right = Map.get(target_by_name, name)
 
-        if left == right do
+        if same_member?(left, right) do
           []
         else
           [
@@ -126,6 +134,33 @@ defmodule CodingAgent.Core.Workspace.Manifest do
 
   def compare_shape(_source, _target),
     do: {:error, error(:invalid_manifest, "manifest shape must be a list")}
+
+  # `nil` on one side is a missing member — that is a difference whatever the
+  # ownership is (a borrowed member must still EXIST at the target).
+  defp same_member?(nil, nil), do: true
+  defp same_member?(nil, _right), do: false
+  defp same_member?(_left, nil), do: false
+
+  defp same_member?(left, right) do
+    cond do
+      left == right ->
+        true
+
+      borrowed?(left) and borrowed?(right) ->
+        # name and kind: the member exists and is borrowed on both sides
+        {elem(left, 0), elem(left, 2)} == {elem(right, 0), elem(right, 2)}
+
+      true ->
+        false
+    end
+  end
+
+  # shape_tuple/1 puts the ownership in slot 2; a borrow is only comparable
+  # loosely when BOTH sides are borrowed (owned vs borrowed still differs).
+  defp borrowed?(tuple) when is_tuple(tuple) and tuple_size(tuple) == 5,
+    do: elem(tuple, 2) == "borrowed"
+
+  defp borrowed?(_tuple), do: false
 
   # -- Envelope ----------------------------------------------------------------
 

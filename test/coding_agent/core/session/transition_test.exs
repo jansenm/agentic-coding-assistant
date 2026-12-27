@@ -159,6 +159,96 @@ defmodule CodingAgent.Core.Session.TransitionTest do
     on_exit(fn -> Session.stop(id) end)
   end
 
+  test "a dirty BORROWED member does not trip the dirty gate" do
+    source = workspace_fixture("borrowed-source", workspace_name: "source@topic")
+    target = workspace_fixture("borrowed-target", workspace_name: "target@topic")
+    init_git!(source.alpha_root)
+    init_git!(source.beta_root)
+
+    # `beta` is borrowed on BOTH sides: a symlink target that belongs to
+    # another workspace. Its uncommitted changes stay there whatever this
+    # session does, so the human has nothing to decide.
+    shape_with_borrow = [
+      %{
+        "name" => "alpha",
+        "repo_identity" => "github.com/example/alpha",
+        "ownership" => "owned",
+        "role" => nil,
+        "location" => "alpha"
+      },
+      %{
+        "name" => "beta",
+        "repo_identity" => "github.com/example/beta",
+        "ownership" => "borrowed",
+        "role" => nil,
+        "location" => Path.expand(source.beta_root)
+      }
+    ]
+
+    source_ws = %{
+      source.workspace
+      | shape: shape_with_borrow,
+        members: [
+          %{name: "alpha", ownership: "owned", path: "alpha"},
+          %{name: "beta", ownership: "borrowed", path: Path.expand(source.beta_root)}
+        ]
+    }
+
+    target_ws = %{
+      target.workspace
+      | shape: [
+          %{
+            "name" => "alpha",
+            "repo_identity" => "github.com/example/alpha",
+            "ownership" => "owned",
+            "role" => nil,
+            "location" => "alpha"
+          },
+          %{
+            "name" => "beta",
+            "repo_identity" => "github.com/example/beta",
+            "ownership" => "borrowed",
+            "role" => nil,
+            "location" => Path.expand(target.beta_root)
+          }
+        ],
+        members: [
+          %{name: "alpha", ownership: "owned", path: "alpha"},
+          %{name: "beta", ownership: "borrowed", path: Path.expand(target.beta_root)}
+        ]
+    }
+
+    borrowed = fn root ->
+      Sandbox.from_root(root,
+        id: "beta",
+        repo: "beta",
+        member: "beta",
+        name: "beta",
+        ownership: "borrowed"
+      )
+    end
+
+    source_sandboxes = [hd(source.sandboxes), borrowed.(source.beta_root)]
+    target_sandboxes = [hd(target.sandboxes), borrowed.(target.beta_root)]
+
+    id = "borrowed-dirty-#{System.unique_integer([:positive])}"
+    start_session(id, source_ws, source_sandboxes)
+
+    # dirty in the borrowed checkout only
+    File.write!(Path.join(source.beta_root, "file.txt"), "borrowed-dirty\n")
+
+    assert {:ok, moved} =
+             Session.move(id,
+               workspace: target_ws,
+               sandboxes: target_sandboxes
+             )
+
+    assert State.workspace(moved).name == "target@topic"
+
+    # the borrowed checkout itself is untouched by the move
+    assert File.read!(Path.join(source.beta_root, "file.txt")) == "borrowed-dirty\n"
+  end
+
   test "move archives the old binding, reloads target config/prompt and keeps checkpoints" do
     source = workspace_fixture("move-source", workspace_name: "source@topic")
     target = workspace_fixture("move-target", workspace_name: "target@topic")

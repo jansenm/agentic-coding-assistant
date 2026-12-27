@@ -225,6 +225,74 @@ defmodule CodingAgent.Core.WorkspaceManifestTest do
       assert diff.source.role == "implementation"
       assert diff.target.role == "research"
     end
+
+    test "a borrowed member is compared by existence and kind" do
+      # A borrowed member is a symlink into ANOTHER workspace's checkout: the
+      # target decides which directory is borrowed there, so identity spelling
+      # and path are not the moving session's business.
+      borrowed = fn identity, location ->
+        [
+          %{
+            "name" => "breeze",
+            "repo_identity" => identity,
+            "ownership" => "borrowed",
+            "role" => nil,
+            "location" => location
+          }
+        ]
+      end
+
+      source = borrowed.("github.com/Gazler/breeze", "/home/u/breeze/ws/breeze")
+      target = borrowed.("breeze", "/home/u/other-topic/breeze")
+
+      assert :ok = Manifest.compare_shape(source, target)
+
+      # …but it must still EXIST on both sides.
+      assert {:error, {:workspace_shape_mismatch, [diff]}} =
+               Manifest.compare_shape(source, [])
+
+      assert diff.name == "breeze"
+      assert diff.target == nil
+
+      # …and owned vs borrowed is still a real difference.
+      assert {:error, {:workspace_shape_mismatch, [diff]}} =
+               Manifest.compare_shape(source, [
+                 %{
+                   "name" => "breeze",
+                   "repo_identity" => "github.com/Gazler/breeze",
+                   "ownership" => "owned",
+                   "role" => nil,
+                   "location" => "breeze"
+                 }
+               ])
+
+      assert diff.source.ownership == "borrowed"
+      assert diff.target.ownership == "owned"
+    end
+
+    test "an owned member is compared on every field" do
+      owned = fn identity ->
+        [
+          %{
+            "name" => "gitspace",
+            "repo_identity" => identity,
+            "ownership" => "owned",
+            "role" => nil,
+            "location" => "gitspace"
+          }
+        ]
+      end
+
+      # The same checkout path is not enough: an owned member is a worktree
+      # this workspace created, and its identity says WHICH repository.
+      assert {:error, {:workspace_shape_mismatch, [diff]}} =
+               Manifest.compare_shape(
+                 owned.("github.com/jansenm/gitspace"),
+                 owned.("gitspace")
+               )
+
+      assert diff.name == "gitspace"
+    end
   end
 
   defp reverse_maps(map) when is_map(map) do
