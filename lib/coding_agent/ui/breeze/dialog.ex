@@ -173,6 +173,118 @@ defmodule CodingAgent.UI.Breeze.Dialog do
     end
   end
 
+  @doc """
+  The same line laid out over as many rows as `width` needs.
+
+  A question or an option label longer than the dialog used to be cut at the
+  right edge with an ellipsis, so the half that decides the answer fell off
+  the screen. Continuation rows get `:indent` cells of leading space, which
+  keeps a long option's text under its own number instead of under the next
+  one.
+
+  A single word wider than the whole row is left as it is here and cut by
+  `fit_line/2` afterwards — the one case where truncation is still the honest
+  answer.
+  """
+  @spec wrap_line(line() | String.t(), pos_integer(), keyword()) :: [line()]
+  def wrap_line(line, width, opts \\ []) when is_integer(width) and width > 0 do
+    indent = opts |> Keyword.get(:indent, 0) |> max(0) |> min(width - 1)
+    normalized = normalize_line(line)
+
+    if spans_width(normalized.spans) <= width do
+      [normalized]
+    else
+      {rows, current} =
+        normalized.spans
+        |> pieces()
+        |> Enum.reduce({[], []}, fn piece, acc -> place(piece, acc, width, indent) end)
+
+      rows
+      |> Enum.reverse([current])
+      |> Enum.with_index()
+      |> Enum.map(fn {spans, index} -> line(indent_row(spans, index, indent)) end)
+    end
+  end
+
+  @doc "Every line in `lines`, wrapped to `width` (see `wrap_line/3`)."
+  @spec wrap_lines([term()], pos_integer(), keyword()) :: [line()]
+  def wrap_lines(lines, width, opts \\ []) when is_list(lines) do
+    Enum.flat_map(lines, &wrap_line(&1, width, opts))
+  end
+
+  @doc """
+  Renders `text` as markdown and hands it back as dialog lines.
+
+  The `question` tool's schema promises the question text is rendered as
+  markdown, and it was not: the overlay built plain spans from the raw string,
+  so `**bold**` and backticks reached the human literally. `Breeze.Markdown`
+  is the renderer the transcript already uses; this is the translation of its
+  spans into the dialog line model — one adapter, not a second markdown
+  implementation.
+  """
+  @spec markdown_lines(String.t(), pos_integer()) :: [line()]
+  def markdown_lines(text, width) when is_binary(text) and is_integer(width) and width > 0 do
+    text
+    |> Breeze.Markdown.render(width)
+    |> markdown_rows()
+  end
+
+  defp markdown_rows(spans) do
+    spans
+    |> Enum.flat_map(fn span ->
+      span.text
+      |> String.split("\n", trim: false)
+      |> Enum.map(&span(&1, markdown_class(span.style)))
+      |> Enum.intersperse(:newline)
+    end)
+    |> Enum.chunk_by(&(&1 == :newline))
+    |> Enum.reject(&(&1 == [:newline]))
+    |> Enum.map(fn spans -> line(Enum.reject(spans, &(&1 == :newline))) end)
+  end
+
+  # `Breeze.Markdown` emits ANSI-derived style maps, not classes: a heading
+  # carries a background colour, inline code a cyan foreground.
+  defp markdown_class(style) do
+    cond do
+      Map.get(style, :background_color) -> "bold text-warning"
+      Map.get(style, :bold) -> "bold"
+      Map.get(style, :foreground_color) == 6 -> "text-accent"
+      true -> nil
+    end
+  end
+
+  defp pieces(spans) do
+    Enum.flat_map(spans, fn span ->
+      span.text
+      |> String.split("\n", trim: false)
+      |> Enum.map(fn segment ->
+        segment
+        |> String.split(~r/( +)/, include_captures: true, trim: true)
+        |> Enum.map(&{span.class, &1})
+      end)
+      |> Enum.intersperse([:break])
+      |> List.flatten()
+    end)
+  end
+
+  defp place(:break, {rows, current}, _width, _indent), do: {[current | rows], []}
+
+  defp place({class, text}, {rows, current}, width, indent) do
+    size = BackBreeze.Utils.string_length(text)
+    used = spans_width(current)
+
+    cond do
+      size == 0 -> {rows, current}
+      used == 0 -> {rows, current ++ [span(text, class)]}
+      used + size <= width -> {rows, current ++ [span(text, class)]}
+      true -> place({class, text}, {[current | rows], []}, width, indent)
+    end
+  end
+
+  defp indent_row(spans, 0, _indent), do: spans
+  defp indent_row(spans, _index, 0), do: spans
+  defp indent_row(spans, _index, indent), do: [span(String.duplicate(" ", indent), nil) | spans]
+
   defp normalize_span(%{text: text} = span) do
     %{text: to_string(text), class: Map.get(span, :class)}
   end

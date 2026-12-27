@@ -2377,7 +2377,7 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert text =~ "Which implementation?"
     assert text =~ "1. ● Alpha — first"
     assert text =~ "2. ○ Beta — second"
-    assert text =~ "0. ○ type your own"
+    assert text =~ "0. ○ your own answer"
     assert Breeze.Test.focused(session) == "overlay"
 
     # Single-select: choosing another option replaces the default rather
@@ -2410,6 +2410,53 @@ defmodule CodingAgent.UI.BreezeTuiTest do
     assert meta.status == :running
   end
 
+  test "the free-text answer is a real field: typing, Backspace and Delete edit it" do
+    {session, sid} = start_breeze()
+    Breeze.Test.render_text!(session)
+
+    questions = [
+      %{
+        "question" => "Which name?",
+        "multiple" => false,
+        "options" => [%{"label" => "Default", "description" => nil}]
+      }
+    ]
+
+    assert {:noreply, _} =
+             Breeze.Test.info(
+               session,
+               {:agent, sid, {:status_changed, :question_asked, %{questions: questions}}}
+             )
+
+    # "0" opens the answer: the row is there, the field is focused, the
+    # selection is cleared.
+    assert {:noreply, "question_custom", true} = Breeze.Test.input(session, "0")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.question_state.custom == ""
+    assert meta.question_state.selected == []
+    assert Breeze.Test.render_text!(session) =~ "your own answer"
+
+    assert {:noreply, "question_custom", true} = type(session, "abc")
+    assert Breeze.Test.metadata(session).assigns.question_state.custom == "abc"
+
+    # The bug this test exists for: a bare DEL (0x7f) is what a terminal sends
+    # for Backspace, and it used to fall through to a view handler that only
+    # matched the literal string "Backspace".
+    assert {:noreply, "question_custom", true} = Breeze.Test.input(session, "\x7f")
+    assert Breeze.Test.metadata(session).assigns.question_state.custom == "ab"
+
+    # Delete removes forward, as in the composer.
+    assert {:noreply, "question_custom", true} = Breeze.Test.input(session, "Home")
+    assert {:noreply, "question_custom", true} = Breeze.Test.input(session, "Delete")
+    assert Breeze.Test.metadata(session).assigns.question_state.custom == "b"
+
+    # Enter confirms from the field, and the answer travels as typed.
+    assert {:noreply, "composer", true} = Breeze.Test.input(session, "Enter")
+    meta = Breeze.Test.metadata(session).assigns
+    assert meta.question_prompt == nil
+    assert meta.question_state == nil
+  end
+
   test "question overlay treats y/n/e as answer text and Esc skips remaining questions" do
     {session, sid} = start_breeze()
     Breeze.Test.render_text!(session)
@@ -2433,15 +2480,19 @@ defmodule CodingAgent.UI.BreezeTuiTest do
                {:agent, sid, {:status_changed, :question_asked, %{questions: questions}}}
              )
 
-    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "y")
+    # The first printable key opens the free-text field, and the cursor moves
+    # into it: from then on Breeze's textarea edits the answer, not the view.
+    assert {:noreply, "question_custom", true} = Breeze.Test.input(session, "y")
     meta = Breeze.Test.metadata(session).assigns
     assert meta.question_prompt != nil
     assert meta.question_state.custom == "y"
     assert meta.question_state.selected == []
     assert meta.question_state.answers == []
 
-    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "n")
-    assert {:noreply, "overlay", true} = Breeze.Test.input(session, "e")
+    # ... and every following key is the field's: Breeze's textarea appends it
+    # to the answer it already owns, so the word builds up one editor deep.
+    assert {:noreply, "question_custom", true} = Breeze.Test.input(session, "n")
+    assert {:noreply, "question_custom", true} = Breeze.Test.input(session, "e")
     meta = Breeze.Test.metadata(session).assigns
     assert meta.question_prompt != nil
     assert meta.question_state.custom == "yne"

@@ -418,6 +418,7 @@ defmodule CodingAgent.UI.BreezeTui do
         overlay_title: fit_overlay_text(overlay_title(assigns), assigns),
         overlay_lines: overlay_content_lines,
         overlay_footer_lines: overlay_footer_lines,
+        question_custom: question_custom_value(assigns),
         confirm_modal: confirm_modal,
         overlay_hint: overlay_hint_text,
         overlay_body_height: overlay_body_height,
@@ -459,6 +460,7 @@ defmodule CodingAgent.UI.BreezeTui do
                   <box :for={span <- line.spans} class={span.class || ""}>{span.text}</box>
                 </box>
               </.scroll>
+              <.question_custom :if={@overlay == :question} value={@question_custom} />
               <box :if={@overlay_footer_lines != []} class="width-full">
                 <box
                   :for={line <- @overlay_footer_lines}
@@ -497,6 +499,7 @@ defmodule CodingAgent.UI.BreezeTui do
               >
                 <box :for={span <- line.spans} class={span.class || ""}>{span.text}</box>
               </box>
+              <.question_custom :if={@overlay == :question} value={@question_custom} />
               <box :if={@overlay_footer_lines != []} class="width-full">
                 <box
                   :for={line <- @overlay_footer_lines}
@@ -578,6 +581,35 @@ defmodule CodingAgent.UI.BreezeTui do
     """
   end
 
+  # The free-text answer of the question wizard. It is Breeze's OWN textarea,
+  # the control the composer is built on, so cursor movement, Backspace,
+  # Delete, word deletes and paste behave exactly as they do in the prompt and
+  # there is no second editing implementation to keep in step. The view only
+  # receives the resulting value (`question_custom_changed`) or the submit
+  # (`question_custom_submit`); it never edits text itself.
+  attr(:value, :string, default: "")
+
+  defp question_custom(assigns) do
+    ~H"""
+    <box class="width-full height-1 padding-left-1">
+      <box
+        id="question_custom"
+        focusable
+        implicit={Breeze.Implicit.Textarea}
+        cursor-blink={false}
+        br-change="question_custom_changed"
+        br-submit="question_custom_submit"
+        textarea-value={@value}
+        textarea-submit-on-enter={true}
+        textarea-placeholder="your answer to the agent — Enter confirms, Esc skips"
+        class="width-full height-1 border-none"
+      >
+        {@value}
+      </box>
+    </box>
+    """
+  end
+
   attr(:value, :string, default: "")
   attr(:send_spec, :string, default: "ctrl-enter,shift-enter,alt-enter")
   attr(:keymap, :any, default: nil)
@@ -646,6 +678,29 @@ defmodule CodingAgent.UI.BreezeTui do
           :none ->
             {:noreply, term}
         end
+    end
+  end
+
+  # The free-text answer's own events. `question_custom_changed` is what the
+  # textarea emits after it has edited the value — typing, Backspace, Delete,
+  # a paste — so this handler assigns and does no editing of its own.
+  def handle_event("question_custom_changed", %{value: value}, term) do
+    case question_state(term) do
+      %{custom: custom} = qstate when is_binary(custom) ->
+        {:noreply, assign(term, question_state: %{qstate | custom: value, selected: []})}
+
+      _ ->
+        {:noreply, term}
+    end
+  end
+
+  def handle_event("question_custom_submit", %{value: value}, term) do
+    case question_state(term) do
+      %{custom: custom} = qstate when is_binary(custom) ->
+        {:noreply, question_confirm(assign(term, question_state: %{qstate | custom: value}))}
+
+      _ ->
+        {:noreply, term}
     end
   end
 
@@ -7153,7 +7208,7 @@ defmodule CodingAgent.UI.BreezeTui do
       key == "Escape" ->
         question_cancel(term)
 
-      key == "Backspace" ->
+      backspace_key?(key) ->
         question_backspace(term)
 
       key in ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] ->
@@ -7174,7 +7229,8 @@ defmodule CodingAgent.UI.BreezeTui do
       index: 0,
       selected: default_question_selection(Enum.at(questions, 0)),
       answers: [],
-      custom: nil
+      custom: nil,
+      cursor: nil
     }
   end
 
@@ -7184,9 +7240,26 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp default_question_selection(_), do: []
 
+  # The textarea's value. `nil` means "the list has the answer, not the
+  # field", which is the same thing as the empty string to a text field.
+  defp question_custom_value(assigns) do
+    case Map.get(assigns, :question_state) do
+      %{custom: custom} when is_binary(custom) -> custom
+      _ -> ""
+    end
+  end
+
+  # The field is OPEN when the answer is a string (`custom`), not merely when
+  # it has text: `custom: ""` is the freshly opened field with the cursor in
+  # it, `custom: nil` is the list owning the answer.
+  defp question_custom_open?(assigns) do
+    match?(%{question_prompt: prompt} when not is_nil(prompt), assigns) and
+      match?(%{custom: custom} when is_binary(custom), Map.get(assigns, :question_state))
+  end
+
   defp question_state(term) do
     term.assigns.question_state || initial_question_state(term.assigns.question_prompt) ||
-      %{index: 0, selected: [], answers: [], custom: nil}
+      %{index: 0, selected: [], answers: [], custom: nil, cursor: nil}
   end
 
   defp question_text_input(term, text) do
@@ -7196,11 +7269,18 @@ defmodule CodingAgent.UI.BreezeTui do
       {nil, digit} when digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] ->
         question_toggle(term, qstate, digit)
 
+      # Once the answer is the field's, the field also holds the cursor: the
+      # view only opens it, it never appends to it (that would be a second
+      # editor, and the cursor would sit somewhere the text does not end).
       _ ->
         if qstate.custom != nil do
-          assign(term, question_state: %{qstate | custom: qstate.custom <> text})
+          term
+          |> assign(question_state: %{qstate | custom: qstate.custom <> text})
+          |> focus_question_custom()
         else
-          assign(term, question_state: %{qstate | custom: text, selected: []})
+          term
+          |> assign(question_state: %{qstate | custom: text, selected: []})
+          |> focus_question_custom()
         end
     end
   end
@@ -7214,7 +7294,9 @@ defmodule CodingAgent.UI.BreezeTui do
 
     cond do
       idx == 0 ->
-        assign(term, question_state: %{qstate | custom: "", selected: []})
+        term
+        |> assign(question_state: %{qstate | custom: "", selected: [], cursor: nil})
+        |> focus_question_custom()
 
       idx >= 1 and idx <= n ->
         multiple? = Map.get(question, "multiple") in [true, "true"]
@@ -7241,18 +7323,23 @@ defmodule CodingAgent.UI.BreezeTui do
 
     cond do
       qstate.custom == nil and qstate.selected != [] ->
-        assign(term, question_state: %{qstate | custom: "", selected: []})
+        term
+        |> assign(question_state: %{qstate | custom: "", selected: []})
+        |> focus_question_custom()
 
       qstate.custom == nil ->
         term
 
       qstate.custom == "" ->
-        assign(term, question_state: %{qstate | custom: nil})
+        term
+        |> assign(question_state: %{qstate | custom: nil, cursor: nil})
+        |> focus_overlay()
 
+      # The open field owns editing (Breeze's textarea does it), so Backspace
+      # arriving here means the field is not focused. Put the cursor back in
+      # it instead of deleting text with a second, invisible implementation.
       true ->
-        assign(term,
-          question_state: %{qstate | custom: String.slice(qstate.custom, 0..-2//1)}
-        )
+        focus_question_custom(term)
     end
   end
 
@@ -7280,14 +7367,17 @@ defmodule CodingAgent.UI.BreezeTui do
     if next >= length(questions) do
       question_send(term, answers)
     else
-      assign(term,
+      term
+      |> assign(
         question_state: %{
           index: next,
           selected: default_question_selection(Enum.at(questions, next)),
           answers: answers,
-          custom: nil
+          custom: nil,
+          cursor: nil
         }
       )
+      |> focus_overlay()
     end
   end
 
@@ -7468,6 +7558,12 @@ defmodule CodingAgent.UI.BreezeTui do
     cond do
       Map.get(term.assigns, :menu_pending?, false) ->
         focus_menu_capture(term)
+
+      # An open free-text answer keeps the focus: the overlay is still the
+      # dialog, but the cursor belongs to the field the human is typing into,
+      # and a state sync must not yank it away mid-word.
+      question_custom_open?(term.assigns) ->
+        focus_question_custom(term)
 
       term.assigns.pending != [] or term.assigns.budget_prompt != nil or
         term.assigns.doom_prompt != nil or term.assigns.question_prompt != nil or
@@ -7697,6 +7793,12 @@ defmodule CodingAgent.UI.BreezeTui do
 
   defp focus_composer(term), do: Breeze.View.focus(term, "composer")
   defp focus_overlay(term), do: Breeze.View.focus(term, "overlay")
+
+  # The free-text answer is a real textarea (Breeze.Implicit.Textarea, the same
+  # editing implementation the composer uses), so choosing "0" moves the focus
+  # into it; without that the field is visible but every key press is the
+  # overlay's, which is what made the answer unreachable.
+  defp focus_question_custom(term), do: Breeze.View.focus(term, "question_custom")
   defp focus_menu_capture(term), do: Breeze.View.focus(term, "menu_capture")
 
   defp touch(term) do
@@ -8486,13 +8588,25 @@ defmodule CodingAgent.UI.BreezeTui do
     ]
   end
 
-  defp overlay_lines(%{overlay: :question, question_prompt: questions, question_state: qstate}) do
-    qstate = qstate || initial_question_state(questions) || %{index: 0, selected: [], custom: nil}
+  # The overlay is the one place the agent's own words are shown, so it is
+  # the one place where the width has to be respected literally: every row
+  # here is wrapped to the dialog's width instead of being cut at its right
+  # edge, and the question text goes through the SAME markdown renderer as
+  # the transcript (`Dialog.markdown_lines/2` around `Breeze.Markdown`). The
+  # `question` tool's schema has promised markdown since it was written; the
+  # overlay used to print the raw string, so `**bold**` reached the human
+  # with its asterisks.
+  defp overlay_lines(%{overlay: :question, question_prompt: questions} = assigns) do
+    # `assigns`, not the term: `question_state/1` reads `term.assigns`, and
+    # calling it here would ask this map for its own `:assigns` key.
+    qstate =
+      Map.get(assigns, :question_state) || initial_question_state(questions) ||
+        %{index: 0, selected: [], answers: [], custom: nil, cursor: nil}
+
+    width = overlay_text_width(assigns)
     question = Enum.at(questions, qstate.index) || %{}
     options = Map.get(question, "options") || []
     multiple? = Map.get(question, "multiple") in [true, "true"]
-
-    question_text = String.split(to_string(Map.get(question, "question", "")), "\n", trim: true)
 
     progress =
       if length(questions) > 1,
@@ -8502,10 +8616,21 @@ defmodule CodingAgent.UI.BreezeTui do
     mode = if multiple?, do: " (multi-select)", else: ""
 
     question_lines =
-      case question_text do
+      (progress <> to_string(Map.get(question, "question", "")) <> mode)
+      |> Dialog.markdown_lines(width)
+      |> Enum.map(fn line -> Map.put(line, :class, "text") end)
+
+    question_lines =
+      case question_lines do
         [first | rest] ->
-          [Dialog.line([Dialog.span(progress <> first <> mode, "bold text-primary")])] ++
-            Enum.map(rest, &Dialog.line([Dialog.span(&1, "text")]))
+          [
+            Map.put(
+              first,
+              :spans,
+              Enum.map(first.spans, &Map.put(&1, :class, "bold text-primary"))
+            )
+          ] ++
+            rest
 
         [] ->
           [Dialog.line([Dialog.span(progress <> mode, "bold text-primary")])]
@@ -8514,32 +8639,36 @@ defmodule CodingAgent.UI.BreezeTui do
     option_lines =
       options
       |> Enum.with_index(1)
-      |> Enum.map(fn {opt, i} ->
+      |> Enum.flat_map(fn {opt, i} ->
         selected? = (i - 1) in qstate.selected
         mark = if selected?, do: "●", else: "○"
         desc = Map.get(opt, "description") || ""
 
-        Dialog.line(
-          [
-            Dialog.span("#{i}. ", "text-accent bold"),
-            Dialog.span(mark <> " ", if(selected?, do: "text-success", else: "text-muted")),
-            Dialog.span(
-              to_string(Map.get(opt, "label")),
-              if(selected?, do: "bold text-success", else: "text")
-            )
-          ] ++ if(desc == "", do: [], else: [Dialog.span(" — #{desc}", "text-muted")])
-        )
+        [
+          Dialog.line(
+            [
+              Dialog.span("#{i}. ", "text-accent bold"),
+              Dialog.span(mark <> " ", if(selected?, do: "text-success", else: "text-muted")),
+              Dialog.span(
+                to_string(Map.get(opt, "label")),
+                if(selected?, do: "bold text-success", else: "text")
+              )
+            ] ++ if(desc == "", do: [], else: [Dialog.span(" — #{desc}", "text-muted")])
+          )
+        ]
+        |> Dialog.wrap_lines(width, indent: 3)
       end)
 
     custom_mark = if qstate.custom != nil, do: "●", else: "○"
-    custom_suffix = if qstate.custom != nil, do: ": #{qstate.custom}", else: ""
 
+    # The answer itself is a real textarea under this row (see the template),
+    # so the overlay owns the label and Breeze's textarea implicit owns the
+    # editing: one editor in the product, not two.
     custom_line =
       Dialog.line([
         Dialog.span("0. ", "text-accent bold"),
         Dialog.span(custom_mark <> " ", "text-muted"),
-        Dialog.span("type your own", "text"),
-        Dialog.span(custom_suffix, "text-accent")
+        Dialog.span("your own answer", "text-muted")
       ])
 
     question_lines ++ [Dialog.blank()] ++ option_lines ++ [custom_line]

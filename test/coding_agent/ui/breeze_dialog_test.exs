@@ -52,4 +52,100 @@ defmodule CodingAgent.UI.BreezeDialogTest do
   test "empty keybindings produce no footer" do
     assert Dialog.footer_lines([], 80) == []
   end
+
+  describe "wrap_line/3" do
+    test "leaves a line that already fits alone" do
+      line = Dialog.line([Dialog.span("short", "text")])
+
+      assert Dialog.wrap_line(line, 20) == [line]
+    end
+
+    test "splits a long line on spaces instead of cutting it" do
+      line = Dialog.line([Dialog.span("alpha beta gamma delta", "text")])
+      rows = Dialog.wrap_line(line, 12)
+
+      assert length(rows) > 1
+      assert Enum.all?(rows, &(Dialog.line_width(&1) <= 12))
+      assert Enum.map(rows, &Dialog.line_text/1) |> Enum.join(" ") =~ "alpha"
+      assert Enum.map(rows, &Dialog.line_text/1) |> Enum.join(" ") =~ "delta"
+    end
+
+    test "keeps the class of the span it wrapped" do
+      line = Dialog.line([Dialog.span(String.duplicate("x", 30), "text-accent")])
+      rows = Dialog.wrap_line(line, 10)
+
+      assert Enum.all?(rows, fn row -> Enum.all?(row.spans, &(&1.class == "text-accent")) end)
+    end
+
+    test "indents the continuation rows by :indent, and only those" do
+      line = Dialog.line([Dialog.span("alpha beta gamma", "text")])
+      [first, second | _] = Dialog.wrap_line(line, 10, indent: 3)
+
+      assert Dialog.line_text(first) == "alpha beta"
+      assert String.starts_with?(Dialog.line_text(second), "   ")
+    end
+
+    test "splits inside one span, so a single long class run still wraps" do
+      words = Enum.join(List.duplicate("word", 8), " ")
+      rows = Dialog.wrap_line(Dialog.line([Dialog.span(words, "text")]), 14)
+
+      assert length(rows) > 1
+      assert Enum.all?(rows, &(Dialog.line_width(&1) <= 14))
+    end
+
+    test "a word wider than the dialog survives to be truncated by fit_line" do
+      line = Dialog.line([Dialog.span(String.duplicate("a", 40), "text")])
+      [row] = Dialog.wrap_line(line, 10)
+
+      assert Dialog.line_width(row) == 40
+      assert Dialog.line_width(Dialog.fit_line(row, 10)) <= 10
+    end
+
+    test "wrap_lines/3 flattens every line" do
+      lines = [
+        Dialog.line([Dialog.span("one two three four", "text")]),
+        Dialog.line([Dialog.span("five", "text")])
+      ]
+
+      rows = Dialog.wrap_lines(lines, 9)
+
+      assert length(rows) > length(lines)
+      assert String.ends_with?(Dialog.line_text(List.last(rows)), "five")
+    end
+  end
+
+  describe "markdown_lines/2" do
+    test "renders bold instead of showing the asterisks" do
+      [line] = Dialog.markdown_lines("Which **implementation**?", 40)
+
+      assert Dialog.line_text(line) == "Which implementation?"
+      assert Enum.any?(line.spans, &(&1.text == "implementation" and &1.class == "bold"))
+    end
+
+    test "renders a list item as a bullet and its inline code distinctly" do
+      lines = Dialog.markdown_lines("- Alpha uses `GenServer`", 40)
+      text = Enum.map_join(lines, "\n", &Dialog.line_text/1)
+
+      assert text =~ "• Alpha uses GenServer"
+
+      assert Enum.any?(lines, fn line ->
+               Enum.any?(line.spans, &(&1.text =~ "GenServer" and &1.class == "text-accent"))
+             end)
+    end
+
+    test "a paragraph break becomes two lines, not one run-on line" do
+      lines = Dialog.markdown_lines("first\n\nsecond", 40)
+
+      assert length(lines) >= 2
+      assert Enum.map_join(lines, "|", &Dialog.line_text/1) =~ "first|"
+    end
+
+    test "the agent's text is wrapped to the width it is given" do
+      long = String.duplicate("word ", 30)
+      lines = Dialog.markdown_lines(long, 20)
+
+      assert length(lines) > 1
+      assert Enum.all?(lines, &(Dialog.line_width(&1) <= 20))
+    end
+  end
 end
