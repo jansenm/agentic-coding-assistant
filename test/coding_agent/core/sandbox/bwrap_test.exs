@@ -62,6 +62,45 @@ defmodule CodingAgent.Core.Sandbox.BwrapTest do
       assert "--share-net" in argv
     end
 
+    test "runs as the overflow id and binds a passwd that names the caller's home",
+         %{root: root} do
+      passwd = Path.join(@tmp_root, "passwd")
+      File.write!(passwd, "nobody:x:65534:65534:nobody:/var/lib/nobody:/sbin/nologin\n")
+
+      argv =
+        Bwrap.argv(root, {:shell, "echo hi"}, %{
+          root: root,
+          identity: {:overflow, 65534, 65534, passwd}
+        })
+
+      assert sublist?(argv, ["--uid", "65534", "--gid", "65534"])
+      assert triple_in(argv, {"--ro-bind", passwd, "/etc/passwd"})
+    end
+
+    test "the id flags follow --unshare-all, which is what makes them legal", %{root: root} do
+      passwd = Path.join(@tmp_root, "passwd")
+      File.write!(passwd, "x\n")
+
+      argv =
+        Bwrap.argv(root, {:shell, "echo hi"}, %{
+          root: root,
+          identity: {:overflow, 65534, 65534, passwd}
+        })
+
+      unshare = Enum.find_index(argv, &(&1 == "--unshare-all"))
+
+      assert unshare < Enum.find_index(argv, &(&1 == "--uid"))
+      assert unshare < Enum.find_index(argv, &(&1 == "--gid"))
+    end
+
+    test "maps the caller's own id when no identity is resolved", %{root: root} do
+      argv = Bwrap.argv(root, {:shell, "echo hi"}, %{root: root})
+
+      refute "--uid" in argv
+      refute "--gid" in argv
+      refute triple_in(argv, {"--ro-bind", "/etc/passwd", "/etc/passwd"})
+    end
+
     test "re-binds an existing .git read-only for plain shell", %{root: root} do
       init_git!(root)
       argv = Bwrap.argv(root, {:shell, "echo hi"}, %{root: root})

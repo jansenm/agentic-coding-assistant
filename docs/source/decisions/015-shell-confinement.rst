@@ -695,3 +695,121 @@ works, and the container has internet), and ``webfetch`` runs in the BEAM
 and needs no grant at all. The purpose stays what the owner stated — stop
 the agent from wandering off to fetch things on a whim, not to contain a
 malicious one.
+
+Amendment 2026-12-27: the child runs as the overflow id, so root-owned files
+have an owner ssh accepts
+-------------------------------------------------------------------------------
+
+Found by dogfooding: `git push` and `git fetch` over `git@…` failed in the
+sandbox, and no grant helped. `ssh` aborted before the network:
+::
+
+   $ bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all \
+           --clearenv --setenv HOME /home/mjansen ssh -G github.com
+   Bad owner or permissions on /usr/etc/ssh/ssh_config.d/50-suse.conf
+   rc=255
+
+
+**Why.** A user namespace maps exactly one id — the caller's — so every other
+owner has no mapping and the kernel reports it as the overflow id:
+::
+
+   $ cat /proc/self/uid_map            # in the child
+         1000          0          1
+   $ stat -c '%u:%g %a %n' /etc/shadow /usr/bin/ssh /home/mjansen/.ssh/config
+   65534:65534 640 /etc/shadow
+   65534:65534 755 /usr/bin/ssh
+   1000:1000   644 /home/mjansen/.ssh/config
+
+
+OpenSSH accepts a config file only when ``st_uid == 0 || st_uid == getuid()``.
+Inside the child neither holds: root is not mapped to anything, and
+``getuid()`` is 1000. `/usr/etc/ssh/ssh_config` includes
+`/usr/etc/ssh/ssh_config.d/*.conf`, the drop-in there is root-owned, and the
+client dies on it. The same wall waits at the crypto-policy include and at
+`known_hosts`.
+
+This is not an ssh quirk. Any program that asks the kernel "is this root's,
+or mine?" gets the same answer for both, and ssh is only the first one an
+agent trips over.
+
+**Mapping root from inside is impossible, and that is measured, not assumed.**
+`/etc/subuid` lends ids from 100000 up (`mjansen:100000:65536`), and mapping
+host uid 0 into the namespace needs `CAP_SETUID` over uid 0 in the parent —
+which an unprivileged user namespace never has. `unshare --user
+--map-users=1000,0,1` produces a namespace where the caller IS root, and
+`50-suse.conf` still reads `65534:65534` with ssh still refusing: the trick
+changes the identity, not the file's owner. Idmapped mounts are the other
+route and need `CAP_SYS_ADMIN` (``mount: /tmp/idm: must be superuser to use
+mount`` even with ``--cap-add CAP_SYS_ADMIN``).
+
+**The decision: move the child to the number the files already display.**
+``--uid 65534 --gid 65534`` makes ``st_uid == getuid()`` true for every
+host-owned file, which is exactly the test ssh makes:
+::
+
+   $ bwrap ... --unshare-all --uid 65534 --gid 65534 \
+           --clearenv --setenv HOME /home/mjansen ssh -G github.com
+   ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,…
+   rc=0
+
+
+The ciphers are the host's crypto policy, i.e. the system config was read and
+accepted rather than skipped. End to end, with the agent socket:
+::
+
+   $ git ls-remote git@github.com:jansenm/agentic-coding-assistant.git
+   5f4ef39…  HEAD
+
+
+and a ``Host`` alias from the user config, with its own ``IdentityFile``:
+`debug1: Server accepts key: …/identities/gitolite/id_rsa` /
+`Authenticated to … using "publickey"`.
+
+**Nothing is widened — DAC follows the real kuid, not the displayed one.**
+Measured in the same child:
+::
+
+   cat /etc/shadow                      → Permission denied
+   cat ~/.cache/mine600    (own, 0600)  → mine
+   grep CapEff /proc/self/status       → 0000000000000000
+   chown 0 .                           → Read-only file system
+   echo x > .uidtest; ls -ln .uidtest  → 1000:1000 on the host
+
+
+The child holds no capabilities, cannot read another owner's ``0600`` file,
+cannot ``chown``, and a file it writes still belongs to the caller — so a
+commit made inside the sandbox is still the caller's commit. This is also why
+widening the writable set is unaffected: a bind mount decides *reach*, and
+reach was never what the owner check was about.
+
+**The passwd rewrite is part of the fix, not a nicety.** ``getpwuid(65534)``
+is `nobody`, home `/var/lib/nobody`, so anything that resolves ``~`` from the
+passwd database instead of ``$HOME`` looks in the wrong place. Measured with
+the id change alone: `git ls-remote` reports ``Host key verification failed``,
+because ``~/.ssh/known_hosts`` resolved to ``/var/lib/nobody/.ssh/``.
+`Sandbox.Identity.prepare/1` therefore writes the host's `/etc/passwd` with
+the overflow entry's home field replaced by the caller's `$HOME` (one field,
+every other byte unchanged), under `Config.state_dir()/sandbox/passwd`, and
+binds it read-only over `/etc/passwd`. It is rewritten only when the content
+changed, and it returns `:none` when `/etc/passwd` is unreadable or `HOME` is
+unset — in which case the profile falls back to the mapping bubblewrap makes
+on its own, which is the old behaviour and the old bug, not a new one.
+
+**The cost, stated.** Inside the sandbox the owner *number* stops carrying
+information: host root and the caller both read as 65534, so `ls -l` can no
+longer say "this is mine" and "this is root's" apart. For reading that is the
+point; for anything that uses ownership as an input it is wrong. The one case
+this ADR knows of is git's ``safe.directory`` check, and there it fails in the
+*safe* direction: git sees every repository as owned by someone else and lets
+it pass, where today it sees the caller's own checkout as owned by the
+overflow id and would refuse it if it ever stopped trusting `$HOME`. Tools
+that must become root — `sudo`, anything setuid — stay unusable either way;
+that was already true and is unchanged.
+
+Rejected alternatives: binding copies of the ssh config files over the
+originals (works, but reimplements the include graph and only fixes ssh);
+`GIT_SSH_COMMAND='ssh -F ~/.ssh/config'` in the composed environment (one
+line, but only git, and it throws the system crypto policy away);
+``--tmpfs`` over ``ssh_config.d`` (that directory is where the policy include
+lives, so it switches the crypto policy off to make ssh work).

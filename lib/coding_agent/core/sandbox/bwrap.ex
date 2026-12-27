@@ -23,6 +23,14 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
       today (ADR 015 decision 3);
     * `/tmp` is a tmpfs; the network is off (`--unshare-all`, no
       `--share-net`) unless the profile grants `network`;
+    * the child runs as the **overflow id** (65534) with a `/etc/passwd`
+      whose overflow entry names the caller's home
+      (`CodingAgent.Core.Sandbox.Identity`): a user namespace maps only the
+      caller's id, so every other owner displays as that number, and ssh
+      refuses a root-owned config whose owner is neither root nor the
+      caller's id. Access is unaffected — the kernel decides from the real
+      kuid, so nothing outside the writable set becomes readable or
+      writable;
     * the environment is CONSTRUCTED, not inherited: `--clearenv` plus one
       `--setenv` per variable, from `CodingAgent.Core.Sandbox.Env`. The
       namespace starts empty, so a release's `RELEASE_*`/`ROOTDIR` cannot
@@ -40,6 +48,8 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
   """
 
   @behaviour CodingAgent.Core.Sandbox
+
+  alias CodingAgent.Core.Sandbox.Identity
 
   @bwrap "bwrap"
 
@@ -187,13 +197,22 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
 
     with true <- File.dir?(root) || {:error, {:no_sandbox_root, root}},
          {:ok, _} <- ensure_scratch(profile) do
-      {:ok, executable(), argv(root, spec, profile)}
+      {:ok, executable(), argv(root, spec, with_identity(profile))}
     else
       {:error, reason} -> {:error, reason}
     end
   end
 
   def wrap(_spec, _profile), do: {:error, :bad_profile}
+
+  # The child's identity is a fact of the machine (the overflow id and the
+  # passwd that explains it), not of the call, so it is resolved here rather
+  # than passed in — and once per profile, so `argv/3` stays pure for the
+  # tests and for the readers. An unset `:identity` keeps the mapping
+  # bubblewrap makes on its own; see `CodingAgent.Core.Sandbox.Identity` for
+  # why that is the bug and not the default.
+  defp with_identity(%{identity: _} = profile), do: profile
+  defp with_identity(profile), do: Map.put(profile, :identity, Identity.prepare())
 
   @doc """
   The session scratch is bound over `#{@scratch_mount}` (ADR 022), so a host
@@ -268,13 +287,40 @@ defmodule CodingAgent.Core.Sandbox.Bwrap do
       rw_args(profile) ++
       [root_bind(root_ro), root, root] ++
       git_args(root, change_vcs and not root_ro) ++
+      identity_bind(profile) ++
       ro_args(profile) ++
       hide_args(profile) ++
       ["--dev", "/dev", "--proc", "/proc"] ++
       namespace_args(network) ++
+      identity_ids(profile) ++
       ["--new-session", "--die-with-parent", "--chdir", root] ++
       inner(spec)
   end
+
+  # The id the child runs as (see `CodingAgent.Core.Sandbox.Identity`). A
+  # user namespace maps the caller's id and nothing else, so every other
+  # owner displays as the overflow id — and a program that asks the kernel
+  # "is this root's, or mine?" (ssh does, for every config file) gets the
+  # same answer twice and refuses. Moving the child TO that number makes
+  # `st_uid == getuid()` true for host-owned files without mapping root,
+  # which no user namespace can do.
+  #
+  # `--uid`/`--gid` need `--unshare-user`, which `--unshare-all` implies, so
+  # they sit right behind it.
+  defp identity_ids(%{identity: {:overflow, uid, gid, _passwd}}),
+    do: ["--uid", to_string(uid), "--gid", to_string(gid)]
+
+  defp identity_ids(_profile), do: []
+
+  # `getpwuid(65534)` on the host is `nobody` with home `/var/lib/nobody`, so
+  # a program that resolves `~` from the passwd database — ssh, for its
+  # `known_hosts` and its user config — looks in the wrong place even once
+  # the owner check passes. Bind a passwd whose overflow entry names the
+  # caller's home; the host's file, one field changed.
+  defp identity_bind(%{identity: {:overflow, _uid, _gid, passwd}}) when is_binary(passwd),
+    do: ["--ro-bind", passwd, "/etc/passwd"]
+
+  defp identity_bind(_profile), do: []
 
   # The child environment (see `CodingAgent.Core.Sandbox.Env`): the namespace
   # starts EMPTY and every variable is set explicitly. It has to happen here
