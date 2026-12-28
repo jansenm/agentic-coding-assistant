@@ -48,6 +48,37 @@ defmodule CodingAgent.Core.Sandbox.EnvTest do
       end)
     end
 
+    test "the display reaches the child, so a helper can ask the human" do
+      with_host(
+        %{
+          "WAYLAND_DISPLAY" => "wayland-1",
+          "DISPLAY" => ":0",
+          "SSH_ASKPASS" => "/usr/bin/ksshaskpass",
+          "SSH_ASKPASS_REQUIRE" => "force",
+          "XAUTHORITY" => "/run/user/1000/xauth_abc"
+        },
+        fn ->
+          pairs = Env.compose(%{})
+
+          assert get(pairs, "WAYLAND_DISPLAY") == "wayland-1"
+          assert get(pairs, "DISPLAY") == ":0"
+          assert get(pairs, "SSH_ASKPASS") == "/usr/bin/ksshaskpass"
+          assert get(pairs, "SSH_ASKPASS_REQUIRE") == "force"
+          assert get(pairs, "XAUTHORITY") == "/run/user/1000/xauth_abc"
+        end
+      )
+    end
+
+    test "a headless host passes no display at all" do
+      with_host(%{}, fn ->
+        pairs = Env.compose(%{})
+
+        refute get(pairs, "DISPLAY")
+        refute get(pairs, "WAYLAND_DISPLAY")
+        refute get(pairs, "SSH_ASKPASS")
+      end)
+    end
+
     test "host resources appear only when the host has them" do
       with_host(%{"SSH_AUTH_SOCK" => "/run/ssh.sock"}, fn ->
         System.delete_env("GPG_TTY")

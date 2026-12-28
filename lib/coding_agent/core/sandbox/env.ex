@@ -48,14 +48,27 @@ defmodule CodingAgent.Core.Sandbox.Env do
   `TZ = "${TZ}"` says "take the host's timezone", and on a host without one
   there is nothing to take.
 
+  ## The display, and why it is here after all
+
+  `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `SSH_ASKPASS` and
+  `SSH_ASKPASS_REQUIRE` are passed through when the host has them, because
+  they are not about the agent drawing anything: they are how a helper it
+  starts can reach the human. `AddKeysToAgent ask` (or a passphrase-protected
+  key) makes ssh ask the host agent to load it, and the agent asks through the
+  keyring — which needs a display to open its dialog on. Without the name of
+  that display the prompt has nowhere to go and the push fails with
+  `Permission denied (publickey)` while the key sits right there in
+  `~/.ssh/config`. Measured, on this Wayland host: the `~/.ssh/config` reached
+  the child and `AddKeysToAgent ask` was in effect, but no dialog appeared.
+
+  A headless host simply has none of these variables, so nothing is passed.
+
   ## What is deliberately not here
 
   `EDITOR`/`VISUAL` (the agent must not open an editor; `Exec.agent_env/0`
-  neutralizes git's), `HOST`/`HOSTNAME` (a namespace without `--unshare-uts`
-  keeps the host name, so a copied value would only be able to lie — a tool
-  asks `hostname`), `SSH_ASKPASS` (a GUI helper that hangs without a
-  display; `SSH_AUTH_SOCK` is what pushing needs) and `DISPLAY`/
-  `WAYLAND_DISPLAY` (the agent is not a GUI program).
+  neutralizes git's) and `HOST`/`HOSTNAME` (a namespace without
+  `--unshare-uts` keeps the host name, so a copied value would only be able
+  to lie — a tool asks `hostname`).
   """
 
   @typedoc "One `NAME=value` pair passed to the child."
@@ -75,7 +88,10 @@ defmodule CodingAgent.Core.Sandbox.Env do
   @host_facts ~w(HOME USER LOGNAME SHELL TERM TZ LANG LANGUAGE)
 
   # Layer 2: pointers to host resources, copied only when they are set.
-  @resources ~w(SSH_AUTH_SOCK GPG_TTY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS)
+  # `SSH_AUTH_SOCK` and `XDG_RUNTIME_DIR` are where the agent is reached; the
+  # display names are what let a helper it starts put a question in front of
+  # the human (`AddKeysToAgent ask`, a keyring unlock).
+  @resources ~w(SSH_AUTH_SOCK GPG_TTY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY SSH_ASKPASS SSH_ASKPASS_REQUIRE)
 
   # The names `${…}` may resolve against (plus any `LC_*`).
   @vocabulary @host_facts ++ ~w(TMPDIR PATH)
