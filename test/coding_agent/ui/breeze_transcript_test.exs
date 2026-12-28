@@ -88,6 +88,77 @@ defmodule CodingAgent.UI.Breeze.TranscriptTest do
     end
   end
 
+  describe "incremental markdown for the live stream" do
+    defp text_of(spans), do: Enum.map_join(spans, "", & &1.text)
+
+    # Every tick renders the entry it is given, so a naive implementation
+    # re-parses the whole answer 16 times a second. The cache is only allowed
+    # to be faster, never different: these tests compare it against the plain
+    # renderer, span text for span text.
+    defp same_as_whole?(text, width \\ 40) do
+      text_of(Transcript.render_markdown(text, width, :assistant, "__stream-assistant")) ==
+        text_of(Breeze.Markdown.render(text, width))
+    end
+
+    test "a stream grown paragraph by paragraph renders exactly like a whole render" do
+      final =
+        Enum.reduce(1..8, "", fn step, acc ->
+          text = acc <> "paragraph #{step} with `code` and **bold** words here.\n\n"
+          assert same_as_whole?(text), "differs after #{step} paragraph(s)"
+          text
+        end)
+
+      assert String.contains?(
+               text_of(Transcript.render_markdown(final, 40, :assistant, nil)),
+               "bold"
+             )
+    end
+
+    test "a code fence keeps its content literal across ticks" do
+      fenced = "intro\n\n```\ncode **not bold**\n\nstill code\n```\n\nafter **bold**\n\n"
+
+      assert same_as_whole?(fenced)
+      # The fence's `**` stays literal: the cached prefix must not be re-rendered
+      # as prose just because the tail was appended.
+      refute text_of(Transcript.render_markdown(fenced, 40, :assistant, "__stream-assistant")) =~
+               "code not bold"
+    end
+
+    test "an unfinished fence is never frozen into the cache" do
+      # Only an open fence in the tail: nothing may be cut, so every tick
+      # renders the whole thing and the output still matches.
+      assert same_as_whole?("intro\n\n```\nstill typing\n")
+      assert same_as_whole?("intro\n\n```\nstill typing\n\n")
+    end
+
+    test "a rewritten answer falls back to a whole render" do
+      assert same_as_whole?("first answer\n\nsecond paragraph\n\n")
+      assert same_as_whole?("a different answer entirely\n\n")
+      assert same_as_whole?("short\n\n")
+    end
+
+    test "only the streaming ids are cached" do
+      text = "one\n\ntwo\n\n"
+      whole = text_of(Breeze.Markdown.render(text, 40))
+
+      assert text_of(Transcript.render_markdown(text, 40, :assistant, nil)) == whole
+      assert text_of(Transcript.render_markdown(text, 40, :assistant, "fixed-entry")) == whole
+
+      assert text_of(Transcript.render_markdown(text, 40, :assistant, "__stream-assistant")) ==
+               whole
+
+      assert text_of(Transcript.render_markdown(text, 40, :reasoning, "__stream-reasoning")) ==
+               whole
+    end
+
+    test "reasoning is still muted through the cached path" do
+      spans =
+        Transcript.render_markdown("**thinking** here\n\n", 40, :reasoning, "__stream-reasoning")
+
+      assert Enum.all?(spans, fn span -> span.style[:italic] == true end)
+    end
+  end
+
   describe "viewport" do
     test "empty transcript" do
       assert Transcript.viewport([], 5, 0, 80) == {0, []}

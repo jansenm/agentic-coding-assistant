@@ -77,11 +77,12 @@ defmodule CodingAgent.UI.Breeze.Transcript do
   and every span is italic so thinking stays visually subordinate to the
   agent's actual answer.
   """
-  @spec render_markdown(String.t(), pos_integer(), role() | nil) :: [TextSpan.t()]
-  def render_markdown(text, width, role \\ nil) do
+  @spec render_markdown(String.t(), pos_integer(), role() | nil, String.t() | nil) ::
+          [TextSpan.t()]
+  def render_markdown(text, width, role \\ nil, cache_id \\ nil) do
     spans =
       text
-      |> Breeze.Markdown.render(width)
+      |> markdown_spans(width, cache_id)
       |> Enum.map(fn
         %TextSpan{style: %{background_color: 3}, text: span_text} = span ->
           stripped = Regex.replace(~r/^#+\s*/, span_text, "")
@@ -115,8 +116,11 @@ defmodule CodingAgent.UI.Breeze.Transcript do
     markdown_spans =
       if markdown? do
         case Map.get(entry, :markdown_cache) do
-          %{width: ^markdown_width, spans: spans} -> spans
-          _ -> render_markdown(text, markdown_width, role)
+          %{width: ^markdown_width, spans: spans} ->
+            spans
+
+          _ ->
+            render_markdown(text, markdown_width, role, Map.get(entry, :id))
         end
       end
 
@@ -437,6 +441,148 @@ defmodule CodingAgent.UI.Breeze.Transcript do
     h = height(entry, width)
     # prepend: the walk goes tail -> head, so `measured` ends in list order
     measure(rest, acc + h, [{entry, acc, h} | measured], width, target)
+  end
+
+  # -- incremental markdown for the live stream --------------------------------
+
+  # The streaming entry is re-rendered on every 60 ms tick while it grows, and a
+  # full `Breeze.Markdown.render/2` of it costs 36 ms at 16 KiB and 107 ms at
+  # 79 KiB — measured, and past a certain length a single tick costs more than
+  # the interval, so the view process saturates and keystrokes queue behind it.
+  #
+  # A transcript entry is rendered once and cached (`markdown_cache`), but the
+  # live one is rebuilt from `stream` on every render, so it never was. This is
+  # that cache: the part of the text that cannot change any more — everything
+  # before the last blank line that is not inside an open code fence — is
+  # rendered once and kept, and a tick renders only what follows it. Text that
+  # arrives out of order (an edit, a rewrite) misses and is rendered whole.
+  @stream_markdown_cache :breeze_stream_markdown
+
+  # Only the streaming entries are worth caching: a fixed entry already has
+  # `markdown_cache`, and caching every id would grow the table without bound.
+  defp stream_cache_key(nil, _width), do: nil
+
+  defp stream_cache_key(id, width) when is_binary(id) do
+    if String.starts_with?(id, "__stream") or String.starts_with?(id, "__child-stream"),
+      do: {id, width},
+      else: nil
+  end
+
+  defp markdown_spans(text, width, id) do
+    case stream_cache_key(id, width) do
+      nil ->
+        Breeze.Markdown.render(text, width)
+
+      key ->
+        # A fence that is still open makes everything after it unstable: there
+        # is no block boundary left to cut at, so there is nothing to keep. That
+        # is the state while code is streaming, and it is rendered whole.
+        if fence_parity(text) == 0 do
+          cached(key, text, width)
+        else
+          Breeze.Markdown.render(text, width)
+        end
+    end
+  end
+
+  defp cached(key, text, width) do
+    case stream_cache_get(key) do
+      {prefix, spans} ->
+        if String.starts_with?(text, prefix) and byte_size(prefix) <= byte_size(text) do
+          tail = binary_part(text, byte_size(prefix), byte_size(text) - byte_size(prefix))
+          {chunk, rest} = stable_tail(tail)
+          kept = join(spans, render_block(chunk, width))
+          stream_cache_put(key, {prefix <> chunk, kept})
+          join(kept, render_block(rest, width))
+        else
+          remember(key, text, width)
+        end
+
+      :miss ->
+        remember(key, text, width)
+    end
+  end
+
+  # What is remembered is the text up to the last stable block boundary, not
+  # the whole answer: the paragraph that is still being written has to be
+  # rendered again next tick, and a prefix that ends mid-paragraph would be
+  # frozen with a line break the final text does not have.
+  defp remember(key, text, width) do
+    {prefix, rest} = stable_tail(text)
+    spans = Breeze.Markdown.render(prefix, width)
+    stream_cache_put(key, {prefix, spans})
+    join(spans, render_block(rest, width))
+  end
+
+  defp render_block("", _width), do: []
+  defp render_block(chunk, width), do: Breeze.Markdown.render(chunk, width)
+
+  # `Breeze.Markdown` renders block by block and keeps the blank line BETWEEN
+  # blocks inside a span; rendering two halves separately drops it. One blank
+  # line is what a whole render shows, so that is what is put back.
+  defp join([], more), do: more
+  defp join(kept, []), do: kept
+  defp join(kept, more), do: kept ++ [TextSpan.new("\n\n", %{}) | more]
+
+  # Splits `tail` at its last paragraph boundary that leaves the fence state
+  # closed:
+  #
+  #   {stable, rest} — `stable` can be appended to the cached prefix, `rest` is
+  #   rendered fresh on every tick. A fence that is still open, or a text that
+  #   is still one growing paragraph, yields `{"", tail}`: nothing is cached
+  #   until the structure settles.
+  defp stable_tail(tail) do
+    {cut, _parity, _offset} =
+      tail
+      |> String.split("\n", trim: false)
+      |> Enum.reduce({0, 0, 0}, fn line, {cut, parity, offset} ->
+        next = offset + byte_size(line) + 1
+        parity = if String.starts_with?(line, "```"), do: 1 - parity, else: parity
+
+        if line == "" and parity == 0,
+          do: {next, parity, next},
+          else: {cut, parity, next}
+      end)
+
+    stable = binary_part(tail, 0, min(cut, byte_size(tail)))
+    rest = binary_part(tail, byte_size(stable), byte_size(tail) - byte_size(stable))
+    {stable, rest}
+  end
+
+  defp fence_parity(text) do
+    text
+    |> String.split("\n", trim: false)
+    |> Enum.count(&String.starts_with?(&1, "```"))
+    |> rem(2)
+  end
+
+  defp stream_cache_get(key) do
+    case :ets.lookup(@stream_markdown_cache, key) do
+      [{^key, value}] -> value
+      [] -> :miss
+    end
+  rescue
+    _ -> :miss
+  end
+
+  defp stream_cache_put(key, value) do
+    :ets.insert(@stream_markdown_cache, {key, value})
+  rescue
+    _ ->
+      ensure_stream_cache_table()
+      :ets.insert(@stream_markdown_cache, {key, value})
+  end
+
+  defp ensure_stream_cache_table do
+    if :ets.whereis(@stream_markdown_cache) == :undefined do
+      try do
+        :ets.new(@stream_markdown_cache, [:named_table, :public, :set, read_concurrency: true])
+      rescue
+        ArgumentError -> :ok
+      end
+    end
+
+    :ok
   end
 
   # -- measured-height cache ---------------------------------------------------
